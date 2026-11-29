@@ -10204,8 +10204,8 @@ the array stale with a fetch, a function that writes the latest cells into
 store, and `stale` is `true` until the fetch runs. The engine calls the fetch
 once, at the next access of the cells: a read, a store, `Swap`, `ListFrom`,
 the serialization of the cells, the property `cells`, and compiled code that
-can reach the array, when `run()` starts, after each call of a function of the
-host and after each construction of an array. A `swapCells()` while the array
+can reach the array and reads or stores a cell, when `run()` starts, after
+each call of a function of the host and after each construction of an array. A `swapCells()` while the array
 is stale calls no fetch. A fetch that throws leaves the array stale, so the
 next access calls it again. An array of expression cells has no cells that a
 fetch can write, and `markStale()` throws a `TypeError` for it.
@@ -16313,8 +16313,8 @@ currying, partial application and function values.
 
 A function literal that you compile to JavaScript can assign a variable of
 the engine that it closes over, such as the state of an animation. The
-variable must have a declared type of real, integer or boolean values, or of
-a list of such values:
+variable must have a declared type of real, integer or boolean values, of
+a list of such values, or `color`:
 
 ```js
 ce.declare("s", "real");
@@ -16368,6 +16368,24 @@ const flip = compile(ce.box(["Function",
 
 flip.run(16);                 // ➔ NaN
 ce.box("g").evaluate().json;  // ➔ ["List", ["List", 0, 1], ["List", 1, 1]]
+```
+
+A variable of type `color` is read in sRGB, and `run()` writes back the
+color of the body in its own space, with machine numbers. The body must
+assign it a color on every path: a write of a value that can be the color
+read at the start of the call declines, since the interpreter keeps that
+color in its own space.
+
+```js
+ce.declare("tint", "color");
+ce.assign("tint", ce.box(["Rgb", 0, 0, 0]));
+const fade = compile(ce.box(["Function",
+  ["Assign", "tint", ["Rgb255", ["Divide", "t", 16], 10, 20]],
+  ["Typed", "t", "'real'"]]));
+
+fade.run(40);                    // ➔ NaN
+ce.box("tint").evaluate().json;
+// ➔ ["Rgb", 0.00980392156862745, 0.0392156862745098, 0.0784313725490196]
 ```
 
 A user function that the body calls can read and assign a variable of a
@@ -16567,7 +16585,10 @@ construction of an array, never in a loop. It fetches each stale array that
 it can reach: a parameter, a name it reads, an array that a value of a name
 holds, and an array that it made or read again from a name during the call.
 A stale array that the code cannot reach stays stale, so its cells are not
-read back. When no array of the engine is stale, each check is one test.
+read back. Code that reads, stores and swaps no cell (it only passes an
+array to a function of the host, or returns it) checks no array: the array
+stays stale until the next access of its cells. When no array of the engine
+is stale, each check is one test.
 
 ```js
 const device = new Uint8Array([1, 2, 3, 4]);
@@ -26455,7 +26476,12 @@ a function of the host and after each construction of an array, not
 in its loops: an array of its inputs, one that a value of a name holds,
 and one that entered the code in the same call of `run()` (one that it
 made, or that a name it assigns held after a call of the host), also
-when only a local holds it. When no array of the engine is stale, each
+when only a local holds it. Compiled code that reads, stores and
+exchanges no cell tests no mark: an array that it gives to a function of
+the host, or returns, stays stale until the next access of its cells.
+The rule is of the whole compiled function: one that accesses a cell
+anywhere, also before a call of the host, tests at each of those points.
+When no array of the engine is stale, each
 of those points costs one test, and each array that is made or read
 after a call of the host costs one add to a `WeakSet`, so that it can be
 found when it is marked later. The fetch writes the latest
@@ -92405,6 +92431,24 @@ integral is evaluated from its antiderivative.
 ```js
 ce.parse("\\int_0^1 \\frac{x^2}{\\sqrt{1+x^3}}\\,dx").evaluate();
 ```
+
+### Powers Next to a Gamma or Hypergeometric Function
+
+Some antiderivatives use the incomplete gamma function or a hypergeometric
+function. In such an answer, a power of the second argument of `Gamma`, or of
+one minus the last argument of `Hypergeometric2F1` or `AppellF1`, is written
+as an exponential of a logarithm:
+
+```js
+ce.parse("\\int x^m e^x\\,dx").evaluate().latex;
+// ➔ "\frac{\Gamma(m+1, -x)x^{m}}{\exp(m\ln(-x))}"
+```
+
+$\exp(m\ln(-x))$ is the principal value of $(-x)^m$. The engine evaluates
+$(-x)^m$ as the real root when $-x$ is negative and $m$ is a fraction with an
+odd denominator ($(-8)^{1/3}$ is $-2$), and the antiderivative needs the
+principal value there, because the gamma function is a principal value. The
+other powers of the answer keep their form.
 
 ## Step-by-Step Explanations
 

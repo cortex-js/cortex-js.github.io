@@ -558,7 +558,7 @@ export declare function fpsincos(x: bigint, bits: number): [bigint, bigint];
 export declare function fpatan(x: bigint, bits: number): bigint;
 export { BigDecimal } from './big-decimal.js';
 import './transcendentals.js';
-export declare const version = "0.205.0";
+export declare const version = "0.205.1";
 export { loadCombinatorics } from './compute-engine/combinatorics/loader.js';
 export type { CombinatoricsArea, CombinatoricsLoadOptions, CombinatoricsLoadReport, } from './compute-engine/combinatorics/loader.js';
 /**
@@ -800,7 +800,7 @@ export type StyledBlock = {
  * a host that stores code and runs it elsewhere can tell that the two ends
  * were built from different releases: compare the strings.
  */
-export declare const RUNTIME_VERSION = "0.205.0";
+export declare const RUNTIME_VERSION = "0.205.1";
 /**
  * The version of the interval library that compiled `interval-js` code calls
  * as `_IA`. An `interval-js` compilation result carries it as
@@ -809,7 +809,7 @@ export declare const RUNTIME_VERSION = "0.205.0";
  * from different releases: compare the strings. The placeholder is replaced
  * with the package version by the build (`scripts/build.sh`).
  */
-export declare const INTERVAL_RUNTIME_VERSION = "0.205.0";
+export declare const INTERVAL_RUNTIME_VERSION = "0.205.1";
 import { SignalOrigin } from './signals.js';
 export declare class Origin {
     url: string;
@@ -7034,7 +7034,7 @@ type OnlyFirst<F, S> = F & {
     [Key in keyof Omit<S, keyof F>]?: never;
 };
 export {};
-export declare const version = "{{SDK_VERSION}}";
+export declare const version = "0.205.1";
 export { compile, canCompile, } from './compute-engine/compilation/compile-expression.js';
 export type { CanCompileResult } from './compute-engine/compilation/compile-expression.js';
 export type { CompilationOptions, CompilationResult, ComplexResult, RunnerListInput, CompiledColor, CompiledColorSpace, CompiledValue, CompiledRunner, ExpressionRunner, LambdaRunner, CompileDiagnostic, CompileDiagnosticKind, ParallelLoopFallbackReason, StorageHint, StorageKind, } from './compute-engine/compilation/types.js';
@@ -14793,7 +14793,12 @@ export interface ArrayInterface {
      * in its loops: an array of its inputs, one that a value of a name holds,
      * and one that entered the code in the same call of `run()` (one that it
      * made, or that a name it assigns held after a call of the host), also
-     * when only a local holds it. When no array of the engine is stale, each
+     * when only a local holds it. Compiled code that reads, stores and
+     * exchanges no cell tests no mark: an array that it gives to a function of
+     * the host, or returns, stays stale until the next access of its cells.
+     * The rule is of the whole compiled function: one that accesses a cell
+     * anywhere, also before a call of the host, tests at each of those points.
+     * When no array of the engine is stale, each
      * of those points costs one test, and each array that is made or read
      * after a call of the host costs one add to a `WeakSet`, so that it can be
      * found when it is marked later. The fetch writes the latest
@@ -30525,6 +30530,39 @@ export declare function dirichletCharacterExponent(k: number, j: number, n: numb
  * precision. `undefined` when the series has not converged within the cap.
  */
 export declare function dirichletLNearOne(k: number, j: number, s: Complex): Complex | undefined;
+/**
+ * Modular arithmetic shared by the integer factorization methods of
+ * `primes.ts`, `ecm.ts` and `siqs.ts`. It has no imports, so the
+ * factorization files can share it without an import cycle.
+ */
+/** Greatest common divisor of two non-negative bigints. */
+export declare function gcd(a: bigint, b: bigint): bigint;
+/** Modular exponentiation `base^exp mod mod` for `exp ≥ 0`, `mod ≥ 1`. */
+export declare function modPow(base: bigint, exp: bigint, mod: bigint): bigint;
+/**
+ * The inverse of `a` modulo `n > 1`, in `[0, n)`, or `undefined` when `a`
+ * and `n` are not coprime.
+ */
+export declare function modInverse(a: bigint, n: bigint): bigint | undefined;
+/** The primes `p ≤ bound`, in increasing order (sieve of Eratosthenes). */
+export declare function primesUpTo(bound: number): number[];
+import { type DeadlineFrame } from '../../common/interruptible.js';
+/**
+ * Stage 1 of Lenstra's elliptic curve method: a proper divisor of `n`, or
+ * `undefined` when none of the `curves` curves finds one.
+ *
+ * Each curve is a Montgomery curve with Suyama's parametrization
+ * (σ = 6, 7, 8, …, so the result is deterministic). The start point is
+ * multiplied by every prime power `≤ bound` with the Montgomery ladder. A
+ * curve finds a prime factor `p` of `n` when the order of the curve modulo
+ * `p` has no prime-power factor above `bound`, which happens often for `p`
+ * up to about 15 digits with `bound = 2000`.
+ *
+ * Requires `n` odd, composite and not a perfect power. The cost does not
+ * depend on the size of the factor: about `1.4 · bound` ladder steps per
+ * curve, each a few multiplications modulo `n`.
+ */
+export declare function ecmStage1(n: bigint, bound: number, curves: number, deadline?: number | DeadlineFrame): bigint | undefined;
 export declare function gcd(a: bigint, b: bigint): bigint;
 export declare function lcm(a: bigint, b: bigint): bigint;
 /**
@@ -33121,14 +33159,14 @@ export declare function singularValueDecomposition(re: number[][], im: number[][
  */
 export declare function completeOrthonormalColumns(mRe: number[][], mIm: number[][]): void;
 import { type DeadlineFrame } from '../../common/interruptible.js';
+import { modPow } from './factoring-arithmetic.js';
+export { modPow };
 export declare const LARGEST_SMALL_PRIME = 7919;
 export declare function primeFactors(n: number, deadline?: number | DeadlineFrame): {
     [factor: number]: number;
 };
 export declare function isPrime(n: number): boolean;
 export declare function isPrimeBigint(n: bigint): boolean;
-/** Modular exponentiation `base^exp mod mod` for `exp ≥ 0`, `mod ≥ 1`. */
-export declare function modPow(base: bigint, exp: bigint, mod: bigint): bigint;
 export declare function bigPrimeFactors(d: bigint, deadline?: number | DeadlineFrame): Map<bigint, number>;
 import { Complex } from 'complex.js';
 /** The inverse of the square matrix `m` of complex machine numbers, or
@@ -33705,6 +33743,33 @@ export declare function compareIntervals(a: Interval, b: Interval): 'less' | 'gr
  * degenerate `lo > hi` returns the tier unchanged.
  */
 export declare function attachInterval(tier: Type, iv: Interval | undefined): Type;
+import { type DeadlineFrame } from '../../common/interruptible.js';
+/** The largest input, in decimal digits, that `siqs` accepts. */
+export declare const SIQS_MAX_DIGITS = 60;
+/**
+ * The self-initializing quadratic sieve: a proper divisor of `n`, or
+ * `undefined` when `n` is outside its range or no divisor was found within
+ * `maxPolynomials` sieved polynomials.
+ *
+ * Requires `n` odd, composite, not a perfect power, with no prime factor
+ * below the factor base, and with at most `SIQS_MAX_DIGITS` digits.
+ *
+ * The sieve looks for values `g(X) = aX² + 2bX + c` that factor over a base
+ * of small primes `p` for which `kn` is a square modulo `p` (`k` is a small
+ * multiplier chosen to put many small primes in the base). Since
+ * `(aX + b)² − kn = a·g(X)`, each such value gives a relation, and a set of
+ * relations whose exponent vectors sum to zero modulo 2 gives a congruence
+ * of squares `x² ≡ y² (mod n)`, so `gcd(x − y, n)` is likely a proper factor.
+ * The leading coefficients `a` are products of base primes; each `a` gives
+ * several polynomials (one per choice of signs of the square roots of `kn`
+ * that make up `b`). A value with one cofactor above the factor base (a
+ * partial relation) is kept until a second value with the same cofactor
+ * appears; their product is a relation.
+ *
+ * The deadline is checked on entry, while the factor base is built, and once
+ * per polynomial.
+ */
+export declare function siqs(n: bigint, maxPolynomials: number, deadline?: number | DeadlineFrame): bigint | undefined;
 import type { Rational } from './types.js';
 /**
  * Ceiling on the expected number of reduced rationals with denominator ≤ `q`
@@ -71780,7 +71845,9 @@ export type IRType = {
      *  does not prove (a real can be `~oo` or `NaN` in the interpreter). Of
      *  a field of a dictionary literal, and of a parameter of type `any`
      *  that holds such a list (`held()` of `lower-functions.ts`), where `x is
-     *  T` reads it (`engineTypeOf()` of `lower-match.ts`; CE-1923). */
+     *  T` reads it (`engineTypeOf()` of `lower-match.ts`; CE-1923). Also of
+     *  a point at such a parameter (`tuple<real, integer>` of `(t, 1)`;
+     *  CE-1968). */
     readonly proven?: Type;
     /** A record of no names whose value in the engine is the application of
      *  `head` to its fields (`boxValue()` of `print-js.ts`; CE-1652, step 5):
@@ -71995,7 +72062,14 @@ export type Program = {
  *  engine for (`_SYS.arrays.make`); `stores`, the program stores to a cell
  *  or exchanges two arrays, so the code advances the store epoch of the
  *  engine and registers one state event before each call of a function of
- *  the host and when `run()` returns or throws. */
+ *  the host and when `run()` returns or throws; `cellAccess`, the program
+ *  reads or stores a cell or exchanges two arrays, so the JavaScript code
+ *  runs the fetch of a stale array (`markStale()`) that it can reach, at
+ *  the points of `arraySync()` of `print-js.ts`. A program that does
+ *  neither runs no fetch: the engine runs it at the next access of the
+ *  cells outside the code. The flag is of the whole program: one cell
+ *  access anywhere, also before the last call of the host, makes each of
+ *  those points fetch. */
 export type ArrayUse = {
     readonly names: readonly {
         readonly name: string;
@@ -72005,6 +72079,7 @@ export type ArrayUse = {
     readonly refs: readonly Expression[];
     readonly makers: readonly ArrayMaker[];
     readonly stores: boolean;
+    readonly cellAccess: boolean;
 };
 /** A construction `ArrayFrom(xs, type)` of the program (`call`): the source
  *  that the code gives (a list of numbers, the value and the count of a
@@ -74030,6 +74105,7 @@ export declare function protocolLowering(cx: Lowering): {
  * "Loops and the runtime").
  */
 import type { IComputeEngine as ComputeEngine, Expression } from '../../global-types.js';
+import type { CompiledColor } from '../types.js';
 import { type SysHelpers } from '../javascript-runtime.js';
 import { type ArrayUse, type Assigned, type HostCall, type Instr, type Program, type V } from './ir.js';
 import { type OperatorRow } from './operators.js';
@@ -74108,20 +74184,29 @@ export declare function arrayNote(ce: ComputeEngine): () => void;
 /**
  * The value of the variable `x` of the engine that a root function literal
  * assigns (`Program.assigns`), as the code takes it: a machine number, a
- * boolean, a list of them or a list of such lists, or the engine's array.
- * `run()` reads it when it starts, and the code after each call of a
- * function of the host (`_SYS.state`). An exact value (`1/30 * pi`) is read
- * as its machine number, and a list that an interpreted call holds lazily
- * (`Rest(List(1, 2, 3))`) by its elements. A variable that holds no value of
- * its lane (no value, a complex number for a `number`, an array of other
- * cells) throws a `TypeError`.
+ * boolean, a list of them or a list of such lists, the engine's array, or
+ * the colour object (`CompiledColor`) of the space of the head of a colour,
+ * which the code reads in sRGB (`color.in`). `run()` reads it when it
+ * starts, and the code after each call of a function of the host
+ * (`_SYS.state`). An exact value (`1/30 * pi`) is read as its machine
+ * number, and a list that an interpreted call holds lazily
+ * (`Rest(List(1, 2, 3))`) by its elements, and a colour that is not
+ * evaluated (`Rgb255(255, 0, 0)`) by its value. With `fetch` (the program
+ * reads, stores or exchanges a cell, `ArrayUse.cellAccess`), the pending
+ * fetch of a stale array runs (`markStale()`). A variable that holds no
+ * value of its lane (no value, a complex number for a `number`, an array of
+ * other cells, a value that is not a colour) throws a `TypeError`. A colour
+ * channel that is not a number (`Rgb(a, 0, 0)` with no value of `a`) is
+ * read as `NaN`.
  */
-export declare function readAssigned(ce: ComputeEngine, x: Assigned): number | boolean | Expression | (number | boolean)[] | (number | boolean)[][];
+export declare function readAssigned(ce: ComputeEngine, x: Assigned, fetch: boolean): number | boolean | Expression | CompiledColor | (number | boolean)[] | (number | boolean)[][];
 /** The write of the value `y` of the code to the variable `x` of the engine
  *  (`readAssigned()`), as an evaluation of an assignment writes it: a
- *  number, `True` or `False`, a `List` of them or of such lists, or the
- *  array itself. `run()` writes each variable when it returns, and the code
- *  before each call of a function of the host (`_SYS.state`). */
+ *  number, `True` or `False`, a `List` of them or of such lists, the
+ *  array itself, or, for a colour object, the head of its space applied to
+ *  machine numbers (`boxValue()`). `run()` writes each variable when it
+ *  returns, and the code before each call of a function of the host
+ *  (`_SYS.state`). */
 export declare function writeAssigned(ce: ComputeEngine, x: Assigned, y: unknown): void;
 /** The pool loops of a program, as the printer reads them (the `Outline`
  *  of `outline.ts`): each loop with the values its driver call passes, and
@@ -76442,7 +76527,8 @@ export declare function compileDiagnosticOf(e: unknown, message?: string): Compi
  * another reason declines first).
  */
 export declare function throwUntypedInputs(names: ReadonlyArray<string>): never;
-import type { CompiledColorSpace } from './types.js';
+import type { Expression } from '../global-types.js';
+import type { CompiledColor, CompiledColorSpace } from './types.js';
 /**
  * The color space each of the interpreter's five typed color heads names.
  *
@@ -76461,6 +76547,19 @@ export declare const INTERPRETED_COLOR_SPACES: Readonly<Record<string, CompiledC
  * head that names its space with its channels as operands.
  */
 export declare const COLOR_SPACE_HEADS: Readonly<Record<CompiledColorSpace, string>>;
+/**
+ * The compiled color value (`CompiledColor`) of an evaluated color node, or
+ * `undefined` when `e` is not one. The interpreter spells a color as one of
+ * five typed heads (`library/colors.ts`), and the head names the space its
+ * three channels are in — the same five spaces a compiled color value
+ * carries. The interpreter fallback reads a result with it, and the
+ * compiled JavaScript a color variable that it assigns (`readAssigned()`).
+ *
+ * The alpha follows the compiled runtime's rule (`normalizeAlpha`): an
+ * absent, non-finite or effectively-1 alpha is `undefined`, so the two
+ * routes answer the same object for an opaque color.
+ */
+export declare function interpretedColorValue(e: Expression): CompiledColor | undefined;
 /**
  * Largest EXPANDED node count a symbol's assigned value may have before
  * `tryFoldKnownSymbol` refuses to bake it into the generated source.
@@ -89079,7 +89178,7 @@ export declare function noteScopeDeclaration(scope: object): void;
 export declare function scopeChainDeclarationCount(scope: {
     parent: unknown;
 } | null | undefined): number;
-export declare const version = "{{SDK_VERSION}}";
+export declare const version = "0.205.1";
 import { ComputeEngine as ComputeEngineImpl } from './compute-engine/index.js';
 import type { IComputeEngine } from './compute-engine/types.js';
 /** The constructor (and statics) of {@link ComputeEngine}. */
@@ -89178,7 +89277,7 @@ export { createDocumentEnvironment };
 export type { DeclareDocumentInput, DocumentEnvironment, DocumentImports, } from './compute-engine/document-preparation/document-environment.js';
 export type { DocumentRowTypeContract, DocumentSourceRow, DocumentSyntax, PreparedDocumentDefinition, PreparedDocumentRevision, PreparedDocumentValuePass, } from './compute-engine/document-preparation/prepare-document.js';
 export type { DocumentTypeEvidence, DocumentTypePolicy, } from './compute-engine/document-preparation/type-policy.js';
-export declare const version = "{{SDK_VERSION}}";
+export declare const version = "0.205.1";
 import { ComputeEngine as ComputeEngineImpl } from './compute-engine/index.js';
 import type { IComputeEngine } from './compute-engine/types.js';
 /** The constructor (and statics) of {@link ComputeEngine}. */
@@ -94388,17 +94487,17 @@ export { canonicalLibraryName, epsilLibraryNames, epsilNameOf, } from './epsil/l
 export type { ApplyEpsilAsyncOptions, ExecuteEpsilOptions, ExecuteEpsilAsyncOptions, ExecuteEpsilResult, } from './epsil/execute-epsil.js';
 export type { EpsilDebugHooks, EpsilDebugStatement, } from './compute-engine/types-debug.js';
 export type { CancellationCause } from './common/interruptible.js';
-export declare const version = "{{SDK_VERSION}}";
-export declare const version = "0.205.0";
+export declare const version = "0.205.1";
+export declare const version = "0.205.1";
 export { loadGroupTheory } from './compute-engine/library/group-theory.js';
 export type { GroupTheoryLoadOptions, GroupTheoryLoadReport, } from './compute-engine/library/group-theory.js';
-export declare const version = "0.205.0";
+export declare const version = "0.205.1";
 export { loadIdentities, FUNGRIM_CORE, } from './compute-engine/fungrim/loader.js';
 export type { IdentitiesLoadOptions, IdentitiesLoadReport, IdentitiesRuleData, IdentitiesGuardUndecidedHandler, FungrimLoadOptions, FungrimLoadReport, FungrimRuleData, FungrimGuardUndecidedHandler, FungrimManifest, FungrimShellDeclaration, FungrimRuleClass, FungrimRuleTarget, FungrimMathJson, CompiledFungrimRule, GuardSpec, } from './compute-engine/fungrim/types.js';
-export declare const version = "0.205.0";
+export declare const version = "0.205.1";
 export { loadIntegrationRules } from './compute-engine/rubi/loader.js';
 export type { IntegrationRulesLoadOptions, IntegrationRulesLoadReport, } from './compute-engine/rubi/loader.js';
-export declare const version = "0.205.0";
+export declare const version = "0.205.1";
 export type { Interval, IntervalResult, BoolInterval, } from './compute-engine/interval/types.js';
 export { ok, point, containsExtremum, unionResults, mergeDomainClip, isPoint, containsZero, isPositive, isNegative, isNonNegative, isNonPositive, width, midpoint, getValue, unwrap, unwrapOrPropagate, enclose, stripEnclosure, finiteOperand, } from './compute-engine/interval/util.js';
 export { add, sub, mul, div, negate, _mul, } from './compute-engine/interval/arithmetic.js';
@@ -94409,7 +94508,7 @@ export { IntervalArithmetic, INTERVAL_RUNTIME_VERSION, } from './compute-engine/
 export { INTERVAL_KIND, encodeIntervalResult, broadcastIntervals, type IntervalKindCode, } from './compute-engine/compilation/broadcast.js';
 export type { BroadcastInputs, BroadcastOptions, } from './compute-engine/compilation/types.js';
 export { createIntervalRuntime, type IntervalRuntime, type StoredIntervalJavaScript, } from './compute-engine/compilation/interval-runtime.js';
-export declare const version = "{{SDK_VERSION}}";
+export declare const version = "0.205.1";
 /**
  * Entry point for `@cortex-js/compute-engine/latex-syntax`.
  *
@@ -94424,7 +94523,7 @@ export { LATEX_DICTIONARY, CORE_DICTIONARY, SYMBOLS_DICTIONARY, ALGEBRA_DICTIONA
 export type { LatexDictionaryEntry, LatexDictionary, SerializeLatexOptions, ParseLatexOptions, ApplicationContext, SymbolResolution, LatexString, Parser, Serializer, } from './compute-engine/latex-syntax/types.js';
 export type { ParseDiagnostic } from './compute-engine/types-kernel-serialization.js';
 export type { MathJsonExpression } from './math-json/types.js';
-export declare const version = "0.205.0";
+export declare const version = "0.205.1";
 /**
  * The following properties can be added to any MathJSON expression
  * to provide additional information about the expression.
@@ -94672,8 +94771,8 @@ export declare const EMOJIS: RegExp;
 export declare function validateSymbol(s: unknown): 'valid' | 'not-a-string' | 'empty-string' | 'expected-nfc' | 'unexpected-mixed-emoji' | 'unexpected-bidi-marker' | 'unexpected-script' | 'invalid-first-char' | 'invalid-char';
 export type { MathJsonExpression, MathJsonAttributes, MathJsonNumberObject, MathJsonSymbolObject, MathJsonStringObject, MathJsonFunctionObject, MathJsonDictionaryObject, MathJsonSymbol, } from './math-json/types.js';
 export { isSymbolObject, isStringObject, isFunctionObject, stringValue, operator, operand, symbol, mapArgs, dictionaryFromExpression, } from './math-json/utils.js';
-export declare const version = "0.205.0";
-export declare const version = "0.205.0";
+export declare const version = "0.205.1";
+export declare const version = "0.205.1";
 export { factorRationalPolynomial } from './compute-engine/polynomial/factor-rational.js';
 export type { RationalFactorOptions, RationalFactorization, RationalPolynomialFactor, } from './compute-engine/polynomial/factor-rational.js';
 export type { RationalCoefficient } from './compute-engine/polynomial/exact-field.js';
@@ -94699,7 +94798,7 @@ export { gcd as bigintGcd, lcm as bigintLcm, canonicalInteger as bigintCanonical
 export { gcd as bignumGcd, lcm as bignumLcm, factorial2 as bignumFactorial2, isInMachineRange, } from './compute-engine/numerics/numeric-bignum.js';
 export { gamma, gammaln, erfInv, erfc, erf, bigGammaln, bigGamma, bigDigamma, bigTrigamma, bigPolygamma, bigBeta, bigZeta, bigLambertW, digamma, trigamma, polygamma, beta, zeta, lambertW, besselJ, besselY, besselI, besselK, airyAi, airyBi, fresnelS, fresnelC, sinc, } from './compute-engine/numerics/special-functions.js';
 export { gamma as complexGamma, gammaln as complexGammaln, } from './compute-engine/numerics/numeric-complex.js';
-export declare const version = "{{SDK_VERSION}}";
+export declare const version = "0.205.1";
 export { createJavaScriptRuntime, RUNTIME_VERSION as runtimeVersion, } from './compute-engine/compilation/javascript-runtime.js';
 export { SYS_HELPERS as sysHelpers } from './compute-engine/compilation/javascript-runtime.js';
 export type { JavaScriptRuntime, JavaScriptRuntimeOptions, RuntimeFrameInput, StoredJavaScript, } from './compute-engine/compilation/javascript-runtime.js';
