@@ -8671,7 +8671,7 @@ must be surrounded by curly brackets.
 | :--- | :--- |
 | `positiveInfinity` | The LaTeX string used to represent positive infinity. Default is `"\infty"` $ \infty $. |
 | `negativeInfinity` | The LaTeX string used to represent negative infinity. Default is `"-\infty"` $ -\infty $. |
-| `imaginaryUnit` | The LaTeX string used to represent the imaginary unit symbol, in complex numbers too. Default is `"\imaginaryI"` $ \imaginaryI $ |
+| `imaginaryUnit` | The LaTeX string used to represent the imaginary unit symbol, in complex numbers too. Default is `"\imaginaryI"` $ \imaginaryI $. The parser reads `\imaginaryI` and `\imaginaryJ` as the imaginary unit with every parse option, so LaTeX written with `"\imaginaryJ"` reads back when the parse option is `"j"`. |
 | `bareLogBase` | The base of a `\log` with no subscript in the LaTeX that is written, the counterpart of the parse option. With `"e"`, `["Log", "x"]` is written `\log_{10}(x)`; `["Ln", "x"]` is written `\ln(x)` with either value. **Default:** `10` |
 | `exponentialE` | The LaTeX string used to represent `ExponentialE` and the base of `Exp`. With `exponentialE: "e"`, `["Exp", "x"]` is written `e^{x}`. The round trip holds after canonicalization: a non-canonical parse reads `\exponentialE^{x+1}` as `["Power", "ExponentialE", ...]`, and `\exp(x+1)` as `["Exp", ...]`. Default is `"\exponentialE"` $ \exponentialE $ |
 | `notANumber` | The LaTeX string to represent the number NaN. Default value is `"\operatorname{NaN}"` $ \operatorname{NaN} $. |
@@ -17899,9 +17899,10 @@ f.run({ T: ['A', 3] }); // ➔ 6
 f.run({ T: ['B', 3] }); // ➔ 4
 ```
 
-Any other read of such a tuple (`T` as a whole, `Length(T)`, `T[n]` at an index
-known only at run time, an argument of a function) declines, and so does the
-input on GLSL, in the interval mode and in the `bigint` mode.
+`Length(T)` compiles to the number of parts that the type states. Any other
+read of such a tuple (`T` as a whole, `T[n]` at an index known only at run time,
+an argument of a function) declines, and so does the input on GLSL, in the
+interval mode and in the `bigint` mode.
 
 A JavaScript callback can return a captured list of named tuples with empty
 list fields. The declared field type supplies the element type of the empty
@@ -52727,6 +52728,33 @@ r                  // Error(ErrorCode("incompatible-type", "integer", "1.5"), �
 At a parameter typed `real` or `number`, the body is applied to a name with no
 type and no value: with `function f(x: real) { x^2 }`, `f(x)` gives `x^2`.
 
+The type of a parameter also decides whether a call is applied to each
+element of a list:
+
+- A parameter with **no type** (or `any`, `value`, `expression`, `unknown`)
+  takes its argument whole. A local assigned from it is the same value.
+- A parameter declared **`broadcastable<T>`** is applied to each element of a
+  list, and to each component of a tuple when `T` cannot hold a tuple.
+- Any **other type** is strict: `double([1, 2, 3])` with `x: real` is an
+  `incompatible-type` error.
+- A parameter that is not `broadcastable<T>` takes its argument whole in each
+  call of the map.
+
+```epsil
+function size(v) { length(v) }
+size([1, 2, 3])   // 3
+
+function w(v) { let u = v; mean(u) }
+w([1, 2, 3])      // 2
+
+function double(x: broadcastable<real>) { 2 * x }
+[double([1, 2, 3]), double((1, 2)), double([(1, 2), (3, 4)])]
+// [[2,4,6],(2, 4),[(2, 4),(6, 8)]]
+
+function k(xs: list<number>, n: broadcastable<integer>) { mean(xs) + n }
+k([1, 2, 6], [1, 2])   // [4,5]
+```
+
 A list parameter checks the elements that the list holds:
 
 ```epsil
@@ -61631,10 +61659,11 @@ as `(real, integer) -> boolean`.
 
 ### Function literals
 
-A **function literal** is written with `=>`: `x => 2 * x`,
-`(x, y) => 2 * x + y`. Its parameters can have a type, a default value, a
-rest parameter or a tuple pattern: see
-[Anonymous functions](/operators/#anonymous-functions) and
+A **function literal** is a function that is not bound to a name, written
+with `=>`: `x => 2 * x`, `(x, y) => 2 * x + y`. It is often the argument of
+another function, as in `map(x => 2 * x, xs)`. Its parameters can have a
+type, a default value, a rest parameter or a tuple pattern: see
+[Function literals](/operators/#anonymous-functions) and
 [Functions](/control-flow/#functions). The body can be a `do` block, with
 locals, loops and conditionals.
 
@@ -61694,13 +61723,6 @@ The name of a library function is also a function value:
 // ➔ [[0,0],3]
 ```
 
-### Anonymous functions
-
-A function that is not bound to a name is an **anonymous function**. It is
-often the argument of another function: `map(x => 2 * x, xs)`, or with a
-wildcard, `map(_ * 2, xs)`. See
-[Function literals](/operators/#anonymous-functions).
-
 ### Evaluating a function literal
 
 A function literal is applied by a call, or by [`apply`](#apply):
@@ -61743,19 +61765,32 @@ function that its name denotes where the call is written (see
 
 ### Broadcasting over collections
 
-When a function whose parameters have scalar types is applied to a finite
-list or range, the call is **broadcast**: the function is applied to each
-element, and the result is a list. A function with several parameters is
-applied element by element (zip semantics), and a scalar argument is
-repeated for each element.
+The declared type of a parameter decides how it takes a list argument:
+
+- A parameter declared **`broadcastable<T>`** maps: when its argument is a
+  list or a range, the function is applied to each element, and the result
+  is a list. Inside the body the parameter is a `T`.
+- A parameter with **no declared type** binds its argument whole.
+- A parameter with **another declared type**, such as `real`, accepts only
+  a value of that type: a list is an error.
+
+A function with several `broadcastable<T>` parameters is applied element by
+element (zip semantics). Their lists must have the same length, and a
+scalar argument is repeated for each element.
+
+```epsil
+h(x: broadcastable<number>, y: broadcastable<number>) = x + y
+[h([1, 2, 3], 10), h([1, 2, 3], [10, 20, 30])]
+// ➔ [[11,12,13],[11,22,33]]
+```
+
+A function whose parameter has no declared type still gives a list when its
+body works element by element, as arithmetic does:
 
 ```epsil
 f(x) = x^2 + 1
 [f([1, 2, 3]), f(1..3)]
 // ➔ [[2,5,10],[2,5,10]]
-h(x, y) = x + y
-[h([1, 2, 3], 10), h([1, 2, 3], [10, 20, 30])]
-// ➔ [[11,12,13],[11,22,33]]
 ```
 
 Broadcasting is decided by the **evaluated** argument, not by its written
@@ -61764,41 +61799,47 @@ that returns a list, broadcasts too.
 
 ```epsil
 lst(n) = [n, -n]
-k(x) = 1 if x > 0 else -1
+k(x: broadcastable<real>) = 1 if x > 0 else -1
 k(lst(3))
 // ➔ [1,-1]
 ```
 
-The type of an application follows the same rule: applied to a list, the
-result is a list of the result type; applied to an argument that may be a
-list, such as a call whose result type is not known, it is
-`broadcastable<R>`. For a function literal, `R` is the type of the body,
-with each parameter typed as the element that the call maps over:
+The type of an application follows the same rule: when a list maps at a
+`broadcastable<T>` parameter, the result is a list of the result type `R`.
+For a function literal, `R` is the type of the body, with each parameter
+typed as `T`:
 
 ```epsil
-f(x, y, z) = (-y, z, x)
+f(
+  x: broadcastable<integer>,
+  y: broadcastable<integer>,
+  z: broadcastable<integer>
+) = (-y, z, x)
 type(f([1, 2], [3, 4], [5, 6]))
 // ➔ TypeFrom("list<tuple<integer, integer, integer>>")
 ```
 
 For a function with a declared signature, `R` is the declared result type.
+Without the `broadcastable<integer>` types, each list binds whole, and
+`f([1, 2], [3, 4], [5, 6])` is the tuple of the three lists,
+`([-3,-4], [5,6], [1,2])`.
 
 ### Tuple arguments
 
-A function whose parameter has a **scalar** type (a number type or
-`boolean`) is also applied to each component of a tuple argument, as
-`sin((a, b))` is `(sin(a), sin(b))`. The result is a tuple, with one
-component type for each component. A component that does not have the
-parameter type is an error in its own component.
+A parameter declared `broadcastable<T>`, where `T` cannot hold a tuple
+(a number type or `boolean`), is also applied to each component of a tuple
+argument, as `sin((a, b))` is `(sin(a), sin(b))`. The result is a tuple,
+with one component type for each component.
 
 ```epsil
-g(u: real) = 2 * u
+g(u: broadcastable<real>) = 2 * u
 [g((a, b)), g([(1, 2), (3, 4)])]
 // ➔ [(2a, 2b),[(2, 4),(6, 8)]]
 ```
 
-A list of tuples is mapped over the list, then over each tuple. A parameter
-with no type, or of type `string`, takes the tuple whole:
+A list of tuples is mapped over the list, then over each tuple. With
+`g(u: real)`, both calls are errors: a strict type accepts no tuple and no
+list. A parameter with no type takes the tuple whole:
 
 ```epsil
 ((u) => 7)((a, b))
@@ -61808,29 +61849,12 @@ with no type, or of type `string`, takes the tuple whole:
 Compiled code gives the same tuple: an array on the `javascript` target,
 and a `vecN` on the GLSL target.
 
-### Opting out
+### Taking a list whole
 
-To write a function that takes a list whole instead of each element,
-declare the type of its parameter as `list<…>` or another collection type:
-
-```epsil
-len(L: list<number>) = length(L)
-len([1, 2, 3])
-// ➔ 3
-```
-
-The parameter of a function literal with no type annotation has the type
-`unknown`, which is read as a scalar, so the function broadcasts unless its
-body shows that the parameter is a collection.
-
-The body shows it when it passes the parameter to an operator that takes a
-whole collection: `mean`, `median`, `variance`, `standardDeviation`,
-`mode`, `quartiles`, `max`, `min`, `sum`, `product`, `gcd`, `lcm`,
-`flatten`, `listFrom`, `setFrom` or `tupleFrom`. A list argument then binds
-whole. The parameter is followed through element-wise operators
-(`mean(v^2)`, `sin(v)`), and through a call of another function whose
-parameter binds whole, also a function assigned to a local of the body. A
-scalar argument gives the scalar result.
+A parameter with no declared type takes a list whole, so a function that
+passes its parameter to an operator on a whole collection, such as `mean`,
+`sum` or `max`, gets the whole list. A scalar argument gives the scalar
+result:
 
 ```epsil
 h(v) = mean(v^2)
@@ -61838,31 +61862,18 @@ h(v) = mean(v^2)
 // ➔ [14/3,4]
 [((v) => sum(v^2))([1, 2, 3]), ((v) => max(v))([1, 2, 3])]
 // ➔ [14,3]
-function w(v) { let m = (t) => mean(t); m(v) }
+function w(v) { let u = v; mean(u) }
 w([1, 2, 3])
 // ➔ 2
 ```
 
-Only a use of the parameter itself counts. A local assigned from the
-parameter is not followed, and the function is applied to each element:
+A collection type, such as `list<number>`, also takes the list whole, and
+accepts only a list:
 
 ```epsil
-function w(v) { let u = v; mean(u) }
-w([1, 2, 3])
-// ➔ [1,2,3]
-```
-
-Declare the parameter as a collection to take the list whole. Compiled
-JavaScript follows the same rule.
-
-A function that passes a collection to itself at the position of a
-parameter also takes that parameter whole, and the parameter is inferred as
-`list<any>`:
-
-```epsil
-f(n, s) = s if n == 0 else f(n - 1, [1, 2])
-f(1, [0])
-// ➔ [1,2]
+len(L: list<number>) = length(L)
+len([1, 2, 3])
+// ➔ 3
 ```
 
 ## Working with strings
@@ -61925,7 +61936,7 @@ point is an error:
 
 ```epsil
 unicodeScalars("\u{D800}")
-// ➔ error: invalid unicode codepoint value: U+D800
+// ➔ error: `U+D800` is not a Unicode code point
 ```
 
 ### The `character` type
@@ -61962,11 +61973,11 @@ let c: character = "a"
 type(c)
 // ➔ TypeFrom("character")
 let d: character = "ab"
-// ➔ error: Type error: The value "ab" of type "string" is not compatible with the declared type "character" in `let d: character = "ab"`
+// ➔ error: The value `"ab"` of type `string` is not compatible with the declared type `character`
 function f(c: character) { c }
 let s = "a"
 f(s)
-// ➔ error: Type error: expected `character`, got `string` at `s` in `f(s)`
+// ➔ error: Expected `character`, got `string`
 function f(c: character) { c }
 let s = "a"
 f(characterFrom(s))
@@ -62225,7 +62236,7 @@ it:
 parse(#"\textcolor{blue}{\pi}"#)
 // ➔ pi
 Latex(Hold(Annotated(pi, {"color" -> "blue"})))
-// ➔ "\mathrm{Hold}(\textcolor{blue}{\pi})"
+// ➔ "\operatorname{Hold}(\textcolor{blue}{\pi})"
 ```
 
 When `\textcolor` (or `\color`) wraps an operator alone, such as `=` in
@@ -62248,7 +62259,7 @@ formatting.
 
 ```epsil
 Latex(Hold(Text("Hello ", Annotated("world", {"color" -> "blue"}))))
-// ➔ "\mathrm{Hold}(\text{Hello }\textcolor{blue}{\text{world}})"
+// ➔ "\operatorname{Hold}(\text{Hello }\textcolor{blue}{\text{world}})"
 ```
 
 A `String` converts each of its arguments to text and joins them, so the
@@ -62428,7 +62439,7 @@ A function applied to more arguments than it declares is an
 
 ```epsil
 ((x) => x)(1, 2)
-// ➔ error: Runtime error: unexpected argument
+// ➔ error: Unexpected argument
 ```
 
 Compiled code does not build a function value: a partial application or a
@@ -62593,7 +62604,7 @@ b
 // ➔ 1
 let x: integer = 1
 x = 2.5
-// ➔ error: Static error: `x` has the type `integer`, and the value has the type `2.5` in `x := 2.5`
+// ➔ error: `x` has the type `integer`, and the value has the type `2.5`
 ```
 
 A function is assigned like any other value, `let double = x => 2 * x`, or
@@ -62805,7 +62816,7 @@ of a binder.
 
 ```epsil
 do { c = 5; c * 2 }
-// ➔ error: Static error: `c` is not declared: write `let c = …` in `do {c := 5; c * 2}`
+// ➔ error: `c` is not declared: write `let c = …`
 let c = 1
 do { c = 5; c * 2 }
 // ➔ 10
@@ -62819,9 +62830,9 @@ block runs, also when the assignment is in a branch that is not taken:
 do { let x; x = 3; x * 2 }
 // ➔ 6
 do { let x; x }
-// ➔ error: Runtime error: `x` is read before it has been given a value
+// ➔ error: `x` is read before it has been given a value
 do { let t; if false { t = 1 }; t }
-// ➔ error: Runtime error: `t` is read before it has been given a value
+// ➔ error: `t` is read before it has been given a value
 ```
 
 A local is not read before its declaration. The initial value of a
@@ -62829,7 +62840,7 @@ declaration reads the name outside the block:
 
 ```epsil
 do { y; let y = 1 }
-// ➔ error: Static error: `y` is used before the statement that declares it in this block in `do {y; let y = 1}`
+// ➔ error: `y` is used before the statement that declares it in this block
 let z = 9
 do { let z = z + 1; z }
 // ➔ 10
@@ -62839,7 +62850,7 @@ A second declaration of a name in one block is an error.
 
 ```epsil
 do { let a = 1; let a = 2; a }
-// ➔ error: Static error: variable redeclaration: a in `do {let a = 1; let a = 2; a}`
+// ➔ error: `a` is already declared in this scope. Choose another name. To change the value of a variable, write `a = …`
 ```
 
 An assignment is a statement, never an operand: assignments do not chain.
@@ -62847,7 +62858,7 @@ An assignment is a statement, never an operand: assignments do not chain.
 ```epsil
 let a = 1
 a = a = 2
-// ➔ error: An assignment is a statement, not a value, so assignments do not chain; write two statements, "b := 5; a := b", or "a := (b == 5)" if the comparison was meant
+// ➔ error: Two assignments cannot be chained. Write two statements, `b := 5; a := b`, or `a := (b == 5)` to compare
 ```
 
 A later assignment keeps the type of the local: its declared type, or the
@@ -62857,22 +62868,23 @@ its number of components, whose types are widened. An empty list has
 elements of an unknown type. Another type is an error.
 
 ```epsil
-do { let x = 1; x = "a" }
-// ➔ error: Static error: `x` has the type `number`, and the value has the type `string` in `do {let x = 1; x := "a"}`
+let x = 1
+x = "a"
+// ➔ error: `x` has the type `number`, and the value has the type `string`
 let L = [1, 2]
 L = [1, 2, 3]
 L
 // ➔ [1,2,3]
 let L = [1, 2]
 L = ["a"]
-// ➔ error: Static error: `L` has the type `list<number>`, and the value has the type `list<string^1>` in `L := ["a"]`
+// ➔ error: `L` has the type `list<number>`, and the value has the type `list<string^1>`
 let p = (1, 2)
 p = (3, 4.5)
 p
 // ➔ (3, 4.5)
 let p = (1, 2)
 p = (1, 2, 3)
-// ➔ error: Static error: `p` has the type `tuple<number, number>`, and the value has the type `tuple<integer, integer, integer>` in `p := (1, 2, 3)`
+// ➔ error: `p` has the type `tuple<number, number>`, and the value has the type `tuple<integer, integer, integer>`
 let L = []
 L = ["a"]
 L
@@ -62892,7 +62904,7 @@ function outer() { function inner(x) { x * 3 }; inner(2) }
 outer()
 // ➔ 6
 do { g(2); function g(x) { x + 1 } }
-// ➔ error: Static error: `g` is used before the statement that declares it in this block in `do {g(2); function g(x) {x + 1}}`
+// ➔ error: `g` is used before the statement that declares it in this block
 type(do { function g(x: integer) -> integer { x + 1 }; g })
 // ➔ TypeFrom("(x: integer) -> integer")
 ```
@@ -63131,9 +63143,9 @@ characterFrom("👨‍👩‍👧")
 characterFrom("e\u{301}") == characterFrom("é")
 // ➔ true
 characterFrom("ab")
-// ➔ error: Type error: expected `character`, got `string` at `"ab"` in `characterFrom("ab")`
+// ➔ error: Expected `character`, got `string` at `"ab"`
 characterFrom("")
-// ➔ error: Type error: expected `character`, got `string` at `""` in `characterFrom("")`
+// ➔ error: Expected `character`, got `string` at `""`
 ```
 
 One cluster always segments to itself, so `characterFrom(String(c)) == c`
@@ -63312,13 +63324,13 @@ x + 1
 // ➔ 5
 let x: integer
 x = 2.5
-// ➔ error: Static error: `x` has the type `integer`, and the value has the type `2.5` in `x := 2.5`
+// ➔ error: `x` has the type `integer`, and the value has the type `2.5`
 let x
 x
-// ➔ error: Runtime error: `x` is read before it has been given a value
+// ➔ error: `x` is read before it has been given a value
 const c = 299792458
 c = 3
-// ➔ error: Static error: cannot assign a value to the constant `c` in `c := 3`
+// ➔ error: Cannot assign a value to the constant `c`
 ```
 
 <MathJson name="Declare">
@@ -63438,7 +63450,7 @@ Running a program again replaces its own type declarations.
 
 ```epsil
 function f() { type t = integer; 1 }
-// ➔ error: The type "t" is declared inside a block: types are global, so type declarations are only allowed at the top level of a program
+// ➔ error: The type `t` is declared inside a block. Declare a type at the top level of the program
 ```
 
 <MathJson name="DeclareType">
@@ -63544,7 +63556,7 @@ only when it is the prefix of that base: in base 10, `0b101` is an
 [digitsFrom("0b1", 16), digitsFrom("0x1F", 16)]
 // ➔ [177,31]
 digitsFrom("0b101", 10)
-// ➔ error: Runtime error: unexpected digit: b at `b101`
+// ➔ error: Unexpected digit: b at `b101`
 digitsFrom("z", 36)
 // ➔ 35
 digitsFrom("123456789012345678901234567890")
@@ -63556,9 +63568,9 @@ base outside 2 to 36 an `unexpected-base` error.
 
 ```epsil
 digitsFrom("12", 2)
-// ➔ error: Runtime error: unexpected digit: 2 at `2`
+// ➔ error: Unexpected digit: 2 at `2`
 digitsFrom("12", 37)
-// ➔ error: Runtime error: unexpected base: 37 at `37`
+// ➔ error: Unexpected base: 37 at `37`
 ```
 
 See also [`integerString`](#integerstring), [`baseForm`](#baseform) and
@@ -63797,7 +63809,7 @@ function is applied.
 type((x: integer) => x + 1)
 // ➔ TypeFrom("(x: integer) -> integer")
 ((x: integer) => x + 1)(2.5)
-// ➔ error: Type error: expected `integer`, got `2.5` at `2.5` in `apply((x: integer) => x + 1, 2.5)`
+// ➔ error: Expected `integer`, got `2.5`
 ```
 
 An argument with no value, whose type does not show that it fits, leaves
@@ -63837,7 +63849,7 @@ the float. Compiled code does not make this check.
 ```epsil
 function g(n: integer) -> integer { n / 2 }
 g(5)
-// ➔ error: Runtime error: expected `integer`, got `rational<2.5..2.5>` at `5 / 2`
+// ➔ error: Expected `integer`, got `rational<2.5..2.5>` at `5 / 2`
 function g(n: integer) -> integer { n / 2 }
 N(g(5))
 // ➔ 2.5
@@ -64160,7 +64172,7 @@ integerString(-42)
 integerString(30!)
 // ➔ "265252859812191058636308480000000"
 integerString(5, 37)
-// ➔ error: Runtime error: out of range: 2, 36, 37 at `37`
+// ➔ error: Out of range: 2, 36, 37 at `37`
 [integerString(x), integerString(5, b)]
 // ➔ [IntegerString(x),IntegerString(5, b)]
 ```
@@ -64346,7 +64358,7 @@ let pi = 3
 std::pi + pi
 // ➔ 3 + pi
 Module(Floo)
-// ➔ error: not a library name: Floo
+// ➔ error: The standard library has no `Floo`
 ```
 
 <MathJson name="Module">
@@ -64480,7 +64492,7 @@ gives an `incompatible-type` error for it:
 [2, nothing, 3]
 // ➔ [2,nothing,3]
 1 + nothing
-// ➔ error: Type error: expected `number`, got `nothing` at `nothing` in `1 + nothing`
+// ➔ error: Expected `number`, got `nothing`
 ```
 
 <MathJson name="Nothing">
@@ -64541,9 +64553,9 @@ or `E` exponent) or one of the spellings `oo`, `+oo`, `-oo`, `NaN`,
 [numberFrom("oo"), numberFrom("-oo"), numberFrom("NaN")]
 // ➔ [+oo,-oo,NaN]
 numberFrom("5.")
-// ➔ error: Runtime error: invalid number: 5. at `"5."`
+// ➔ error: Invalid number: 5. at `"5."`
 numberFrom("٣")
-// ➔ error: Runtime error: invalid number: ٣ at `"٣"`
+// ➔ error: Invalid number: ٣ at `"٣"`
 ```
 
 A failure is always an error value, never `NaN`: `NaN` is the result of
@@ -64564,9 +64576,9 @@ With a base (2 to 36), as for `digitsFrom`, only integer numerals are read:
 numberFrom("1010", 2)
 // ➔ 10
 numberFrom("1.5", 16)
-// ➔ error: Runtime error: invalid number: 1.5 at `"1.5"`
+// ➔ error: Invalid number: 1.5 at `"1.5"`
 numberFrom("11", 37)
-// ➔ error: Runtime error: unexpected base: 37 at `37`
+// ➔ error: Unexpected base: 37 at `37`
 ```
 
 See also [`digitsFrom`](#digitsfrom), [`integerString`](#integerstring) and
@@ -64690,7 +64702,7 @@ the mistake.
 
 ```epsil
 padStart("ab", 4, "")
-// ➔ error: Runtime error: unexpected argument
+// ➔ error: Unexpected argument
 ```
 
 Padding counts characters, not display columns: it does not align text in a
@@ -64797,7 +64809,7 @@ reads a value that is not a function as a constant function.
 
 ```epsil
 5 |> 3
-// ➔ error: Type error: expected `function`, got `3` at `3` in `5 |> 3`
+// ➔ error: Expected `function`, got `3` at `3`
 x |> f
 // ➔ f(x)
 ```
@@ -64893,7 +64905,7 @@ function g(x) { x + 1 }
 // ➔ 3
 h(2)
 let h = x => x + 1
-// ➔ error: Static error: `h` is used before the statement that declares it in this block in `h(2)`
+// ➔ error: `h` is used before the statement that declares it in this block
 ```
 
 A declaration sets the contract of its variable. Without an annotation, a
@@ -64914,10 +64926,10 @@ f(3)
 // ➔ 6
 let f = x => x + 1
 f = 3
-// ➔ error: Static error: `f` has the type `function`, and the value has the type `3` in `f := 3`
+// ➔ error: `f` has the type `function`, and the value has the type `3`
 const c = 1
 c = 2
-// ➔ error: Static error: cannot assign a value to the constant `c` in `c := 2`
+// ➔ error: Cannot assign a value to the constant `c`
 ```
 
 Two declarations of one name in one program are an error. A declaration
@@ -64927,7 +64939,7 @@ earlier declaration and give the name a new type.
 ```epsil
 let a = 1
 let a = 2
-// ➔ error: Static error: variable redeclaration: a in `let a = 2`
+// ➔ error: `a` is already declared in this scope. Choose another name. To change the value of a variable, write `a = …`
 ```
 
 The value of a program is the value of its last statement, or `nothing`
@@ -64941,7 +64953,7 @@ An assignment to a name that the program does not declare is an error:
 ```epsil
 c = 5
 c
-// ➔ error: Static error: `c` is not declared: write `let c = …` in `c := 5`
+// ➔ error: `c` is not declared: write `let c = …`
 ```
 
 <MathJson name="Program">
@@ -65051,7 +65063,7 @@ infinite range or collection, and an empty collection are errors.
 
 ```epsil
 random([])
-// ➔ error: Runtime error: out of range: a non-empty collection, []
+// ➔ error: Out of range: a non-empty collection, []
 random([[1, 2], [3, 4]])
 random(interval(-1, 1))
 random([5, 2, 10, 18])
@@ -65095,7 +65107,7 @@ empty list. Only the `k` drawn elements are built, not the domain, so
 withRandomSeed(7, randomChoice(interval(0, 1), 4))
 // ➔ [0.08483070468009213,0.19562714896013578,0.24148300073452322,0.750274109006007]
 randomChoice(1..6, -1)
-// ➔ error: Runtime error: out of range: a count in 0..1000000, -1
+// ➔ error: Out of range: a count in 0..1000000, -1
 ```
 
 <MathJson name="RandomChoice">
@@ -65635,7 +65647,7 @@ stringFrom([72, 101, 108, 108, 111], "utf-8")
 stringFrom([55357, 56607], "utf-16")
 // ➔ "🔟"
 stringFrom("abc", "utf-8")
-// ➔ error: Runtime error: expected `indexed_collection<integer>`, got `string`
+// ➔ error: Expected `indexed_collection<integer>`, got `string`
 ```
 
 <MathJson name="StringFrom">
@@ -65705,7 +65717,7 @@ use `String`.
 stringJoin("abc", "-")
 // ➔ "a-b-c"
 stringJoin(characterFrom("a"))
-// ➔ error: Type error: expected `collection<character | string>`, got `character` at `characterFrom("a")` in `stringJoin(characterFrom("a"))`
+// ➔ error: Expected `collection<character | string>`, got `character`
 ```
 
 #### Migrating from the variadic stringJoin
@@ -65772,7 +65784,7 @@ multiply the number of characters.
 stringRepeat("ab", 0)
 // ➔ ""
 stringRepeat("ab", -1)
-// ➔ error: Runtime error: unexpected argument
+// ➔ error: Unexpected argument
 length(stringRepeat("\u{301}", 3))
 // ➔ 1
 ```
@@ -65848,9 +65860,9 @@ expression stays unevaluated.
 stringReplace("a-b-c", "-", "+", 1)
 // ➔ "a+b-c"
 stringReplace("abc", "", "x")
-// ➔ error: Runtime error: unexpected argument
+// ➔ error: Unexpected argument
 stringReplace("abc", "a", "x", 0)
-// ➔ error: Runtime error: unexpected argument
+// ➔ error: Unexpected argument
 stringReplace(x, "a", "b")
 // ➔ StringReplace(x, "a", "b")
 ```
@@ -66329,7 +66341,7 @@ character conforms where a string is declared.
 Typed(2 + 3, integer)
 // ➔ 5
 Typed("s", integer)
-// ➔ error: Runtime error: expected `integer`, got `string` at `s`
+// ➔ error: Expected `integer`, got `string` at `s`
 ```
 
 <MathJson name="Typed">
@@ -66529,7 +66541,7 @@ starts.
 withRandomSeed(42, [random(), random()])
 // ➔ [0.7367300395263549,0.4498528692283148]
 withRandomSeed(oo, random())
-// ➔ error: Runtime error: out of range: a finite real number or a string, +oo
+// ➔ error: Out of range: a finite real number or a string, +oo
 ```
 
 Blocks nest, and the innermost wins. Each block counts its own draws, so a
@@ -66725,7 +66737,7 @@ If([true, false], 5)
 If([true, false], (1, 2))
 // ➔ [(1, 2),(NaN, NaN)]
 If([true, false], set(1, 2))
-// ➔ error: Type error: expected `list<number | tuple> | number | tuple`, got `set<integer>` at `set(1, 2)` in `If([True, False], set(1, 2))`
+// ➔ error: Expected `list<number | tuple> | number | tuple`, got `set<integer>` at `set(1, 2)`
 ```
 
 **Different lengths.** When the types give both lengths and they differ,
@@ -66735,7 +66747,7 @@ shorter of the two operands.
 
 ```epsil
 If([true, false], [10, 20, 30])
-// ➔ error: Static error: incompatible dimensions at `2 vs 3` in `If([True, False], [10, 20, 30])`
+// ➔ error: Incompatible dimensions at `2 vs 3`
 If([true, false, true], filter(1..10, x => x > 8))
 // ➔ [9,NaN]
 ```
@@ -66900,7 +66912,7 @@ body is the same error: it does not end a loop of the caller.
 
 ```epsil
 Break()
-// ➔ error: "Break()" is only valid inside a "while" or "for" body; the loop context resets at every function and lambda boundary
+// ➔ error: `Break()` is valid only in the body of a `while` or `for` loop, and not in a function inside that body
 ```
 
 <MathJson name="Break">
@@ -67016,7 +67028,7 @@ The keyword `continue` and the call `Continue()` outside a loop are the
 
 ```epsil
 Continue()
-// ➔ error: "Continue()" is only valid inside a "while" or "for" body; the loop context resets at every function and lambda boundary
+// ➔ error: `Continue()` is valid only in the body of a `while` or `for` loop, and not in a function inside that body
 ```
 
 <MathJson name="Continue">
@@ -67148,7 +67160,7 @@ program.
 
 ```epsil
 if true { 5 } else { 1 / "a" }
-// ➔ error: Type error: expected `number`, got `string` at `a` in `1 / "a"`
+// ➔ error: Expected `number`, got `string`
 ```
 
 `if` expressions nest, and `else if` chains them. A function that returns
@@ -67277,7 +67289,7 @@ end the program or the block with the name:
 
 ```epsil
 for i in 1..3 { t = i }
-// ➔ error: Static error: `t` is not declared: write `let t = …` in `do {t := i}`
+// ➔ error: `t` is not declared: write `let t = …`
 let s = 0
 for i in 1..4 { s = s + i }
 s
@@ -67525,7 +67537,7 @@ The body changes no variable declared outside it, also with `+=`:
 ```epsil
 let s = 0
 [s += k parallel for k in 1..3]
-// ➔ error: The body of a parallel comprehension cannot change "s", which is declared outside it; use a "parallel for" loop with "+=" to add to a variable
+// ➔ error: The body of a parallel comprehension cannot change `s`, which is declared outside it. To add to a variable, write a `parallel for` loop with `+=`
 ```
 
 <MathJson name="ParallelComprehension">
@@ -67574,7 +67586,7 @@ A write other than `+=` to a variable declared outside the loop, and a
 ```epsil
 let s = 0
 parallel for k in 1..3 { s = s + k }
-// ➔ error: The body of a "parallel for" loop can change "s", which is declared outside the loop, only with "+=": the passes can run in any order
+// ➔ error: The body of a `parallel for` loop can change `s`, which is declared outside the loop, only with `+=`: the passes can run in any order
 ```
 
 The compiled JavaScript gives the values of the interpreter, also for a
@@ -67687,12 +67699,12 @@ position gives the value of that position. The rules:
 ```epsil
 let L = [1, 3, 5]
 Which(L < 2, foo(L), true, 0)
-// ➔ Which([true,false,false], foo([1,3,5]), true, 0)
+// ➔ [foo([1,3,5]),0,0]
 Which([true, false], 1, true, 3)
 // ➔ [1,3]
 let L = [1, 3, 5]
 If(L < 3, [10, 20], 0)
-// ➔ error: Runtime error: incompatible dimensions at `3 vs 2`
+// ➔ error: Incompatible dimensions at `3 vs 2`
 If([true, false], x > 0)
 // ➔ [0 < x,false]
 If([true, false], Rgb(1, 0, 0))
@@ -67721,7 +67733,7 @@ or `incompatible-dimensions` for two lengths):
 ```epsil
 let L = [1, 3, 5]
 Which(L < 2, (1, 2), true, 5)
-// ➔ error: Type error: expected `list<tuple> | tuple`, got `5` at `5` in `Which(L < 2, (1, 2), True, 5)`
+// ➔ error: Expected `list<tuple> | tuple`, got `5` at `5`
 ```
 
 A relation, such as `x > 0`, is accepted under a list of conditions: it is
@@ -67827,7 +67839,7 @@ nor(true, g("a") > 0)
 // ➔ false
 function g(x) { 1/x }
 equivalent(true, g("a") > 0)
-// ➔ error: Runtime error: expected `number`, got `string` at `a`
+// ➔ error: Expected `number`, got `string` at `a`
 ```
 
 An operand that fails does not stop a short-circuit operator, and an operand
@@ -69189,7 +69201,7 @@ such as a list, a tuple, a range or a string.
 
 Many operations take a function: a predicate for `filter`, `any` or
 `countIf`, a key for `sort` or `groupBy`, a reducer for `reduce`. You can
-write it as an anonymous function, `x => x > 5`, or as an expression with the
+write it as a function literal, `x => x > 5`, or as an expression with the
 placeholder `_`, `_ > 5`:
 
 ```epsil
@@ -69623,7 +69635,7 @@ Coalesce(["a", "b"][99], "none")
 let ps = [(1, 2)]; [isMissing(ps[5]), Coalesce(ps[9], (0, 0))]
 // ➔ [true,(0, 0)]
 let ps = [(1, 2)]; AssertPresent(ps[5])
-// ➔ error: Runtime error: expected present at `At("ps", 5)`
+// ➔ error: Expected present at `At("ps", 5)`
 let ps = [(1, 2)]; pointX(ps[5])
 // ➔ NaN
 ```
@@ -70248,16 +70260,17 @@ let defaults = {"verbose" -> False, "depth" -> 2}
 {...defaults, "verbose" -> True}
 // ➔ {"verbose" -> true, "depth" -> 2}
 {"a" -> 1, "a" -> 2}
-// ➔ error: duplicate dictionary key: a
+// ➔ error: The key `a` is in this dictionary twice. Remove one of the two entries
 ```
 
 There is no `recordFrom`: a record and a dictionary differ only in their
-type. The type of a `dictionaryFrom` call is `dictionary`; a literal with
-the same entries is a record.
+type. The type of a `dictionaryFrom` call is a `dictionary`, whose values
+have the union of the types of the values; a literal with the same entries
+is a record.
 
 ```epsil
 type(dictionaryFrom([("a", 1), ("b", "x")]))
-// ➔ TypeFrom("dictionary")
+// ➔ TypeFrom("dictionary<integer | string>")
 type({"a" -> 1, "b" -> "x"})
 // ➔ TypeFrom("record{a: integer, b: string}")
 ```
@@ -70576,10 +70589,10 @@ Circle(2).radius
 // ➔ 2
 type Circle = tuple<radius: number>
 Circle(2).area
-// ➔ error: Runtime error: `area` is not a field at `Circle(2)`
+// ➔ error: `area` is not a field at `Circle(2)`
 type Circle = tuple<radius: number>
 first(Circle(2))
-// ➔ error: Type error: expected `indexed_collection`, got `Circle` at `Circle(2)` in `first(Circle(2))`
+// ➔ error: Expected `indexed_collection`, got `Circle`
 ```
 
 On an operand whose type is unknown, `Field` stays symbolic:
@@ -70635,7 +70648,7 @@ The predicate must return a boolean:
 
 ```epsil
 filter([1, 2, 3], x => x)
-// ➔ error: Type error: expected `(integer) any -> boolean`, got `(x: integer) -> integer` at `Function(do {x}, x)` in `filter([1, 2, 3], Function(x, x))`
+// ➔ error: Expected `(integer) any -> boolean`, got `(x: integer) -> integer` at `Function(do {x}, x)`
 ```
 
 <MathJson name="Filter">
@@ -71327,7 +71340,7 @@ length(1..oo)
 length(x)
 // ➔ Length(x)
 length(5)
-// ➔ error: Runtime error: expected `collection`, got `5` at `5`
+// ➔ error: Expected `collection`, got `5` at `5`
 ```
 
 The length of `Missing` is `Missing`. A list that holds `Missing` keeps its
@@ -71458,7 +71471,7 @@ itself.
 [..."ab", "c"]
 // ➔ ["a","b","c"]
 [...(1, 2)]
-// ➔ error: Runtime error: spread tuple at `(1, 2)`
+// ➔ error: Spread tuple at `(1, 2)`
 [...5, 6]
 // ➔ [5,6]
 ```
@@ -71606,7 +71619,7 @@ parameters cannot match it is a `callback-arity` error before evaluation.
 
 ```epsil
 map((p, q) => p + q, [1, 2, 3])
-// ➔ error: Static error: Map calls its callback with 1 argument (each element of the collection); `(p, q) => p + q` declares 2 parameters in `map(Function(p + q, p, q), [1, 2, 3])`
+// ➔ error: Map calls its callback with 1 argument (each element of the collection); `(p, q) => p + q` declares 2 parameters
 ```
 
 The same rule holds for every function that takes a callback:
@@ -72243,7 +72256,7 @@ error.
 
 ```epsil
 randomShuffle(1..2000000)
-// ➔ error: Runtime error: out of range: a collection of at most 1000000 elements, 2000000
+// ➔ error: Out of range: a collection of at most 1000000 elements, 2000000
 ```
 
 A permutation of a string is a string, built from the characters of the
@@ -72470,9 +72483,9 @@ rangeOf(xs, [1, 2], last(r) + 1)
 rangeOf([9, 7, 5, 3], [3], 5)
 // ➔ missing
 rangeOf([9, 7, 5, 3], [7], 0)
-// ➔ error: Runtime error: out of range: an index of 1 or more, 0
+// ➔ error: Out of range: an index of 1 or more, 0
 rangeOf([9, 7, 5, 3], [])
-// ➔ error: Runtime error: out of range: a non-empty needle, []
+// ➔ error: Out of range: a non-empty needle, []
 rangeOf(1..oo, [7, 5])
 // ➔ RangeOf(1..oo, [7,5])
 ```
@@ -72727,7 +72740,7 @@ replaceAt([[1, 2], [3, 4]], -1, -1, 9)
 replaceAt([[1, 2], [3, 4]], 5, 1, 9)
 // ➔ ReplaceAt([[1,2],[3,4]], 5, 1, 9)
 replaceAt([1, 2, 3], 1, 1, 9)
-// ➔ error: Runtime error: expected `indexed_collection<integer>`, got `1` at `1`
+// ➔ error: Expected `indexed_collection<integer>`, got `1` at `1`
 ```
 
 A replacement does not change the length of a list. When the value fits the
@@ -73323,7 +73336,7 @@ and gives a string.
 sort("dcba")
 // ➔ "abcd"
 sort(set(3, 1, 2))
-// ➔ error: Type error: expected `indexed_collection`, got `set<integer>` at `set(1, 2, 3)` in `sort(set(3, 1, 2))`
+// ➔ error: Expected `indexed_collection`, got `set<integer>`
 ```
 
 #### The order function
@@ -73569,7 +73582,7 @@ The other functions that take a spec read it the same way, step included.
 sum(k, (k, 1, 10, 2))
 // ➔ 25
 integrate(x, (x, 0, 1, 2))
-// ➔ error: Type error: incompatible type: tuple<symbol, any, any> at `(x, 0, 1, 2)` in `integrate(x, (x, 0, 1, 2))`
+// ➔ error: Incompatible type: tuple<symbol, any, any>
 ```
 
 <MathJson name="Table">
@@ -74256,7 +74269,7 @@ A string that is not a color is an `incompatible-type` error:
 
 ```epsil
 color("nosuchcolor")
-// ➔ error: Runtime error: expected `color`, got `"nosuchcolor"`
+// ➔ error: Expected `color`, got `"nosuchcolor"`
 ```
 
 #### Named colors
@@ -74385,7 +74398,7 @@ A shade is not always the color of the same name: `red` is `#d7170b`, about
 
 ```epsil
 color("grey-500")
-// ➔ error: Runtime error: expected `color`, got `"grey-500"`
+// ➔ error: Expected `color`, got `"grey-500"`
 ```
 
 | Scale | 50 | 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900 | 950 |
@@ -75052,7 +75065,7 @@ pattern, and `"a.c"` would stop meaning `a.c`.
 type(regExp(#"[0-9]+"#))
 // ➔ TypeFrom("regexp")
 isMatch("abc", "b")
-// ➔ error: Type error: expected `regexp`, got `string` at `b` in `isMatch("abc", "b")`
+// ➔ error: Expected `regexp`, got `string`
 ```
 
 A pattern that is not valid is an error where it is written, not at the
@@ -75060,7 +75073,7 @@ first match.
 
 ```epsil
 regExp(#"[0-9"#)
-// ➔ error: Runtime error: invalid value: not a valid regular expression at `"[0-9"`
+// ➔ error: Invalid value: not a valid regular expression at `"[0-9"`
 ```
 
 #### Flags
@@ -75078,7 +75091,7 @@ isMatch("ABC", regExp("b", "i"))
 isMatch("a\nb", regExp("a.b", "s"))
 // ➔ true
 regExp("a", "g")
-// ➔ error: Runtime error: invalid value: the 'g' flag carries mutable match state and is not allowed on a value; use StringMatchAll at `"g"`
+// ➔ error: Invalid value: the `g` flag carries mutable match state and is not allowed on a value; use `StringMatchAll` at `"g"`
 ```
 
 Two patterns are the same value when their pattern text and their flags are
@@ -76122,7 +76135,7 @@ shape. See
 [7, 11] + 3
 // ➔ [10,14]
 [1, 2] + [1, 2, 3]
-// ➔ error: Static error: incompatible dimensions at `2 vs 3` in `[1, 2] + [1, 2, 3]`
+// ➔ error: Incompatible dimensions at `2 vs 3`
 ```
 
 The elements can be symbols, and exact elements, such as rationals and
@@ -76142,7 +76155,7 @@ A tuple and a list cannot be added:
 (1, 2, 3) + (3, 5, 6)
 // ➔ (4, 7, 9)
 (1, 2) + [3, 4]
-// ➔ error: Type error: expected `tuple`, got `list<number>` in `(1, 2) + [3, 4]`
+// ➔ error: Expected `tuple`, got `list<number>`
 ```
 
 <MathJson name="Add" latex={["+"]}>
@@ -76797,7 +76810,7 @@ can be infinite. All three arguments are required.
 [clamp(4.2, -1, 1), clamp(-5, 0, oo), clamp(100, 0, 11)]
 // ➔ [1,0,11]
 clamp(0.42)
-// ➔ error: Static error: a required argument is missing in `clamp(0.42)`
+// ➔ error: A required argument is missing
 ```
 
 <MathJson name="Clamp">
@@ -76879,7 +76892,7 @@ unevaluated.
 
 ```epsil
 complexRoots(1, 0)
-// ➔ error: Runtime error: evaluation error: the arguments do not satisfy the precondition of ComplexRoots
+// ➔ error: Evaluation error: the arguments do not satisfy the precondition of ComplexRoots
 complexRoots(i, 2)
 // ➔ [(0.7071067811865476 + 0.7071067811865475i),(-0.7071067811865477 - 0.7071067811865475i)]
 complexRoots(x, 2)
@@ -77234,13 +77247,14 @@ Factorial function: the product of all positive integers less than or equal to n
 // ➔ [120,2432902008176640000]
 ```
 
-For a non-integer `n`, `n!` is `gamma(n + 1)`. An exact non-integer
-argument stays symbolic, and `N` or a float argument gives the value to the
-engine precision:
+For a non-integer `n`, `n!` is `gamma(n + 1)`. At an exact half-integer,
+`n!` is an exact multiple of `sqrt(pi)`. Another exact non-integer argument
+stays symbolic, and `N` or a float argument gives the value to the engine
+precision:
 
 ```epsil
 [(5/2)!, N((5/2)!), 2.5!]
-// ➔ [(5/2)!,3.32335097044784255118,3.32335097044784255118]
+// ➔ [15/8 * sqrt(pi),3.32335097044784255118,3.32335097044784255118]
 ```
 
 At a negative integer, `n!` is a pole:
@@ -77310,7 +77324,7 @@ Epsil has no `!!` operator: write `factorial2(n)`.
 
 ```epsil
 5!!
-// ➔ error: Unexpected symbol "!!"
+// ➔ error: Unexpected symbol `!!`
 ```
 
 See also: [Double factorial](https://en.wikipedia.org/wiki/Double_factorial).
@@ -77906,7 +77920,7 @@ integers, a swap is not an error: `lambertW(1, 2)` is $W_2(1)$ and
 
 ```epsil
 lambertW(-1, -0.1)
-// ➔ error: Type error: expected `integer`, got `-0.1` at `-0.1` in `lambertW(-1, -0.1)`
+// ➔ error: Expected `integer`, got `-0.1`
 N(lambertW(1, 2))
 // ➔ (-2.401585104868003 + 10.77629951611507i)
 N(lambertW(2, 1))
@@ -78905,7 +78919,7 @@ also when it is the only element.
 [sum([(1, 2), (3, 4)]), sum([[1, 2], [3, 4]])]
 // ➔ [(4, 6),[4,6]]
 sum([True])
-// ➔ error: Runtime error: expected `number`, got `boolean` at `True`
+// ➔ error: Expected `number`, got `boolean` at `True`
 ```
 
 An argument that is not a collection, with no index, is one term. With no
@@ -80816,7 +80830,7 @@ leaves the derivative unevaluated.
 [D(x^5, [x, 3]), D(sin(x^2), x)]
 // ➔ [60x^2,2x * cos(x^2)]
 D(x^5, [x, -1])
-// ➔ error: Static error: expected positive integer at `-1` in `D(x ^ 5, [x, -1])`
+// ➔ error: Expected positive integer at `-1`
 ```
 
 The derivative of a call of an **unknown** function stays symbolic: the
@@ -81675,7 +81689,7 @@ does not converge. A divergent integral is `+oo`, `-oo` or `NaN`.
 [nIntegrate(x^2, 0, 2), nIntegrate(sin, 0, 2), nIntegrate(1/x, 0, 1)]
 // ➔ [2.6666666666666665,1.4161468365471424,+oo]
 nIntegrate(x^2, (0, 2))
-// ➔ error: Type error: expected `number`, got `tuple<integer, integer>` at `(0, 2)` in `nIntegrate(x ^ 2, (0, 2))`
+// ➔ error: Expected `number`, got `tuple<integer, integer>`
 ```
 
 Some convergent integrals cannot be told from divergent ones by quadrature,
@@ -82055,7 +82069,7 @@ an `invalid-algebraic-generator` error.
 
 ```epsil
 algebraicGenerator([-1, 0, 1])
-// ➔ error: Runtime error: invalid algebraic generator
+// ➔ error: Invalid algebraic generator
 algebraicGenerator([-2, 0, 1])
 // ➔ PolynomialRoot(t^2 - 2, t)
 factor(x^2 - 2, x, algebraicGenerator([-2, 0, 1]))
@@ -83073,7 +83087,7 @@ the elements, and the spread `...` lists them:
 (1, 3) in cartesianProduct(set(1, 2), set(3, 4))
 // ➔ true
 cartesianProduct([1, 2], [3, 4])
-// ➔ error: Type error: expected `set`, got `vector<integer^2>` at `[1, 2]` in `cartesianProduct([1, 2], [3, 4])`
+// ➔ error: Expected `set`, got `vector<integer^2>`
 ```
 
 See also: [Cartesian product](https://en.wikipedia.org/wiki/Cartesian_product).
@@ -83560,9 +83574,9 @@ a non-finite argument is a type error, not a symbolic or an infinite result:
 
 ```epsil
 nthPrime(+oo)
-// ➔ error: Type error: expected `integer`, got `+oo` at `positiveInfinity` in `nthPrime(Infinity)`
+// ➔ error: Expected `integer`, got `+oo`
 integerSqrt(NaN)
-// ➔ error: Type error: expected `integer`, got `NaN` at ``NaN`` in `integerSqrt(NaN)`
+// ➔ error: Expected `integer`, got `NaN`
 ```
 
 This is the check that rejects a non-integer, and it reports the same error.
@@ -83571,7 +83585,7 @@ applied.
 
 ```epsil
 integerSqrt(2.5)
-// ➔ error: Type error: expected `integer`, got `2.5` at `2.5` in `integerSqrt(2.5)`
+// ➔ error: Expected `integer`, got `2.5`
 ```
 
 ## Congruences
@@ -83656,14 +83670,13 @@ everywhere: `root(-2, 3)` is the real cube root and `root(-2, 6)` the
 principal sixth root. Several numbered roots of one irreducible polynomial
 are read in its splitting field.
 
-Anything else stays unevaluated, with its argument as written: two radicals
-of different bases (`sqrt(2) + sqrt(3)`), a transcendental number, a float,
-a field of degree above 12, or a polynomial whose irreducibility the
-factorization does not prove.
+Anything else stays unevaluated, with its argument as written: a
+transcendental number, a float, a field of degree above 12, or a polynomial
+whose irreducibility the factorization does not prove.
 
 ```epsil
 minimalPolynomial(sqrt(2) + sqrt(3), x)
-// ➔ MinimalPolynomial(sqrt(2) + sqrt(3), x)
+// ➔ x^4 - 10x^2 + 1
 minimalPolynomial(pi, x)
 // ➔ MinimalPolynomial(pi, x)
 ```
@@ -84197,7 +84210,7 @@ integer is a type error.
 divides(a, b)
 // ➔ Divides(a, b)
 divides(2.5, 5)
-// ➔ error: Type error: expected `integer`, got `2.5` at `2.5` in `divides(2.5, 5)`
+// ➔ error: Expected `integer`, got `2.5`
 ```
 
 <MathJson name="Divides" latex={["\\mid"]}>
@@ -84446,13 +84459,15 @@ extendedGCD(-12)
 // ➔ (12, [-1])
 ```
 
-240 · (-9) + 46 · 47 is 2, the GCD of 240 and 46:
+`extendedGCD(a₁, …, aₙ)` is `(g, [x₁, …, xₙ])`, where `g` is the GCD of
+the arguments and a₁·x₁ + … + aₙ·xₙ = g. 240 · (-9) + 46 · 47 is 2, the GCD
+of 240 and 46:
 
 ```epsil
 extendedGCD(240, 46)
-// ➔ (2, -9, 47)
+// ➔ (2, [-9,47])
 extendedGCD(-12, 18)
-// ➔ (6, 1, 1)
+// ➔ (6, [1,1])
 ```
 
 See also: [Extended Euclidean algorithm](https://en.wikipedia.org/wiki/Extended_Euclidean_algorithm).
@@ -85721,7 +85736,7 @@ polynomialRoot(t^3 - t - 1, t)^3
 N(polynomialRoot(t^2 - 2, t))
 // ➔ PolynomialRoot(t^2 - 2, t)
 polynomialRoot(t^2 - 1, t)
-// ➔ error: Runtime error: invalid algebraic generator
+// ➔ error: Invalid algebraic generator
 ```
 
 <MathJson name="PolynomialRoot">
@@ -86720,7 +86735,7 @@ non-integer order is a type error.
 [clausenCl(41, 1), clausenCl(0, 1), clausenCl(2, x)]
 // ➔ [ClausenCl(41, 1),ClausenCl(0, 1),ClausenCl(2, x)]
 clausenCl(1/2, 1)
-// ➔ error: Type error: expected `integer`, got `rational<0.5..0.5>` at `1 / 2` in `clausenCl(1 / 2, 1)`
+// ➔ error: Expected `integer`, got `rational<0.5..0.5>`
 ```
 
 At the zeros θ = π/3 and θ = 5π/3 of `clausenCl(1, θ)`, the value is an
@@ -87536,9 +87551,9 @@ radians in every angular unit.
 
 ```epsil
 sphericalHarmonicY(1, 0, theta, phi)
-// ➔ cos(theta) * sqrt(3 / (4pi))
+// ➔ (sqrt(3) * cos(theta)) / (2sqrt(pi))
 sphericalHarmonicY(2, 1, theta, phi)
-// ➔ -3sin(theta) * cos(theta) * e^(i * phi) * sqrt(5 / (24pi))
+// ➔ (-sqrt(30) * sin(theta) * cos(theta) * e^(i * phi)) / (4sqrt(pi))
 sphericalHarmonicY(1, 0, 0.5, 0)
 // ➔ 0.428789044141835793788
 N(sphericalHarmonicY(2, 1, 0.7, 0.3))
@@ -87938,7 +87953,7 @@ matrix:
 trace([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])
 // ➔ [5,13]
 determinant([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])
-// ➔ error: Type error: expected `matrix`, got `tensor<integer^(2x2x2)>` at `[[[1, 2], [3, 4]], [[5, 6], [7, 8]]]` in `determinant([[[1, 2], [3, 4]], [[5, 6], [7, 8]]])`
+// ➔ error: Expected `matrix`, got `tensor<integer^(2x2x2)>`
 ```
 
 The engine stores a tensor in a format that is more compact than nested
@@ -88081,9 +88096,9 @@ eigenvalues are positive.
 
 ```epsil
 choleskyDecomposition([[1, 2], [3, 1]])
-// ➔ error: Runtime error: expected symmetric matrix at `[[1,2],[3,1]]`
+// ➔ error: Expected symmetric matrix at `[[1,2],[3,1]]`
 choleskyDecomposition([[1, 2], [2, 1]])
-// ➔ error: Runtime error: expected positive definite matrix at `[[1,2],[2,1]]`
+// ➔ error: Expected positive definite matrix at `[[1,2],[2,1]]`
 ```
 
 The Cholesky decomposition solves a symmetric positive definite system with
@@ -88169,7 +88184,7 @@ for two vectors of length 3, lists or tuples. Its elements can be symbols.
 cross([1, 2, 3], [4, 5, 6])
 // ➔ [-3,6,-3]
 cross([1, 2], [3, 4])
-// ➔ error: Runtime error: incompatible dimensions at `cross product requires two 3-vectors`
+// ➔ error: Incompatible dimensions at `cross product requires two 3-vectors`
 ```
 
 <MathJson name="Cross">
@@ -88254,16 +88269,16 @@ vector, a scalar, or a tensor of more than two axes is not a matrix:
 
 ```epsil
 determinant([[1, 2, 3], [4, 5, 6]])
-// ➔ error: Runtime error: expected square matrix at `[[1,2,3],[4,5,6]]`
+// ➔ error: Expected square matrix at `[[1,2,3],[4,5,6]]`
 determinant(5)
-// ➔ error: Type error: expected `matrix`, got `5` at `5` in `determinant(5)`
+// ➔ error: Expected `matrix`, got `5`
 ```
 
 `det` is another name for `determinant`. Both take one argument:
 
 ```epsil
 det([[1, 2], [3, 4]], 2)
-// ➔ error: Static error: unexpected argument in `det([[1, 2], [3, 4]], 2)`
+// ➔ error: Unexpected argument
 ```
 
 <MathJson name="Determinant" latex={["\\det"]}>
@@ -88313,7 +88328,7 @@ A tensor of more than two axes is an error:
 
 ```epsil
 diagonal([[[1]]])
-// ➔ error: Runtime error: expected square matrix at `[[[1]]]`
+// ➔ error: Expected square matrix at `[[[1]]]`
 ```
 
 <MathJson name="Diagonal">
@@ -88403,7 +88418,7 @@ product, as with
 dot([[1, 2], [3, 4]], [[5, 6], [7, 8]])
 // ➔ [[19,22],[43,50]]
 dot([1, 2], [3, 4, 5])
-// ➔ error: Runtime error: incompatible dimensions at `2 vs 3`
+// ➔ error: Incompatible dimensions at `2 vs 3`
 ```
 
 <MathJson name="Dot">
@@ -88504,7 +88519,7 @@ The elements can be symbols. A closed form that cannot be found leaves
 eigenvalues([[a, 0], [0, b]])
 // ➔ [a,b]
 eigenvalues([[1, 2, 3], [4, 5, 6]])
-// ➔ error: Runtime error: expected square matrix at `[[1,2,3],[4,5,6]]`
+// ➔ error: Expected square matrix at `[[1,2,3],[4,5,6]]`
 ```
 
 <MathJson name="Eigenvalues">
@@ -88618,7 +88633,7 @@ Up to version 0.184.0, `fill(f, (m, n))` built an `m × n` matrix of
 
 ```epsil
 fill((i, j) => i + j, (2, 3))
-// ➔ error: Type error: expected `integer`, got `tuple<integer, integer>` at `(2, 3)` in `fill(Function(i + j, i, j), (2, 3))`
+// ➔ error: Expected `integer`, got `tuple<integer, integer>`
 ```
 
 <MathJson name="Fill">
@@ -88800,9 +88815,9 @@ different lengths and an unknown option are errors.
 
 ```epsil
 fourier([])
-// ➔ error: Runtime error: unexpected argument
+// ➔ error: Unexpected argument
 fourier([1.0, 2], {parameters -> (0, 2)})
-// ➔ error: Runtime error: unexpected argument
+// ➔ error: Unexpected argument
 ```
 
 <MathJson name="Fourier">
@@ -88839,7 +88854,7 @@ same shape.
 hadamardProduct([[1, 2], [3, 4]], [[a, b], [c, d]])
 // ➔ [[a,2b],[3c,4d]]
 hadamardProduct([1, 2, 3], [4, 5])
-// ➔ error: Runtime error: incompatible dimensions at `3 vs 2`
+// ➔ error: Incompatible dimensions at `3 vs 2`
 ```
 
 It is not the [matrix product](/reference/linear-algebra/#matrixmultiply),
@@ -88914,7 +88929,7 @@ integer. A symbolic size leaves it unevaluated.
 
 ```epsil
 identityMatrix(0)
-// ➔ error: Runtime error: expected positive integer at `0`
+// ➔ error: Expected positive integer at `0`
 identityMatrix(n)
 // ➔ IdentityMatrix(n)
 ```
@@ -88960,9 +88975,9 @@ more than two axes is not a matrix:
 
 ```epsil
 inverse([[1, 2, 3], [4, 5, 6]])
-// ➔ error: Runtime error: expected square matrix at `[[1,2,3],[4,5,6]]`
+// ➔ error: Expected square matrix at `[[1,2,3],[4,5,6]]`
 inverse(4)
-// ➔ error: Type error: expected `matrix`, got `4` at `4` in `inverse(4)`
+// ➔ error: Expected `matrix`, got `4`
 ```
 
 For the reciprocal of a number, write `1/x` or `x^(-1)`.
@@ -89162,7 +89177,7 @@ unevaluated. A tensor of more than two axes is an error.
 kernel([[a, b], [c, d]])
 // ➔ Kernel([[a,b],[c,d]])
 kernel([[[1]]])
-// ➔ error: Runtime error: expected matrix at `[[[1]]]`
+// ➔ error: Expected matrix at `[[[1]]]`
 ```
 
 <MathJson name="Kernel" latex={["\\ker"]}>
@@ -89215,7 +89230,7 @@ A matrix that is not square is an error, and a matrix of symbols leaves
 
 ```epsil
 luDecomposition([[1, 2, 3], [4, 5, 6]])
-// ➔ error: Runtime error: expected square matrix at `[[1,2,3],[4,5,6]]`
+// ➔ error: Expected square matrix at `[[1,2,3],[4,5,6]]`
 luDecomposition([[a, b], [c, d]])
 // ➔ LUDecomposition([[a,b],[c,d]])
 ```
@@ -89264,7 +89279,7 @@ dot(inverse([[2, 1], [1, 3]]), [1, 2])
 linearSolve([[1, 2], [2, 4]], [1, 2])
 // ➔ LinearSolve([[1,2],[2,4]], [1,2])
 linearSolve([[1, 2], [3, 4]], [5, 6, 7])
-// ➔ error: Runtime error: incompatible dimensions at `2 vs 3`
+// ➔ error: Incompatible dimensions at `2 vs 3`
 ```
 
 <MathJson name="LinearSolve">
@@ -89432,7 +89447,7 @@ matrixExp([[1, 2, 0], [0, 1, 1], [1, 0, 1]])
 N(matrixExp([[1, 2, 0], [0, 1, 1], [1, 0, 1]]))
 // ➔ [[3.6395373547052547,5.8939373607358645,2.8094316549509672],[1.4047158274754838,3.6395373547052547,2.9469686803679322],[2.9469686803679327,2.8094316549509677,3.639537354705255]]
 matrixExp([[1, 2, 3], [4, 5, 6]])
-// ➔ error: Runtime error: expected square matrix at `[[1,2,3],[4,5,6]]`
+// ➔ error: Expected square matrix at `[[1,2,3],[4,5,6]]`
 ```
 
 <MathJson name="MatrixExp">
@@ -89483,7 +89498,7 @@ second:
 
 ```epsil
 matrixMultiply([[1, 2], [3, 4]], [1, 2, 3])
-// ➔ error: Runtime error: incompatible dimensions at `2 vs 3`
+// ➔ error: Incompatible dimensions at `2 vs 3`
 ```
 
 With two matrices, `*` is the same product. With two vectors, `*` multiplies
@@ -89543,7 +89558,7 @@ matrixPower([[1, 2], [3, 4]], -2)
 matrixPower([[1, 2], [2, 4]], -1)
 // ➔ Inverse([[1,2],[2,4]])
 matrixPower([[1, 2, 3], [4, 5, 6]], 2)
-// ➔ error: Runtime error: expected square matrix at `[[1,2,3],[4,5,6]]`
+// ➔ error: Expected square matrix at `[[1,2,3],[4,5,6]]`
 ```
 
 A half-integer power of an exact 2×2 positive-semidefinite matrix uses its
@@ -89769,7 +89784,7 @@ square. Both sizes must be positive integers.
 onesMatrix(3)
 // ➔ [[1,1,1],[1,1,1],[1,1,1]]
 onesMatrix(0, 2)
-// ➔ error: Runtime error: expected positive integer at `0`
+// ➔ error: Expected positive integer at `0`
 ```
 
 <MathJson name="OnesMatrix">
@@ -89959,7 +89974,7 @@ The shape must be a tuple, also for one axis:
 
 ```epsil
 reshape([1, 2], 2)
-// ➔ error: Type error: expected `tuple`, got `2` at `2` in `reshape([1, 2], 2)`
+// ➔ error: Expected `tuple`, got `2`
 ```
 
 `reshape` is the APL reshape `⍴` and
@@ -90058,7 +90073,7 @@ to write `N`:
 
 ```epsil
 let (U, S, V) = svd([[4, 0], [3, -5]])
-// ➔ error: Runtime error: `SVD([[4,0],[3,-5]])` did not evaluate to a tuple, so it cannot be destructured; if `SVD` needs numeric input, write `N(…)`
+// ➔ error: `SVD([[4,0],[3,-5]])` did not evaluate to a tuple, so it cannot be destructured; if `SVD` needs numeric input, write `N(…)`
 ```
 
 Multiply the factors to get the matrix back:
@@ -90201,7 +90216,7 @@ as a 1×1 matrix. A vector is an error.
 [trace([[a, b], [c, d]]), trace(5)]
 // ➔ [a + d,5]
 trace([1, 2])
-// ➔ error: Runtime error: expected matrix or tensor at `[1,2]`
+// ➔ error: Expected matrix or tensor at `[1,2]`
 ```
 
 For a tensor of more than two axes, `trace` gives the tensor of the traces
@@ -90360,7 +90375,7 @@ matrix, but `zeros(m)` is a list:
 zeroMatrix(3)
 // ➔ [[0,0,0],[0,0,0],[0,0,0]]
 zeroMatrix(0)
-// ➔ error: Runtime error: expected positive integer at `0`
+// ➔ error: Expected positive integer at `0`
 ```
 
 <MathJson name="ZeroMatrix">
@@ -90451,7 +90466,7 @@ collection of numbers here.
 [mean(1, 2, 3), mean([1, 2, 3]), mean(1..10)]
 // ➔ [2,2,11/2]
 mean([[1, 2], [3, 4]])
-// ➔ error: Type error: expected `collection<number> | distribution | number`, got `matrix<integer^(2x2)>` at `[[1, 2], [3, 4]]` in `mean([[1, 2], [3, 4]])`
+// ➔ error: Expected `collection<number> | collection<tuple> | distribution | number`, got `matrix<integer^(2x2)>`
 ```
 
 Exact data gives an exact result.
@@ -91554,7 +91569,7 @@ polynomialFit([(0, 1), (1, 2), (2, 5), (3, 10)], 2)
 polynomialFit([(0, 1), (1, 2), (2, 5), (3, 10)], 2, x)
 // ➔ x^2 + 1
 polynomialFit([(0, 1), (1, 2)], 2)
-// ➔ error: Runtime error: unexpected argument
+// ➔ error: Unexpected argument
 ```
 
 <MathJson name="PolynomialFit">
@@ -91743,13 +91758,13 @@ Fisher–Yates shuffle of the indexes draws exactly `k` elements, so
 
 ```epsil
 randomSample([1, 2, 3], 4)
-// ➔ error: Runtime error: out of range: a count in 0..3, 4
+// ➔ error: Out of range: a count in 0..3, 4
 randomSample([1, 1, 2], 2) in [[1, 1], [1, 2], [2, 1]]
 // ➔ true
 withRandomSeed(42, randomSample(1..100, 3)) == withRandomSeed(42, randomSample(1..100, 3))
 // ➔ true
 randomSample(interval(0, 1), 2)
-// ➔ error: Type error: expected `indexed_collection`, got `set<real>` at `interval(0, 1)` in `randomSample(interval(0, 1), 2)`
+// ➔ error: Expected `indexed_collection`, got `set<real>`
 ```
 
 `Sample`, with a seed argument, was the previous name: wrap `randomSample` in
@@ -91983,17 +91998,18 @@ In Epsil, write a unit as a name or as a string: `quantity(3, m)`,
 name is not a variable: it is not declared, and it does not need a value.
 
 The unit arguments of `unitConvert`, `isCompatibleUnit` and
-`unitDimension` are names or strings too. Four unit symbols cannot be
-written as a name: `in` is a reserved word, and `min`, `lb` and `arcsec` are
-the names of library functions. Write them as a string:
+`unitDimension` are names or strings too. In a unit argument, a name is the
+unit, also when it is the name of a library function, such as `min`, `lb` or
+`arcsec`. The unit `in` cannot be written as a name, because `in` is a
+reserved word. Write it as a string, `"in"`:
 
 ```epsil
-unitConvert(quantity(2, "h"), "min")
+unitConvert(quantity(2, h), min)
 // ➔ 120 min
-[isCompatibleUnit("min", s), unitConvert(quantity(1, "lb"), oz)]
+[isCompatibleUnit(min, s), unitConvert(quantity(1, lb), oz)]
 // ➔ [true,16 oz]
 quantity(1, lb)
-// ➔ 1 Lb
+// ➔ 1 lb
 ```
 
 The vector of `unitDimension` has eight exponents: the seven SI base
@@ -92195,7 +92211,7 @@ such as `percent`:
 [unitConvert(quantity(10, dB), Np), unitConvert(quantity(20, dB), Np)]
 // ➔ [1.151292546497023 Np,2.302585092994046 Np]
 unitConvert(quantity(10, dB), percent)
-// ➔ error: Runtime error: expected `percent`, got `dB`
+// ➔ error: Expected `percent`, got `dB`
 ```
 
 ## Physics constants
@@ -92381,7 +92397,7 @@ quantity(12, cm) + quantity(1, m)
 quantity(1, km) - quantity(1, m)
 // ➔ 0.999 km
 quantity(5, m) + quantity(3, s)
-// ➔ error: Runtime error: expected `m`, got `s`
+// ➔ error: Expected `m`, got `s`
 ```
 
 A product or a quotient combines the units. A unit symbol that appears in
@@ -98383,7 +98399,7 @@ reference-details/README.md.
   anchors={{
     "function-literals": "/reference/core/#function-literals",
     "shorthand-function-literals": "/reference/core/#shorthand-function-literals",
-    "anonymous-functions": "/reference/core/#anonymous-functions",
+    "anonymous-functions": "/reference/core/#function-literals",
     "evaluating-a-function-literal": "/reference/core/#evaluating-a-function-literal",
     "closures": "/reference/core/#closures",
     "broadcasting-over-collections": "/reference/core/#broadcasting-over-collections",
