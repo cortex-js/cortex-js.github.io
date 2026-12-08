@@ -143,7 +143,9 @@ The object holds `ComputeEngine` (the class), `version`, `LatexSyntax`,
 `createDocumentEnvironment`, the type guards (`isExpression`, `isNumber`,
 `isSymbol`, `isFunction`, `isString`, `isCharacter`, `isTensor`,
 `isDictionary`, `isObject`, `isMutableArray`, `isCollection`,
-`isIndexedCollection`), and the helpers `numericValue` and `sym`. Its TypeScript type is
+`isIndexedCollection`), the helpers `numericValue` and `sym`, and
+`mapsEveryOperand`, which tells whether an operator definition maps over every
+collection operand. Its TypeScript type is
 `ComputeEngineGlobal`. The type guards test the structure of an expression,
 so they work on an expression made by another copy of the bundle.
 
@@ -1216,7 +1218,6 @@ property.
 | `expected-expression`          | an expression was expected inside an enclosure (parentheses)                                                     |
 | `assignment-to-list-element`   | `d["x"] := v` with a string index, `L[k] := v` in a `let` statement or a `where` item, and `n_{k} := v` outside a block are not supported; `L[k] := v` alone is `L := ReplaceAt(L, k, v)`, and gives this error at evaluation when `L` has no value |
 | `assignment-to-library-function` | `a+b := v`, `\sin(x) := v` and `N_n := v` are not supported: the assignment would replace a function of a library; declare the name first with `ce.declare()` to replace it |
-| `expected-set-builder-separator` | a set builder `\{x \| …\}` uses a bar as the separator; write `\mid` or `:` instead                            |
 | `unexpected-command`           | the command is unknown, or not applicable in the current parsing context                                         |
 | `unexpected-token`             | the character does not apply to the current parsing context                                                      |
 | `incompatible-type`          | the type of the provided argument does not match the expected type                                                         |
@@ -2080,6 +2081,14 @@ flowchart TD
       being evaluated. Conversely, the `ReleaseHold` function will force an
       evaluation.
 
+      `IsSame` compares its arguments as written, so
+      `["IsSame", ["Add", 1, 1], 2]` is `False`. An argument of `IsSame`
+      wrapped in `ReleaseHold` or `Evaluate` is evaluated before the
+      comparison: `["IsSame", ["Evaluate", ["Add", 1, 1]], 2]` is `True`.
+      Another lazy function, such as `Block` or `Sum`, evaluates such an
+      argument itself, when it evaluates its other arguments: after the
+      statements before it, or for each value of the index.
+
    2. If an argument is a `["Sequence"]` expression, treat each argument of the
       sequence expression as if it was an argument of the function. If the
       sequence is empty, ignore the argument.
@@ -2240,7 +2249,7 @@ By default, when parsing or boxing an expression, they are put in canonical
 form. For example, fractions are automatically reduced to their simplest form,
 and arguments are sorted in a standard way.
 
-The expressions \\( \\frac{1}{10} \\) and \\( \\frac{2}{20} \\) are
+The expressions \\( \\frac\{1\}\{10\} \\) and \\( \\frac\{2\}\{20\} \\) are
 structurally equal because they get put into a canonical form when parsed,
 in which the fractions are reduced.
 
@@ -2393,6 +2402,45 @@ therefore a very strong indication, not a formal proof. This is the only tier
 that can answer from sampling; `isSame()` and `isEqual()` never do.
 :::
 
+**To tell two expressions that differ from two that could not be decided**,
+use `lhs.checkIdentity(rhs)`, for example to check the answer of a reader. It
+gives `{ result: 'identical' }` when `isIdenticallyEqual()` is `true`, and
+`{ result: 'different', at }` when the two expressions have finite values that
+differ at the point `at`, which gives a number to each free variable.
+Otherwise, it gives `{ result: 'undecided' }`.
+
+```live show-line-numbers
+const r = ce.parse('x+1').checkIdentity(ce.parse('x+2'));
+console.log(r.result);          // "different"
+console.log(r.at.x.toString()); // "0"
+console.log(ce.parse('(x+1)^2').checkIdentity(ce.parse('x^2+2x+1')).result);
+```
+
+A point is in the type of each free variable: after `ce.declare('n', 'integer')`,
+`(-1)^{2n}` against `1` is `'undecided'`, since the two are equal for each
+integer. When an assumption names a free variable, no point is used and the
+result is `'identical'` or `'undecided'`.
+
+**The identity is on the domain of the free variables**: the assumptions about
+them and their types. The proof simplifies each side with these facts, so a
+question with a domain, such as "with \\( x > 0 \\), simplify
+\\( \\sqrt\{x^2\} \\)", can check the answer of a reader.
+
+```live show-line-numbers
+ce.declare('x', 'real');
+ce.assume(ce.parse('x > 0'));
+console.log(ce.parse('\\sqrt{x^2}').isIdenticallyEqual(ce.parse('x')));  // true
+console.log(ce.parse('|x|').checkIdentity(ce.parse('x')).result);        // "identical"
+console.log(ce.parse('\\sqrt{x^2}').isIdenticallyEqual(ce.parse('-x'))); // undefined
+```
+
+A type such as `real<0..>` gives the same result. The domain is used only when
+each free variable is known to be non-negative, because some rules of
+`simplify()` are wrong at a negative number: with \\( x \\ne 0 \\),
+\\( x > -1/2 \\) or \\( x > y \\), the result stays `undefined`. A form that
+`simplify()` does not reduce stays undecided too: with \\( x > 0 \\),
+\\( \\sqrt\{x^2\}+1 \\) against \\( x+1 \\) is `undefined`.
+
 
 ### Smart Comparison: `is()`
 
@@ -2428,10 +2476,11 @@ that require evaluation, such as `\sin(\pi)`.
 | `lhs.is(rhs)`                            | Smart check: structural first, then numeric evaluation fallback for constant expressions (within `engine.tolerance`). For literal numbers, same as `isSame()`. |
 | `lhs.isEqual(rhs)`                       | Arithmetic equality (evaluation, then an exact compare of the values, with no tolerance). May return `undefined`. |
 | `lhs.isIdenticallyEqual(rhs)`            | Identity in all free variables (expansion, simplification, sampling). May return `undefined`. |
+| `lhs.checkIdentity(rhs)`                 | Identity in all free variables, with a point at which two different expressions have different values: `'identical'`, `'different'` or `'undecided'`. |
 | `lhs.match(rhs) !== null`                | Pattern match                          |
 | `ce.expr(["Equal", lhs, rhs]).evaluate()` | Synonym for `lhs.isEqual(rhs)`                |
 | `ce.expr(["IdenticallyEqual", lhs, rhs]).evaluate()` | Synonym for `lhs.isIdenticallyEqual(rhs)` |
-| `ce.expr(["IsSame", lhs, rhs]).evaluate()` | Synonym for `lhs.isSame(rhs)`, comparing the operands as written (they are not canonicalized) |
+| `ce.expr(["IsSame", lhs, rhs]).evaluate()` | Synonym for `lhs.isSame(rhs)`, comparing the operands as written (they are not canonicalized). An operand wrapped in `Evaluate` is compared by its value: `["IsSame", ["Evaluate", ["Add", 1, 1]], 2]` is `True` |
 | `ce.expr(["Same", lhs, rhs]).evaluate()`  | Synonym for `lhs.isSame(rhs)` (Epsil `===`). Always decides. In the body of a function literal or a binder (`Sum`, a loop), a parameter or a binder variable is replaced by its argument first, so `["Any", ["List", 1, 2, 3], ["Function", ["Same", "e", 2], "e"]]` is `True`. |
 
 </div>
@@ -2805,6 +2854,19 @@ working precision, so `["Add", ["N", "Pi", 30], 1]` evaluates to
 `4.14159265358979323846`. The reference page for
 [`N`](/compute-engine/reference/core/#n) describes the precision and accuracy
 goals `["N", expr, ["List", p, a]]`.
+
+Near a positive or negative zero, real `Digamma` uses extra working digits
+to recover precision lost when subtracting nearly equal values. For negative
+arguments, it estimates that loss from the two terms of the reflection formula.
+For an exact rational argument it recomputes the quotient at the higher
+precision. If the precision limit is reached before the requested digits
+can be resolved, the call stays unevaluated.
+
+A special function of a complex argument (`Digamma`, `Gamma`, `Zeta`,
+`HurwitzZeta`) is computed in machine floating point. Its value has about 16
+correct digits at every precision, and so does an expression that uses it:
+with `ce.precision = 50`, `Digamma(2 + i) + π` displays 50 digits in its real
+part, of which about 16 are correct.
 
 :::info[Each engine has its own precision]
 The precision of an engine applies to the computations of that engine only.
@@ -3215,10 +3277,76 @@ engine versions: tune the budget by measuring, and keep a `withTimeLimit` span
 outside it. A spent budget throws a `CancellationError` with
 `cause: "step-budget"` and the span's `label` as its `attribution`.
 
+### Derivative budgets
+
+The search for the closed form of a derivative takes time in proportion to
+the number of nodes of the expressions it builds, and the closed form of a
+deeply nested expression is large. A closed form is worth its search only
+when you evaluate it often enough: a compiled closed form is faster than a
+numeric derivative at each point, but the search is paid once. You know how
+often an expression is evaluated; the engine does not.
+
+`ce.withDerivativeBudget({ nodes, label }, fn)` runs `fn` with a budget of
+`nodes` nodes for the symbolic differentiations it makes: the evaluation of
+`D` and `Derivative`, and the closed form that a compilation looks for. The
+differentiations that another computation makes for itself (an integral, a
+limit, a series) are not limited and take nothing from the budget.
+
+```js
+const f = ce.parse("\\sqrt{x+\\sqrt{x+\\sqrt{x+\\sqrt{x}}}}");
+
+ce.withDerivativeBudget({ nodes: 50, label: "my-app:row" }, () => {
+  const d = ce.expr(["D", f, "x"]).evaluate();
+  console.log(d.operator);               // ➔ "D"  (not differentiated)
+  console.log(ce.derivativeBudgetSpent); // ➔ true
+});
+
+ce.withDerivativeBudget({ nodes: 500, label: "my-app:row" }, () => {
+  const d = ce.expr(["D", f, "x"]).evaluate();
+  console.log(d.operator);                   // ➔ "Add"  (the closed form)
+  console.log(ce.derivativeBudgetSpent);     // ➔ false
+  console.log(500 - ce.derivativeNodesLeft); // ➔ 97
+});
+```
+
+A differentiation that needs more nodes than the budget has left **declines**:
+`D(…)` stays unevaluated, as when the engine finds no closed form, and a
+compilation to JavaScript uses a numeric derivative. Nothing is thrown.
+`ce.derivativeBudgetSpent` tells this decline from "no closed form".
+
+- A differentiation takes from the budget the nodes of the expressions it
+  builds, each node once, or the number of nodes of its largest result when
+  that is more. For one derivative this is usually the number of nodes of the
+  closed form (97 above). It is not a bound on the size of the evaluated
+  result: when the derivative calls functions that you defined, the
+  evaluation writes out their bodies after the differentiation, and the
+  result can have more nodes than the budget was charged. Size a budget from
+  `nodes - ce.derivativeNodesLeft`, not from the size of a result.
+- The budget is one total for the span. Once a differentiation has declined
+  because of it, the budget has 0 left and every later differentiation of
+  the span declines at once.
+- Spans nest: a differentiation is limited by the smallest remaining budget
+  of the enclosing spans and counts against each of them. It can therefore
+  decline because of an enclosing span while `ce.derivativeNodesLeft`, which
+  reads the innermost budget, is above 0. Use one span around each
+  derivative when one large derivative must not take the budget of the
+  others.
+- The engine has its own limit of 25,000 nodes for one differentiation. A
+  larger budget does not raise it, and a decline at that limit does not set
+  `ce.derivativeBudgetSpent`.
+- A derivative that the engine already computed is served from its memo and
+  takes nothing from the budget. A decline that the budget caused is not
+  kept: the same derivative is differentiated again, and closes, outside the
+  span.
+- The count is the same on every machine for one differentiation on one
+  engine state. Like a step, a node is an opaque unit that is not comparable
+  across engine versions: size the budget again on a new version, by reading
+  `nodes - ce.derivativeNodesLeft` in a span with a large budget.
+
 ### Reading the state of the current span
 
 The engine checks its deadline only inside its own work (evaluation,
-canonicalization). Two read-only properties tell your own code where the
+canonicalization). These read-only properties tell your own code where the
 current span stands:
 
 <div className="symbols-table">
@@ -3228,13 +3356,15 @@ current span stands:
 | `ce.timeRemaining` | Milliseconds left before the earliest deadline of the active spans, `0` or less once it has passed. `Infinity` when no active span has a time limit (outside any span, or in a step budget with no time limit around it). A spent step budget does not change it. |
 | `ce.stepBudgetSpent` | `true` when a step budget of the current span, or of an enclosing one, is spent. Always `false` outside any span. |
 | `ce.stepsLeft` | The steps left in the budget of the innermost `withStepBudget` span, negative once it is spent; `undefined` when no step budget is active. Inside the span, `steps - ce.stepsLeft` is the number of steps used, and `ce.stepsLeft < 0` tells that this span's budget, not an enclosing one, is spent. |
+| `ce.derivativeBudgetSpent` | `true` when a differentiation declined because of the derivative budget of the current span, or of an enclosing one. Always `false` outside any span. |
+| `ce.derivativeNodesLeft` | The nodes left in the budget of the innermost `withDerivativeBudget` span, never negative; `undefined` when no derivative budget is active. Inside the span, `nodes - ce.derivativeNodesLeft` is what the differentiations of the span took. |
 
 </div>
 
-Both properties describe the span that is active in the current synchronous
+These properties describe the span that is active in the current synchronous
 code. Code that runs after an `await` is outside the span, even when the
-`await` is inside the `withTimeLimit` callback: it reads `Infinity` and
-`false`.
+`await` is inside the `withTimeLimit` callback: it reads `Infinity`, `false`
+and `undefined`.
 
 A loop of your own that runs inside a span, and does work the engine does not
 see (walking expressions, building a list), reads `ce.timeRemaining` to stop
@@ -3351,6 +3481,38 @@ const result = executeEpsil(ce, 'let n = 0\nwhile true { n += 1 }', {
 result.value.op2.string;
 // ➔ "timeout"
 ```
+
+A time limit does not protect the host from a program that allocates without
+bound: a browser tab can run out of memory in a few seconds. The option
+`allocationLimit` of `executeEpsil()` and `executeEpsilAsync()` is the number
+of elements that the collections made during the run may have in total: the
+operands of a list or of another expression, the code units of a string, the
+cells of an array, the entries of a dictionary and the fields of an object.
+When the run passes it, the
+statement that is running gets the error value
+`["Error", message, "allocation-limit"]`, and no later statement runs:
+
+```js
+const result = executeEpsil(
+  ce,
+  'let xs = [1, 2, 3, 4]\nfor i in 1..30 { xs = sort(join(xs, xs)) }',
+  { allocationLimit: 1_000_000 }
+);
+result.value.op2.string;
+// ➔ "allocation-limit"
+```
+
+The count is the total of what the run makes, not the size of what is still in
+memory: a collection that the program makes and then drops counts too, so
+`xs = append(xs, i)` repeated `n` times counts about `n²/2` elements. A lazy
+collection counts only the elements that are made: `sum(join(xs, xs))` reads
+the elements one at a time and makes no list. A collection is counted when it
+is made, so one operation can make one collection past the limit before the
+run ends; `arrayFrom` and `stringRepeat` check the limit before they allocate.
+On `executeEpsilAsync()`, the collections that another evaluation on the engine
+makes while the run waits count too.
+The collections that the code of a compiled statement makes (the `compile` and `compile-only` modes) are not
+counted.
 
 ## Asynchronous Evaluation
 
@@ -3725,19 +3887,22 @@ This partial canonicalization:
 Unlike the full canonical form, it does **not** evaluate numeric expressions:
 \\(3 \times 2\\) stays as `["Multiply", 2, 3]` rather than being folded to `6`.
 
-You can combine this with `isIdenticallyEqual()` to give differentiated
+You can combine this with `checkIdentity()` to give differentiated
 feedback:
 
 ```js
 const goodAnswer = ce.parse(answerLatex, { form: ['Flatten', 'Order'] });
 const input = ce.parse(inputLatex, { form: ['Flatten', 'Order'] });
 
+const check = goodAnswer.checkIdentity(input);
 if (goodAnswer.isSame(input)) {
   // Correct method — structurally equivalent
-} else if (goodAnswer.isIdenticallyEqual(input)) {
+} else if (check.result === 'identical') {
   // Right answer but wrong method
+} else if (check.result === 'different') {
+  // Incorrect: `check.at`, when present, is a point where the values differ
 } else {
-  // Incorrect
+  // Could not be decided
 }
 ```
 
@@ -3936,6 +4101,63 @@ To limit either declaration to part of a computation, declare it inside a
 scope (see [Scope](#scope)); the constant is restored when the scope is
 exited.
 
+## Using `max`, `gcd` or `mean` as a Name
+
+In LaTeX, some upright words are the names of library functions:
+`\operatorname{gcd}` and `\mathrm{gcd}` are `GCD`, `\mathrm{max}` is `Max`,
+`\operatorname{mean}` is `Mean`. The same is true for `min`, `lcm`, `rank`,
+`sign`, `round`, `floor`, `exp`, `log`, `det`, `sin` and the other
+trigonometric names. A variable or a function of yours with one of these
+names is written with the same word, so without a declaration it is read as
+the library function:
+
+```js
+console.log(ce.parse("\\mathrm{max}+1").json);
+// ➔ ["Max", 1]
+```
+
+**To use one of these names, declare it before parsing anything that mentions
+it.** A declaration shadows the library function for that scope:
+
+```js
+ce.declare("max", "real");
+console.log(ce.parse("\\mathrm{max}+1").json);
+// ➔ ["Add", "max", 1]
+
+ce.declare("gcd", "function");
+console.log(ce.parse("\\operatorname{gcd}(x, y)").json);
+// ➔ ["gcd", "x", "y"]
+```
+
+Five things are worth knowing before you do this:
+
+- **The command is still the library function.** `\max(a, b)` is `Max` and
+  `\gcd(x, y)` is `GCD` in every scope. Only the upright word
+  (`\mathrm{max}`, `\operatorname{max}`) is read as your name.
+- **A variable does not take the call form.** When the name is declared with
+  a type that is not a function, the word directly before an opening
+  parenthesis (`(`, `\left(`, `\bigl(`, `\lparen`) is still the library
+  function: with `max` declared as a number, `\mathrm{max}(a, b)` is
+  `["Max", "a", "b"]`. To multiply such a variable by a parenthesized factor,
+  write the product with `\cdot`, `\times` or a space command (`\,`). A
+  subscript belongs to the variable: with `log` declared as a number,
+  `\operatorname{log}_2(x)` is not a logarithm; write `\log_2(x)`. A name
+  declared as a function takes the call form: `\operatorname{gcd}(x, y)`
+  above is your `gcd`.
+- **Only an explicit declaration counts**: `ce.declare()`, `ce.assign()`, or
+  a fact of the `resolveSymbol` handler of `ce.parse()`. A name that an
+  earlier expression only used does not change how LaTeX is read.
+- **Declare before parsing.** A name that only the LaTeX introduces is read
+  before anything declares it: without `ce.declare("max", …)`, the parameter
+  of `f(\mathrm{max}) := \mathrm{max} + 1` is read as `Max`.
+- **A library function without a command is written with its word.** `Mean`
+  is written `\operatorname{mean}(x)`. In a scope that declares `mean` as a
+  function, this LaTeX is read as a call of your `mean`, so the library
+  function does not survive a serialize-and-reparse round trip there. A
+  variable named `mean` does not have this effect. MathJSON is not affected:
+  `["Mean", "x"]` and `["mean", "x"]` are different names. If you need both
+  functions in LaTeX, choose another name for yours.
+
 ## Undeclared Symbols
 
 Parsing or boxing an expression does not declare its symbols. A symbol with
@@ -4124,6 +4346,15 @@ Learn more about **types**.<Icon name="chevron-right-bold" />
 
 To provide a more explicit definition for the symbol, you can [define it
 using a LaTeX](#definitions-using-latex) expression, or an [explicit declaration](#explicit-declarations) using the `ce.declare()` method.
+
+### Redefining the Name of a Library Function
+
+A function that you define with the name of a library function, such as
+`Sqrt` or `Sin`, replaces it in its scope. The rules of `D` and `Integrate`
+build their results by name, so in that scope a derivative or an integral of
+another library function can contain your function: with your own `Sqrt`
+defined as `y ↦ y + 100`, the derivative of `Arcsin(x)` is `1/(101 − x²)`.
+Give your functions names that the library does not use.
 
 ### Declarations are Scoped
 
@@ -4515,7 +4746,7 @@ nested call starts a new evaluation of `node`, which calls the handler again,
 without end.
 
 **A name is declared once per scope.** Declaring it again throws
-`The symbol "double" is already declared in this scope`. This also applies
+``The symbol `double` is already declared in this scope``. This also applies
 when the first declaration had no `signature`: an `evaluate` handler alone, a
 flag such as `lazy`, or a description is enough to make the name taken. To
 change an existing definition, pass a patch with only the fields to change and
@@ -4525,7 +4756,7 @@ the option `{ extend: true }`:
 // On a new engine, the first declaration of the name
 ce.declare("double", { evaluate: ([x]) => x.mul(2) });
 
-// Throws: The symbol "double" is already declared in this scope
+// Throws: The symbol `double` is already declared in this scope
 ce.declare("double", { evaluate: ([x]) => x.mul(3) });
 
 // Replaces the definition with one that has the new handler
@@ -4661,10 +4892,27 @@ ce.box(["scale", ["List", 1, 2, 3], ["List", 1, 2]]).evaluate();
 // ➔ an incompatible-type error: `factor` is a number
 ```
 
-The `broadcastable: true` flag of a definition, which maps every parameter,
-is deprecated: declare `broadcastable<T>` at each parameter that maps
-instead. The flag still works, and the engine warns once for each operator
-that sets it.
+The signature alone says which parameters map. A definition that gives the
+key `broadcastable`, with `true` or with `false`, throws an error: declare
+`broadcastable<T>` at each parameter that maps instead.
+
+To ask whether an operator maps every collection operand element by element,
+call `mapsEveryOperand()` with its definition:
+
+```js
+import { mapsEveryOperand } from "@cortex-js/compute-engine";
+mapsEveryOperand(ce.lookupDefinition("Sin").operator);
+// ➔ true
+mapsEveryOperand(ce.lookupDefinition("Max").operator);
+// ➔ false
+mapsEveryOperand(ce.lookupDefinition("scale").operator);
+// ➔ false: `factor` takes its argument whole
+```
+
+It is `true` for a library operator whose every parameter is declared
+`broadcastable<T>`, and for an operator with an `evaluate` handler whose every
+parameter is declared `broadcastable<T>` with a `T` that holds neither a list
+nor a tuple.
 
 The optional `description` and `keywords` properties make a definition easier
 to discover with `ce.searchDefinitions()`. The search includes definition
@@ -5535,7 +5783,7 @@ expression that may hold a number or a value of a kind (a parameter typed
 ce.declare("g", "gf8");
 const f = compile(ce.parse("g + \\operatorname{GF8}(2)"));
 f.success;  // ➔ false
-f.error;    // ➔ "Could not compile: g: the input g of type gf8"
+f.error;    // ➔ "Could not compile: g: the input `g` of type `gf8`"
 ```
 
 Of the library kinds, only `Enclosure` compiles, on the `interval-js` target
@@ -5788,8 +6036,8 @@ f.run({ x: { lo: 0, hi: 1 } });
 ce.box(["Add", ["Sin", ["Enclosure", 0, 1]], 1]).N();
 // ➔ Enclosure(1, 1.841470984807897)
 compile(ce.parse("x + 1"), { to: "javascript", fallback: false });
-// ➔ throws a CompileDeclineError: Could not compile: x: the input x of
-//   type enclosure
+// ➔ throws a CompileDeclineError: Could not compile: x: the input `x` of
+//   type `enclosure`
 ```
 
 The runner checks the value of each input whose type can hold an
@@ -6908,8 +7156,31 @@ operator for differentiation and compilation: after
 `D(sqrt(sin(x)), x)` is `cos(x) / (2sqrt(sin(x)))`. The rule: a definition of
 a library name is the library operator when its `evaluate`, `canonical`,
 `compile`, `derivative` and `evaluateAsync` handlers are the same function
-objects as the library's, and its `lazy` and `broadcastable` flags have the
-same values.
+objects as the library's, its `lazy` flag has the same value, and it maps
+every operand when the library operator does (`mapsEveryOperand()`).
+
+A copy maps over a list as the original does while the types of its
+parameters are the same. A copy with other parameter types is decided by its
+own signature: after
+`ce.declare('S', { ...ce.lookupDefinition('Sin').operator, name: 'S', signature: '(number) -> number' })`,
+`S([1, 2])` is an `incompatible-type` error.
+
+An extension that adds an overload with `addSignature` keeps the mapping when
+no parameter of the added overload takes a list or a tuple whole
+(`'(string) -> number'`). An added overload that takes one whole
+(`'(list<real>) -> real'`) ends the mapping: the handler receives each
+collection argument whole.
+
+To add trailing options to an operator and keep the mapping of its first
+operand, declare that parameter `broadcastable<T>` in the added overload:
+after
+`ce.declare('IsPrime', { addSignature: '(broadcastable<number>, any*) -> boolean' }, { extend: true })`,
+`IsPrime([5, 7])` is `[True, True]` and `IsPrime([5, 8], x)` is
+`[True, False]`: the first operand maps, and the trailing operands are taken
+whole. A position maps when an overload declares it `broadcastable<T>` and no
+other overload can take a list there whole. With
+`'(number, any*) -> boolean'`, `any*` takes a list whole, so the mapping ends
+and `IsPrime([5, 7])` is an `incompatible-type` error.
 
 A copy declared under another name keeps that name. After
 `const { name, ...sin } = ce.lookupDefinition('Sin').operator; ce.declare('MySin', sin)`,
@@ -7072,7 +7343,9 @@ written, canonical and bound in the caller's scope but unevaluated; reading a
 parameter in the body evaluates the argument there, and a structural operator
 (`Head`, `Tail`, `Hold`) sees the expression itself. A hold definition is
 installed as a `lazy` operator and is single-clause: a second clause, or a
-value-typed (literal) parameter, is refused.
+value-typed (literal) parameter, is refused. A hold `DefineFunction` that is a
+statement of a `Block` installs the definition in the scope of the block, and
+the later statements of the block call it as a hold function.
 
 ```js
 ce.assign('a', 3);
@@ -7085,6 +7358,15 @@ console.log(ce.box(['f', ['Add', 'a', 1]]).evaluate().toString());
 
 The same attributes dictionary carries the other definition attributes:
 
+- `hold: ["e"]` — in place of `hold: True`, a list of parameter names: only
+  the arguments of these parameters are held (in Epsil, a `hold` marker on a
+  parameter: `f(hold e, n) = …`). The other arguments are evaluated before
+  the body runs and are checked against the types of their parameters, when
+  the call is canonicalized and when it is evaluated, as in a function
+  without `hold`. Such a definition is not `lazy`: a held operand has the
+  operand role `held`. With `a` assigned `3` and the function
+  `["Function", ["List", ["Head", "e"], "n"], "e", "n"]`, the call
+  `f(a + 1, a + 1)` is `["List", "Add", 4]`.
 - `bind: ["i"]` — with `hold`, the named parameters are **bound variables**:
   the call must pass a symbol there, and the parameter is substituted by that
   symbol in the body (`hold mySum(body, bind i, n) = Sum(body, i, 1, n)`),
@@ -7390,6 +7672,61 @@ the normalized LaTeX input. Explicit application decisions are encoded in raw
 MathJSON and survive later canonicalization or JSON transport; they do not
 declare the symbol. Both handlers can be set per parse or on `ce.latexOptions`.
 
+### Notations Read by the Type of Their Operand
+
+Some notations have two common meanings. The parser picks one from the
+declared type of the operand, and keeps the other reading for every other
+operand:
+
+| LaTeX | Operand | MathJSON |
+| :--- | :--- | :--- |
+| `\bar{z}` | not a list | `["Conjugate", "z"]`, as `\overline{z}` |
+| `\bar{L}`, `\bar{[1, 2, 3]}` | a list, a vector or a tuple; a list literal | `["Mean", "L"]` |
+| `\mathbb{P}(A)` | | `["P_doublestruck", "A"]`, a function application |
+| `\mathbb{P}` | | `"Primes"`, the set of prime numbers |
+| `\mathbb{E}[X]` | | `["E_doublestruck", "X"]`, as `\mathbb{E}(X)` |
+| `S^c`, `S^{c}`, `\overline{S}` | a set | `["Complement", "S"]` |
+| `B^c`, `\overline{B}` | not a set | `["Power", "B", "c"]`, `["Conjugate", "B"]` |
+| `\text{Var}(X)` | | `["Var", "X"]`, as `\operatorname{Var}(X)` |
+| `\mathbf{u} \cdot \mathbf{v}` | two bold symbols declared as vectors | `["Dot", "u_bold", "v_bold"]` |
+| `\mathbf{u} \cdot \mathbf{v}` | other symbols | `["Multiply", "u_bold", "v_bold"]` |
+
+A set is a symbol declared as a set, a number set such as `\mathbb{Q}`, or a
+set expression such as `(A \cup B)^c`. A braced number set that has a closure,
+`\overline{\mathbb{R}}`, keeps the conjugate reading. A word in `\text{…}`
+is the name of a function only when it starts with an uppercase letter
+(`\text{Var}`, `\text{Area}`) and the `(` follows it directly. It keeps the
+text reading when it starts with a lowercase letter (`\text{when}`,
+`\text{sin}`), when it is a keyword, when the parser reads it as a function of
+its own, when it names an operator of the library (`\text{If}`, `\text{Hold}`),
+when it is declared as a value that is not a function, or when any space
+comes before the `(` (`\text{Var} (X)`, `\text{Speed}\ (\mathrm{m/s})`,
+`\text{Area}~(x)`). The call reading needs a ComputeEngine: a `LatexSyntax`
+parser with no engine cannot tell a library operator from a function of
+yours, and keeps the text reading for every word.
+
+The type is the one known when the LaTeX is parsed. A list bound earlier in
+the same parse, as in `x \coloneq [1, 2, 3]; \bar{x}`, has no type yet, so
+`\bar{x}` reads as `["Conjugate", "x"]`. Declare `x` before the parse, or write
+`\operatorname{mean}(x)`.
+
+```js
+ce.declare('L', 'list<real>');
+ce.declare('S', 'set<real>');
+ce.declare('u_bold', 'vector');
+ce.declare('v_bold', 'vector');
+
+ce.parse('\\bar{z}').json;     // ["Conjugate", "z"]
+ce.parse('\\bar{L}').json;     // ["Mean", "L"]
+ce.parse('S^c').json;          // ["Complement", "S"]
+ce.parse('\\mathbb{P}(A)').json; // ["P_doublestruck", "A"]
+ce.parse('\\mathbf{u} \\cdot \\mathbf{v}').json; // ["Dot", "u_bold", "v_bold"]
+```
+
+A `\log` with no subscript is the common logarithm, `["Log", "x"]`. The parse
+option `bareLogBase: "e"` reads it as the natural logarithm, as `\ln`; see
+[Other Parsing Options](#other-parsing-options).
+
 ### Geometry Notation
 
 Geometry commands parse to **inert structural heads**: they capture the notation
@@ -7558,7 +7895,7 @@ themselves.
 | `Superdagger` | $$ x^\dagger$$ |                                                                |
 | `Superminus`  | $$ x^-$$       |                                                                |
 | `Superplus`   | $$ x^+$$       |                                                                |
-| `Superstar`   | $$ x^*$$       | When the argument is a complex number, indicate the conjugate. |
+| `Superstar`   | $$ \mathbb{Z}^*$$ | A `*` superscript on a number set. On any other operand, `x^*` is `ConjugateTranspose(x)`, as `x^\ast` is. |
 
 </div>
 
@@ -7579,6 +7916,10 @@ part of the symbol name:
 | `A_{max}` | `A_max` | Multi-letter subscript becomes part of symbol name |
 | `x_{ij}` | `x_ij` | Common for matrix indices |
 | `T_{max}` | `T_max` | Common for named subscripts |
+
+When it writes such a symbol, the Compute Engine writes a subscript that is a
+word of three or more letters upright: `T_max` is written `T_{\mathrm{max}}`,
+and `x_ij` is written `x_{ij}`.
 
 Complex subscripts (containing operators, commas, or parentheses) create
 `Subscript` expressions that can be used in arithmetic:
@@ -8118,6 +8459,7 @@ parsing as for serialization.
 | `preserveLatex` | If `true`, the expression will be decorated with the LaTeX fragments corresponding to each element of the expression. The top-level expression, that is the one returned by `parse()`, will include the verbatim LaTeX input that was parsed. The sub-expressions may contain a slightly different LaTeX, for example with consecutive spaces replaced by one, with comments removed, and with some low-level LaTeX commands replaced, for example `\egroup` and `\bgroup`. **Default:** `false` |
 | `diagnostics` | When `true` and `strict` is `false`, the result has a `parseDiagnostics` array. Each entry reports a reading choice that has a second common reading, with a code that starts with `ambiguous-`, the source span (`start`, `end`) and a `detail` object. The reading does not change. Codes include `ambiguous-digit-groups` (`2 3` is read as `23`), `ambiguous-letter-run` (`eps` is read as `e·p·s`), `ambiguous-denominator` (`1/2x` is read as `1/(2x)`), `ambiguous-exponent-end` (`x^2y` is read as `x^2·y`), `ambiguous-implicit-subscript` (`x2` is read as `x_2`), `ambiguous-function-argument` (`sin x y` is read as `sin(x·y)`), `ambiguous-constant-name` (`e = 1.6e-19`), `ambiguous-log-base` (`log(x, 2)`) and `ambiguous-sign` (`x = ±1`). For example, `ce.parse('y = 2 3', { strict: false, diagnostics: true }).parseDiagnostics` is `[{ code: "ambiguous-digit-groups", start: 4, end: 7, detail: { digits: "23" } }]`. In strict mode the array is empty. **Default:** `false` |
 | `onAmbiguity` | `"report"` keeps the reading and reports the diagnostic when `diagnostics` is `true`. `"error"` replaces the smallest expression that holds the source span of each `ambiguous-*` diagnostic by an `Error` node whose code is the diagnostic code and whose argument is the source text: `ce.parse('y = 2 3', { strict: false, onAmbiguity: 'error' }).json` is `["Equal", "y", ["Error", "'ambiguous-digit-groups'", ["LatexString", "'2 3'"]]]`. It works without `diagnostics: true`. In strict mode the option has no effect. **Default:** `"report"` |
+| `bareLogBase` | The base of a `\log` with no subscript: `10` reads `\log x` as `["Log", "x"]`, the common logarithm; `"e"` reads it as `["Ln", "x"]`, as `\ln x`. A subscript gives the base in both cases (`\log_2 x`). `ce.parse('\\log x', { bareLogBase: "e" }).json` is `["Ln", "x"]`. A host that parses the LaTeX it stores again passes the same value to the serialize option `bareLogBase`: with `"e"`, `ce.box(["Log", "x"]).toLatex({ bareLogBase: "e" })` is `\log_{10}(x)`, which reads back as `["Log", "x"]`, and `["Ln", "x"]` is written `\ln(x)`. **Default:** `10` |
 
 ```js
 ce.parse('x + 0.5', { parseNumbers: "rational" }).print();
@@ -8330,7 +8672,8 @@ must be surrounded by curly brackets.
 | `positiveInfinity` | The LaTeX string used to represent positive infinity. Default is `"\infty"` $ \infty $. |
 | `negativeInfinity` | The LaTeX string used to represent negative infinity. Default is `"-\infty"` $ -\infty $. |
 | `imaginaryUnit` | The LaTeX string used to represent the imaginary unit symbol, in complex numbers too. Default is `"\imaginaryI"` $ \imaginaryI $ |
-| `exponentialE` | The LaTeX string used to represent `ExponentialE` and the base of `Exp`. With `exponentialE: "e"`, `["Exp", "x"]` is written `e^{x}`. Default is `"\exponentialE"` $ \exponentialE $ |
+| `bareLogBase` | The base of a `\log` with no subscript in the LaTeX that is written, the counterpart of the parse option. With `"e"`, `["Log", "x"]` is written `\log_{10}(x)`; `["Ln", "x"]` is written `\ln(x)` with either value. **Default:** `10` |
+| `exponentialE` | The LaTeX string used to represent `ExponentialE` and the base of `Exp`. With `exponentialE: "e"`, `["Exp", "x"]` is written `e^{x}`. The round trip holds after canonicalization: a non-canonical parse reads `\exponentialE^{x+1}` as `["Power", "ExponentialE", ...]`, and `\exp(x+1)` as `["Exp", ...]`. Default is `"\exponentialE"` $ \exponentialE $ |
 | `notANumber` | The LaTeX string to represent the number NaN. Default value is `"\operatorname{NaN}"` $ \operatorname{NaN} $. |
 | `prettify` | If `true`, the output will be formatted to be more human-readable. Default is `false`. |
 | `invisibleMultiply` | A LaTeX string to use as an invisible multiply operator between expressions. Use `"\cdot"` to use a $ \cdot $. Default is `""`. |
@@ -8339,6 +8682,7 @@ must be surrounded by curly brackets.
 | `missingSymbol` | A LaTeX string to use when a symbol is missing. Default is `"\placeholder{}"` $ \placeholder{} $. |
 | `dmsFormat` | When `true`, serialize angle quantities in degrees-minutes-seconds format (e.g., `9°30'`). When `false` (default), use decimal degrees. |
 | `angleNormalization` | Normalize angles during serialization. `"none"` (default): no normalization. `"0...360"`: normalize to $[0, 360)$. `"-180...180"`: normalize to $[-180, 180]$. |
+| `tupleStyle` | How to spell a tuple. `"auto"` (default): the parenthesized list `(a,b)`, except for a tuple with an operand that is or can be a list of numbers, which is spelled `\operatorname{Tuple}(…)` because the parenthesized list parses back as a list of points (`PointList`). `"parentheses"`: always the parenthesized list, for a display that is not parsed back. |
 
 ```live
 console.log(parse("3\\frac{1}{4}").toLatex({ 
@@ -8349,7 +8693,9 @@ console.log(parse("3\\frac{1}{4}").toLatex({
 ### Customizing the Serialization Style
 
 In addition, the keys `applyFunctionStyle`, `groupStyle`, `powerStyle`, 
-`rootStyle`, `fractionStyle`, `logicStyle` and `numericSetStyle` 
+`rootStyle`, `fractionStyle`, `logicStyle`, `numericSetStyle`,
+`absoluteValueStyle`, `differentialSpaceStyle`, `openIntervalStyle`,
+`inequalityStyle`, `emptySetStyle` and `impliesStyle`
 can be used to customize the serialization of specific types of expressions.
 
 
@@ -8534,6 +8880,88 @@ console.log(parse("x \\in \\Z").toLatex({
 | `"regular"`     |     |     |
 | `"interval"`    |     |     |
 | `"set-builder"` |     |     |
+
+#### Absolute Value
+
+**To customize the bars of an absolute value**, use the `absoluteValueStyle`
+style option handler.
+
+```live
+console.log(parse("|-x|").toLatex({
+  absoluteValueStyle: () => "lvert"
+}));
+```
+
+| Value                    |                   |
+| :----------------------- | :---------------- |
+| `"left-right"` (default) | `\left\|-x\right\|` |
+| `"lvert"`                | `\lvert-x\rvert`    |
+| `"bar"`                  | `\|-x\|`            |
+
+With `"bar"`, an absolute value whose body holds a bar of its own (a nested
+absolute value) is written with `\left|{…}\right|`, so that it reads back as
+written: `\left|{|x||y|}\right|`.
+
+#### Differential
+
+**To remove the thin space before the differential of an integral**, use the
+`differentialSpaceStyle` style option handler.
+
+```live
+console.log(parse("\\int \\sin x\\,dx").toLatex({
+  differentialSpaceStyle: () => "none"
+}));
+```
+
+| Value                    |                                     |
+| :----------------------- | :---------------------------------- |
+| `"thin-space"` (default) | `\int\!\sin(x)\, \differentialD x` |
+| `"none"`                 | `\int\!\sin(x) \differentialD x`    |
+
+#### Open Interval
+
+**To write an open interval with reversed brackets** (the ISO 80000-2
+notation), use the `openIntervalStyle` style option handler.
+
+```live
+console.log(parse("x \\in (a, b)").toLatex({
+  openIntervalStyle: () => "reversed-brackets"
+}));
+```
+
+| Value                     |                           |
+| :------------------------ | :------------------------ |
+| `"parentheses"` (default) | `x\in\lparen a, b\rparen` |
+| `"reversed-brackets"`     | `x\in\rbrack a, b\lbrack` |
+
+A half-open interval keeps a parenthesis with either value: `(a, b]` is
+written `\lparen a, b\rbrack`. The forms `\rbrack a, b\lbrack` and `]a, b[`
+are read as an open interval. The half-open forms `]a, b]` and `[a, b[` are not
+read as intervals: they would be confused with a list.
+
+#### Inequality, Empty Set and Implication
+
+The `inequalityStyle`, `emptySetStyle` and `impliesStyle` style option
+handlers choose the command of `LessEqual` and `GreaterEqual`, of `EmptySet`
+and of `Implies`.
+
+```live
+console.log(parse("x \\le y").toLatex({
+  inequalityStyle: () => "leqslant"
+}));
+console.log(parse("A \\cap B = \\emptyset").toLatex({
+  emptySetStyle: () => "varnothing"
+}));
+console.log(parse("p \\implies q").toLatex({
+  impliesStyle: () => "Rightarrow"
+}));
+```
+
+| Option            | Default                 | Other                       |
+| :---------------- | :---------------------- | :-------------------------- |
+| `inequalityStyle` | `"le"`: `x\le y`        | `"leqslant"`: `x\leqslant y` |
+| `emptySetStyle`   | `"emptyset"`: `\emptyset` | `"varnothing"`: `\varnothing` |
+| `impliesStyle`    | `"implies"`: `p\implies q` | `"Rightarrow"`: `p\Rightarrow q` |
 
 ## Customizing the LaTeX Dictionary
 
@@ -8728,6 +9156,14 @@ Each entry in the LaTeX dictionary is an object with the following properties:
   
   For example, if `symbolTrigger` is `floor`, the LaTeX
   command `\mathrm{floor}` or `\operatorname{floor}` will trigger the entry.
+
+  A function or expression entry yields to a declaration of its word, when
+  the entry reads the word as another name: the entry
+  `{ symbolTrigger: "gcd", parse: "GCD" }` reads `\operatorname{gcd}(x, y)`
+  as `GCD`, and as a call of `gcd` after `ce.declare("gcd", "function")`. An
+  entry whose `name`, or whose `parse` when it is a name, is the word itself
+  is always used. See
+  [Using `max`, `gcd` or `mean` as a Name](/compute-engine/guides/symbols/#using-max-gcd-or-mean-as-a-name).
 
   Only one of `latexTrigger` or `symbolTrigger` should be provided. 
   
@@ -9227,7 +9663,7 @@ operator used as a value, such as the `Sin` in `["Map", "xs", "Sin"]`.
 
 The reason is that most entries describe a notation that needs operands. With
 no operands, the entry for `Factorial` gives `!` and the entry for `Abs` gives
-`\vert\vert`, and these do not read back as the symbol. So the default is the
+`\left|\right|`, and these do not read back as the symbol. So the default is the
 spelling that always reads back: `\mathrm{Name}`.
 
 ```js
@@ -9285,7 +9721,7 @@ the entries apply to all of them.
 ```js
 ce.declare("Sq", "(number) -> number");
 ce.box(["Sq", 3]).latex;
-// ➔ \mathrm{Sq}(3)
+// ➔ \operatorname{Sq}(3)
 
 ce.latexSyntax.addEntries([
   { name: "Sq", kind: "function", latexTrigger: "\\operatorname{sq}" },
@@ -10233,9 +10669,8 @@ with a list selects a clause for each element.
 An operator defined with a JavaScript `evaluate` handler follows the same
 rule: its handler is called once per element at each parameter that the
 signature declares `broadcastable<T>`, and receives the argument whole at
-every other parameter. The `broadcastable: true` flag of a definition is
-deprecated: it maps every parameter, and the engine warns once for each
-operator that sets it.
+every other parameter. A definition that gives the key `broadcastable`
+throws an error: the signature alone says which parameters map.
 
 Note that a bare undeclared symbol does **not** type as broadcastable: in
 `2x`, the symbol `x` is inferred to be a number by the arithmetic itself.
@@ -10805,6 +11240,11 @@ ce.assign("fib", ce.box(["Function",
 // ➔ throws: the body writes outside the function ... which requires
 //   declaring the `scope` effect
 
+// The `Assign` operator gives the refusal as an error value.
+ce.box(["Assign", "fib", ["Function",
+  ["Block", ["Assign", "counter", ["Add", "counter", 1]], "n"], "n"]]).evaluate();
+// ➔ Error(ErrorCode("scope-not-declared", "fib"))
+
 // Accepted: `scope` opts in.
 ce.declare("bump", { type: "(number) scope -> number" });
 ce.assign("bump", ce.box(["Function",
@@ -10884,7 +11324,7 @@ ce.assign("g", ce.box(["Function", ["h", "n"], "n"]));
 
 // Refused: `g` calls `h`, and the new body of `h` draws from the random stream.
 ce.assign("h", ce.box(["Function", ["Add", ["Random"], "n"], "n"]));
-// ➔ throws: Operator Definition "g": the body infers the effects `random`,
+// ➔ throws: Operator Definition `g`: the body infers the effects `random`,
 //   which the declared effects `pure` do not cover
 ce.box(["g", 2]).evaluate().print();
 // ➔ 4
@@ -11454,7 +11894,7 @@ type annotation naming a type variable is an unknown-type error:
 
 ```plaintext
 function f<T>(x: T) -> T { let y: T = x; y }
-// ➔ Unknown type "T"
+// ➔ Unknown type `T`
 ```
 
 **The result is a trusted ascription.** Nothing verifies that the body
@@ -11946,7 +12386,14 @@ ce.type("tuple<number, number>").couldMatch("list<tuple<number, number>>");
 // ➔ false  (a point is not a list of points)
 
 ce.type("list<integer>").couldMatch("list<string>");
+// ➔ true  (witness: the empty list)
+
+ce.type("list<integer>").couldMatch("list<string>", { nonEmpty: true });
 // ➔ false
+
+// A range is a non-empty list of integers
+ce.type("range").couldMatch("list<integer^3>");
+// ➔ true  (witness: `Range(1, 3)`; `matches()` is `false`)
 ```
 
 The `never` type has no values, so nothing could be one — the one place 
@@ -12362,8 +12809,8 @@ ce.box("P").evaluate();
 
 ce.declare("s", "string");
 ce.assign("s", ce.parse("a + 1"));
-// ➔ throws: The value "a + 1" of type "real" is not compatible with the
-//   type "string"
+// ➔ throws: The value `a + 1` of type `integer` is not compatible with the
+//   type `string`
 ```
 
 Compiled code does not test the value: it reads the symbol as a value of its
@@ -12751,7 +13198,7 @@ ce.type("value").matches("gf8");      // ➔ false
 ```js
 ce.declare("t", "gf8");
 ce.assign("t", 2);
-// ➔ throws: The value "2" of type "2" is not compatible with the type "gf8"
+// ➔ throws: The value `2` of type `2` is not compatible with the type `gf8`
 ce.type("gf8 | integer").matches("number"); // ➔ false
 ```
 
@@ -12767,8 +13214,8 @@ ce.box(["Quantity", 2, "m"]).type;            // ➔ quantity
 ce.type("measurement").matches("real");       // ➔ false
 ce.declare("s", "real");
 ce.assign("s", ce.box(["Measurement", 2, 0.1]));
-// ➔ throws: The value "2.00 ± 0.10" of type "measurement" is not compatible
-//   with the type "real"
+// ➔ throws: The value `2.00 ± 0.10` of type `measurement` is not compatible
+//   with the type `real`
 ```
 
 The library kinds differ in where their values are accepted:
@@ -13464,9 +13911,10 @@ and `UnitDimension` accept a string too:
 ["Quantity", 120, "min"]
 ```
 
-In Epsil, a string is the way to write a unit whose name is also the name of
-a function, such as `min` (minute) or `lb` (pound): a bare `min` is the
-function `Min`. Write `unitConvert(quantity(2, h), "min")`.
+In Epsil, a name in a unit operand is the unit also when it is the name of a
+function, such as `min` (minute) or `lb` (pound):
+`unitConvert(quantity(2, h), min)` gives `120 min`. In another place, a bare
+`min` is the function `Min`.
 
 
 ## Parsing LaTeX with Units
@@ -13481,6 +13929,26 @@ console.log(parse('9.8\\,\\mathrm{m/s^{2}}'));
 
 console.log(parse('3\\,\\text{kg}'));
 ```
+
+A compound unit can also be written in these forms, which give the same
+quantity:
+
+- a spacing command (`\,`, `\:`, `\;`) between two units in one `\mathrm{...}`:
+  `9.8\,\mathrm{m\,s^{-2}}`;
+- a run of units: `9.8\,\mathrm{m}\,\mathrm{s}^{-2}`;
+- a fraction of units: `15.9\,\frac{\mathrm{N}}{\mathrm{m}}`, or
+  `15.9\,\frac{\mathrm N}{\mathrm m}`, where `\mathrm` applies to one letter.
+
+```js example
+ce.parse('9.8\\,\\mathrm{m}\\,\\mathrm{s}^{-2}').json;
+// ➔ ["Quantity", 9.8, ["Divide", "m", ["Power", "s", 2]]]
+
+ce.parse('15.9\\,\\frac{\\mathrm N}{\\mathrm m}').json;
+// ➔ ["Quantity", 15.9, ["Divide", "N", "m"]]
+```
+
+A plain space in `\mathrm{...}` is not a product: TeX does not show it, so
+`\mathrm{m s}` is `\mathrm{ms}`, the millisecond.
 
 A `\text{...}` is a unit only after a number, or as an operand of a product, a
 quotient, a power or a root, as in `2\text{ USD}/\text{lb}` or
@@ -14202,6 +14670,54 @@ The field can be given by a root of a rational number (`\sqrt{2}`,
 engine cannot answer stays unevaluated; it is never factored over the
 rationals instead.
 
+### Testing the Written Form
+
+`IsExpanded`, `IsCollected`, `IsFactored` and `IsLowestTerms` test the form of
+an expression as it is written, for example the answer to a question that
+asks to expand, to factorise or to reduce a fraction. Parse the expression
+with `form: "raw"` and wrap it in `Hold`, because the canonical form already
+changes it: it reduces $ \frac{2}{4} $ to $ \frac{1}{2} $.
+
+```javascript
+const isForm = (op, latex) =>
+  ce.box([op, ['Hold', ce.parse(latex, { form: 'raw' }).json]]).evaluate().json;
+
+isForm('IsLowestTerms', '\\frac{2}{4}');
+// ➔ "False"
+
+isForm('IsExpanded', '(a+b)^2');
+// ➔ "False"
+
+isForm('IsExpanded', 'a^2+2ab+b^2');
+// ➔ "True"
+
+isForm('IsCollected', 'a^2+ab+ba+b^2');
+// ➔ "False"
+
+isForm('IsFactored', '(x-1)(x+1)');
+// ➔ "True"
+
+isForm('IsFactored', '6x+4');
+// ➔ "False"
+```
+
+- `IsCollected`: no two terms of a sum have the same monomial part (`2x+3x`),
+  no term repeats a factor (`x\cdot x`) or has two number factors
+  (`2\cdot 3x`), and there is no term `0`, factor `1` or exponent `1`.
+- `IsExpanded`: the expression is collected, no product has a sum as a factor,
+  and no sum is raised to an integer power other than $ -1 $. A denominator can
+  be a sum ($ \frac{1}{x+1} $).
+- `IsFactored`: each factor is irreducible over the rationals, as `Factor`
+  finds it, no factor has an integer content greater than 1 (`6x+4`), and like
+  factors are written as one power (not `(x+1)(x+1)`).
+- `IsLowestTerms`: no fraction has a numerator and a denominator whose integer
+  coefficients have a common factor ($ \frac{2}{4} $, $ \frac{2x}{4} $). A
+  common factor that is not a number, as in $ \frac{x^2-1}{x-1} $, is not looked
+  for.
+
+An operand that is not in a `Hold` is read in its canonical form:
+`\operatorname{IsLowestTerms}(\frac{2}{4})` is `True`.
+
 ### Partial Fraction Decomposition
 
 For decomposing rational expressions into simpler fractions, use `PartialFraction`:
@@ -14216,7 +14732,9 @@ evaluate('\\operatorname{PartialFraction}(\\frac{3x+5}{(x+1)^2}, x)').latex;
 
 This supports distinct and repeated linear factors, irreducible quadratic factors, and improper fractions (polynomial division is performed first). `Apart` is available as an alias for `PartialFraction`.
 
-When a `Divide` expression has a denominator already in factored form (a product or power), `simplify()` automatically applies partial fraction decomposition if the result is simpler. This means `\frac{1}{(x+1)(x+2)}` is automatically simplified without needing to call `PartialFraction` explicitly.
+When a `Divide` expression has a denominator already in factored form (a product or power), `simplify()` applies partial fraction decomposition if the result is simpler: `\frac{2x+3}{(x+1)(x+2)}` becomes `\frac{1}{x+1}+\frac{1}{x+2}`. A quotient whose decomposition is not simpler is kept: `\frac{1}{(x+1)(x+2)}`.
+
+In the other direction, `simplify()` puts a small sum of polynomial quotients over one denominator, and cancels the common factors, if the result is simpler: `\frac{1}{x}+\frac{1}{y}` becomes `\frac{x+y}{xy}`. A sum whose quotient is not simpler is kept: `\frac{1}{x+1}+\frac{1}{x+2}`. To put any sum of quotients over one denominator, use `Together`.
 
 <ReadMore path="/compute-engine/reference/arithmetic/" > Read more about
 <strong>Polynomial Arithmetic</strong> <Icon name="chevron-right-bold" /></ReadMore>
@@ -14672,11 +15190,11 @@ loadIntegrationRules(ce);
 const expr = ce.parse("\\int (3x^2+2x+1)\\,dx");
 for (const step of expr.explain("Integrate").steps)
   console.log(step.value.latex, "—", step.description);
-// ➔ \int\!1\,\mathrm{d}x+\int\!2x\,\mathrm{d}x+\int\!3x^2\,\mathrm{d}x — Integrate term by term: ∫(u+v) dx = ∫u dx + ∫v dx
-// ➔ x+\int\!2x\,\mathrm{d}x+\int\!3x^2\,\mathrm{d}x — The integral of a constant: ∫c dx = c·x
-// ➔ x+2\int\!x\,\mathrm{d}x+\int\!3x^2\,\mathrm{d}x — Move the constant factor out of the integral
-// ➔ x^2+x+\int\!3x^2\,\mathrm{d}x — The integral of the variable: ∫x dx = x²/2
-// ➔ x^2+x+3\int\!x^2\,\mathrm{d}x — Move the constant factor out of the integral
+// ➔ \int\!1\, \differentialD x+\int\!2x\, \differentialD x+\int\!3x^2\, \differentialD x — Integrate term by term: ∫(u+v) dx = ∫u dx + ∫v dx
+// ➔ x+\int\!2x\, \differentialD x+\int\!3x^2\, \differentialD x — The integral of a constant: ∫c dx = c·x
+// ➔ x+2\int\!x\, \differentialD x+\int\!3x^2\, \differentialD x — Move the constant factor out of the integral
+// ➔ x^2+x+\int\!3x^2\, \differentialD x — The integral of the variable: ∫x dx = x²/2
+// ➔ x^2+x+3\int\!x^2\, \differentialD x — Move the constant factor out of the integral
 // ➔ x^3+x^2+x — Apply integration rule 1.1.1.1#15 (Rubi)
 ```
 
@@ -14693,7 +15211,7 @@ the value:
 const expr = ce.parse("\\int_0^1 x^2\\,dx");
 for (const step of expr.explain("Integrate").steps)
   console.log(step.value.latex, "—", step.description);
-// ➔ \int\!x^2\,\mathrm{d}x — Find the antiderivative of the integrand
+// ➔ \int\!x^2\, \differentialD x — Find the antiderivative of the integrand
 // ➔ \frac{x^3}{3} — Apply integration rule 1.1.1.1#15 (Rubi)
 // ➔ \left.\left(\frac{x^3}{3}\right)\right|_{0}^{1} — Apply the Fundamental Theorem of Calculus: ∫ᵃᵇ f dx = F(b) − F(a)
 // ➔ \frac{1^3}{3}-\frac{0^3}{3} — Evaluate the antiderivative at the bounds
@@ -14882,7 +15400,7 @@ the engine that compiled the expression. The array check still runs with
 ce.declare('L', 'list<number>');
 const f = compile(ce.box(['Sum', 'L']));
 f.run({ L: 'abc' });
-// ➔ throws TypeError: "L" is compiled as a JavaScript array, and compiled
+// ➔ throws TypeError: `L` is compiled as a JavaScript array, and compiled
 //   code does not accept a string for it: it would read the string as UTF-16
 //   code units, not as characters. Pass an array, or declare the binding
 //   `string` to compile text.
@@ -15477,6 +15995,34 @@ can branch on the condition without parsing the message. The list is empty when
 parameter of a function literal, an index) is never in the list: when a call of
 such a name declines, only the message names it.
 
+`CompilationResult.diagnostic` gives the parts of the reason as fields, so
+that a host can write its own message:
+
+- `expected` and `actual` — when a value has a type that its place does not
+  accept (a store in a cell of a typed array, an argument of a typed
+  parameter, a write to a typed local), the type that the place requires and
+  the type of the value, each as a type string (`color`, `string`).
+- `expression` — the MathJSON of the expression that declined, for a host
+  that writes it in its own syntax. `value` writes it as `toString()` does.
+
+```javascript
+import { ComputeEngine } from '@cortex-js/compute-engine';
+import { compile } from '@cortex-js/compute-engine/compile';
+import { executeEpsil, serializeEpsil } from '@cortex-js/compute-engine/epsil';
+
+const ce = new ComputeEngine();
+executeEpsil(ce, `let b = arrayFrom(repeat(rgb(0, 0, 0), 4), "color")
+let paint = (i: integer, x: real, y: real) => do {
+  b[i] = if x > y { "red" } else { "blue" }; 0
+}`);
+const { diagnostic } = compile(ce.box('paint').evaluate());
+diagnostic.code;                      // 'lane-mismatch'
+diagnostic.expected;                  // 'color'
+diagnostic.actual;                    // 'string'
+serializeEpsil(diagnostic.expression);
+// ➔ 'b[i] := if y < x {"red"} else {"blue"}'
+```
+
 ### Inputs With No Type and Values With No Settled Shape
 
 Program and Block locals keep the contracts established during preparation.
@@ -15572,7 +16118,9 @@ declines, and compiles after `ce.declare('N', 'real')`.
 `'unsettled-shape'`, and `unsupported` holds the sub-expression:
 
 - A conditional whose branches have different shapes. With `x: real`,
-  `If(x > 0, [1, 2], 3)` declines.
+  `If(x > 0, [1, 2], 3)` declines. Branches that are a number, a boolean or
+  a string compile to JavaScript when the program only moves or tests the
+  value (see below).
 - A name that gets values of different shapes in one scope. A local has the
   type of its first value, and an assignment of a value of another type is the
   static error `assignment-type-mismatch`: `Block(p ≔ 0; p ≔ [1, 2]; p)` is
@@ -15580,9 +16128,8 @@ declines, and compiles after `ce.declare('N', 'real')`.
   when the declared type admits both, and a declared `any` does:
   `Block(Declare(p, "any", 0), Assign(p, [1, 2]), p)` declines. The order of
   the assignments is not examined, and the length of a list is not part of its
-  shape: `Block(p ≔ [1, 2]; p ≔ [1, 2, 3]; p)` compiles. A declared type that
-  is a union of shapes (`real | list<real>`) compiles with one body per
-  member.
+  shape: `Block(p ≔ [1, 2]; p ≔ [1, 2, 3]; p)` compiles. A local declared
+  with a union of shapes (`real | list<real>`) declines too.
 - Arithmetic over a symbol declared `any` or `value`, on the `javascript` and
   `interval-js` targets. Such a symbol can hold a number or a list.
   `(t: any) ↦ 2t` declines, and `unsupported` holds `t`. With the fallback, the
@@ -15618,11 +16165,22 @@ declines, and compiles after `ce.declare('N', 'real')`.
 argument.** With `f := t ↦ 2t`, `f(L)` with `L: list<real>` compiles to a map
 of the scalar variant over the list, and `f(p)` with `p: tuple<real, real>`
 calls a variant compiled for a point. No test of the shape runs. An input
-declared with a union of shapes gets one test, where it is bound, and one
-body per member. With `y: real | tuple<real, real>`, `f(y)` compiles to
-`Array.isArray(y) ? f_point(y) : f(y)`, and gives `6` for `y = 3` and
-`[2, 4]` for `y = [1, 2]`. To avoid the test, declare one shape, or compile
+declared with a union of shapes declines (`outside-profile`): with
+`y: real | tuple<real, real>`, `f(y)` declines. Declare one shape, or compile
 one function for each shape.
+
+A parameter of a function declared with a union type compiles to JavaScript,
+because the argument of each call settles its type. The function is compiled
+once for the type of the argument of each call, as for a parameter of type
+`any`, and a test of the type of the parameter is decided in each copy: no
+test of a type runs. With the Epsil function
+`function r(w: real, radius: real | dictionary = 0) { if radius is dictionary { w } else { w + radius } }`
+and `t: real`, `r(t, 2) + r(t, {a -> 1})` compiles to two copies of `r` and
+gives `4` for `t = 1`. The static type of each argument must prove the
+union: an argument that can be outside it (`sqrt(t - 5)` at `real | string`,
+which is imaginary for `t < 5`) declines, and an argument of another type
+(`r(t, "round")`) is a static error. The `interval-js` and GLSL targets and
+the `bigint` mode decline such a parameter.
 
 A parameter declared `broadcastable<A | B>` takes the shape of the argument
 of each call, when the static type of the argument is an arm of the union:
@@ -15636,6 +16194,28 @@ the interpreter. With
 `f(P)` gives `[[1, 4], [9, 16]]` for `P = [[1, 2], [3, 4]]`. A point that is
 not an arm of the union (two numbers at `number | tuple<real, real, real>`)
 declines.
+
+**A conditional whose branches are a number, a boolean or a string compiles
+to JavaScript** when the program moves its value or tests its type. The value
+in the code is the value of the branch taken. With `n: integer`,
+`If(n < 0, False, If(n < 3, 0, True))` gives `false`, `0` and `true` for
+`n = -1`, `1` and `5`. With the Epsil function
+`function g(x: real) { if x > 0 { 1 } else { true } }` and `x: real`, `g(x)`
+gives `1` for `x = 2` and `true` for `x = -2`. The value can be the result,
+the value of a local (`let v = g(x)`), the result of a function, and an
+argument of a parameter of no stated type, of type `any` or of a union type.
+
+An operator cannot read such a value: `g(x) + 1`, `[g(x), 2]` and `sin(g(x))`
+decline, and the diagnostic says to test the type first. A test of the type
+compiles to one `typeof` test, and each branch then reads the value with the
+type that the test leaves:
+`function h(x: real) { let v = g(x); if v is boolean { 0 } else { v + 1 } }`
+gives `2` for `x = 2` and `0` for `x = -2`. The test must be the condition of
+the `if` (or its negation, or a part of an `&&`); a test stored in a local
+does not count. A branch that is a list, a tuple, a record or `Nothing`
+still declines, and so do the `interval-js` and GLSL targets and the
+`bigint` mode. `broadcast()` refuses code with such a result, as it refuses
+a string result.
 
 ### Which Definitions the Compiled Code Reads
 
@@ -15790,9 +16370,8 @@ and does not test it. So:
   `|k|` returns `-2` for `k = -2`. An assumption (`ce.assume(...)`) does not
   change a type, so the compiler does not read it.
 - **When an input can have two shapes**, compile one function for each
-  shape, or declare the union (`real | tuple<real, real>`). One function for
-  each shape has no run-time test. The union costs one test on each call,
-  where the input is bound.
+  shape. An input declared with the union (`real | tuple<real, real>`)
+  declines.
 - **Supply every input** that `CompilationResult.freeSymbols` lists, with a
   value of its declared type. `freeSymbolTypes` gives the type of each one.
   The compiled code does not test for an input that is left out, so when a
@@ -15836,8 +16415,8 @@ r.run({ b: 3 });       // ➔ 7
 r.run({ b: [1, 2] });  // ➔ [3, 5]
 ```
 
-Declare one shape (`real` or `list<real>`), or a union of shapes
-(`real | list<real>`), to compile it.
+Declare one shape (`real` or `list<real>`) to compile it. An input declared
+with a union of shapes (`real | list<real>`) declines too.
 
 ### Two Lists of Run-Time Length
 
@@ -17421,7 +18000,8 @@ declared by the host with `evaluate` receives the dictionary of the engine,
 with each value that is a `List` or a `Tuple` literal
 (`{"p" -> (t, 1)}`); a value that can be a lazy collection, such as a
 `Range`, does not compile there. A parameter of no stated type, of type
-`any` or of a `dictionary` type holds a dictionary literal, also as the
+`any`, of a `dictionary` type or of a union type that admits a dictionary
+(`radius: real | dictionary`) holds a dictionary literal, also as the
 default of an optional parameter, such as `opts: dictionary = {->}` in
 Epsil.
 
@@ -18543,7 +19123,7 @@ with an argument of another type declines:
 canCompile(ce.box(['Add', ['sq', 'x'], ['Real', ['sq', 'z']]]), { to: 'glsl' })
   .diagnostic;
 // ➔ { code: 'lane-mismatch', kind: 'correctness',
-//     message: "Could not compile: z: an argument of sq that is not real",
+//     message: "Could not compile: z: an argument of `sq` that is not `real`",
 //     value: 'z' }
 ```
 
@@ -19372,6 +19952,26 @@ ce.parse("\\sum_{k=-3}^{3} |k|").simplify().print();
 
 ce.parse("\\sum_{k=-3}^{3} |k|").evaluate().print();
 // ➔ 12
+```
+
+A symbol declared again in a nested scope is another variable too. The
+assumptions about the symbol of the enclosing scope do not apply to it, and
+apply again after `popScope()`:
+
+```js
+ce.assume(ce.parse("x > 0"));
+
+ce.pushScope();
+ce.declare("x", "real");
+ce.parse("x").isPositive;
+// ➔ undefined
+
+ce.parse("\\sqrt{x^2}").simplify().print();
+// ➔ |x|
+
+ce.popScope();
+ce.parse("x").isPositive;
+// ➔ true
 ```
 
 A symbol that is free in the body keeps its assumptions:
@@ -23103,7 +23703,7 @@ Modifiers include:
 | `_operator`     | `\operatorname{}` | \\( \operatorname\{x\} \\) |
 | `_upright`      | `\mathrm{}`       | \\( \mathrm\{x\} \\)       |
 | `_italic`       | `\mathit{}`       | \\( \mathit\{x\} \\)       |
-| `_bold`         | `\mathbf{}`       | \\( \mathbf\{x\} \\)       |
+| `_bold`         | `\boldsymbol{}`  | \\( \boldsymbol\{x\} \\)   |
 | `_doublestruck` | `\mathbb{}`       | \\( \mathbb\{x\} \\)       |
 | `_fraktur`      | `\mathfrak{}`     | \\( \mathfrak\{x\} \\)     |
 | `_script`       | `\mathscr{}`      | \\( \mathscr\{x\} \\)       |
@@ -26274,7 +26874,7 @@ ask(pattern): BoxedSubstitution[]
 ##### ComputeEngine.verify() {#verify-1}
 
 ```ts
-verify(query): boolean | undefined
+verify(query): VerifyResult<Expression>
 ```
 
 ####### query
@@ -27698,6 +28298,24 @@ model. The assumptions store maps a normalized fact to a list of these.
 
 <MemberCard>
 
+### VerifyResult {#verifyresult}
+
+```ts
+type VerifyResult = KernelVerifyResult<Expression>;
+```
+
+The result of `ce.verify()`, specialized to this engine/runtime model.
+
+```ts
+ce.declare('x', 'real');
+ce.verify('\\sqrt{x^2} = x');
+// -> { value: undefined, counterexample: { x: -1 }, example: { x: 0 } }
+```
+
+</MemberCard>
+
+<MemberCard>
+
 ### AssumeResult {#assumeresult}
 
 ```ts
@@ -28416,6 +29034,7 @@ type OperandStructure =
   system: boolean;
   inferred: boolean;
   local: boolean;
+  assignedParameter: true;
   free: true;
   captured: true;
   scalarBinder: true;
@@ -28474,6 +29093,7 @@ holding an expression.
   `system`: `boolean`;
   `inferred`: `boolean`;
   `local`: `boolean`;
+  `assignedParameter`: `true`;
   `free`: `true`;
   `captured`: `true`;
   `scalarBinder`: `true`;
@@ -28525,6 +29145,18 @@ hoisted for a `let` or a block-introducing assignment, still waiting
 for the statement that gives it a value. Such a local is not a
 generic value, its type is simply not known yet: the handlers that
 ask whether an operand may hold a list read it.
+
+#### OperandStructure.assignedParameter?
+
+```ts
+assignedParameter?: true;
+```
+
+Present (`true`) when the symbol is a parameter of a function
+literal, with no type annotation, that the body of the literal
+assigns. Its type is `unknown`, and the assignment can give it a
+list: the handlers that ask whether an operand may hold a list read
+it as they read `local`.
 
 #### OperandStructure.free?
 
@@ -28991,8 +29623,8 @@ When an argument that depends on `v` can be a collection (its type is a
 collection, or a union with a collection member), the product multiplies
 each element. It is correct only when the application is the list of the
 applications of `F` on the elements: its type is a collection, and the
-definition maps the argument to each element (the `broadcastable` flag
-with scalar parameters, or a `broadcastable<T>` parameter of scalar `T`).
+definition maps the argument to each element (a `broadcastable<T>`
+parameter of scalar `T`).
 Otherwise (an application that is a number, such as a function declared
 `(list<number>) -> number`, a tuple, or a list that does not map), the
 derivative of the application stays unevaluated, whatever the key gives.
@@ -30619,7 +31251,6 @@ type OperatorDefinitionFlags = {
   lazy: boolean;
   operands: (ops) => ReadonlyArray<OperandRole>;
   scoped: boolean;
-  broadcastable: boolean;
   broadcastExemptions: ReadonlyArray<BroadcastExemption>;
   threadsConditionals: boolean | number[];
   inspectsErrors: boolean;
@@ -31413,6 +32044,7 @@ type OperatorDefinitionPatch = Omit<OperatorDefinition, "compile"> & {
   addSignature:   | Type
      | TypeString;
   compile: "inherit" | OperatorCompileHandler;
+  calculus: "inherit";
 };
 ```
 
@@ -31446,7 +32078,8 @@ compilation and the numeric evaluation of the library still apply to it.
 An extension that replaces one of these handlers is treated as a user
 definition with the same name, as a plain `ce.declare()` is. The `compile`
 field of the patch (`'inherit'` or a handler) lets such an extension keep
-the library lowering for compilation.
+the library lowering for compilation, and `calculus: 'inherit'` lets it keep
+the library calculus (`D`, `Series`, `Integrate`).
 
 #### OperatorDefinitionPatch.compile?
 
@@ -31466,7 +32099,27 @@ How the patch treats the compiled lowering of the operator.
 A patch that replaces `evaluate` and states no `compile` declines to
 compile the operator. Only the compiler reads this field: `D` and the
 canonical folds treat a definition with another `evaluate` as a user
-definition.
+definition, unless `calculus: 'inherit'` is given.
+
+#### OperatorDefinitionPatch.calculus?
+
+```ts
+calculus?: "inherit";
+```
+
+`'inherit'`: the new `evaluate` agrees with the library on what `D`,
+`Series` and `Integrate` read (the `derivative` and `canonical` of the
+library and the rule tables keyed on the operator name), so these treat
+the operator as the library one: `D(Sin(x), x)` stays `cos(x)`.
+
+Without it, an extension that replaces `evaluate` is a user definition
+for `D`, `Series` and `Integrate`.
+
+Throws, and installs nothing, when the definition would not keep the
+library `derivative`, `canonical`, `lazy`, `evaluateAsync` or
+element-wise mapping (replaced by the patch or by an earlier extension;
+the library's own `derivative`, spread from its definition, is fine), and
+on an operator that extends no library definition.
 
 </MemberCard>
 
@@ -32306,6 +32959,7 @@ type ParseLatexOptions = NumberFormat & {
   onAmbiguity: "report" | "error";
   quantifierScope: "tight" | "loose";
   timeDerivativeVariable: string;
+  bareLogBase: 10 | "e";
   tolerance: number;
 };
 ```
@@ -32540,6 +33194,24 @@ The variable used for time derivatives in Newton notation
 When parsing `\dot{x}`, it will be interpreted as `["D", "x", timeDerivativeVariable]`.
 
 **Default:** `"t"`
+
+#### ParseLatexOptions.bareLogBase?
+
+```ts
+bareLogBase?: 10 | "e";
+```
+
+The base of a `\log` with no base subscript.
+
+- `10`: `\log x` is `["Log", "x"]`, the common logarithm.
+- `"e"`: `\log x` is `["Ln", "x"]`, the natural logarithm, as `\ln x` is.
+
+A subscript gives the base in both cases (`\log_2 x`). A host that
+stores the written LaTeX and parses it again passes the same value to the
+serialize option `bareLogBase`: with `"e"`, `["Log", "x"]` is then
+written `\log_{10}(x)`, which reads back as `["Log", "x"]`.
+
+**Default:** `10`
 
 #### ParseLatexOptions.tolerance
 
@@ -32814,6 +33486,10 @@ syntax — including any subscript, which its parser may bind as an
 argument (`\operatorname{log}_2(x)` is `Log(x, 2)`) — so subscript
 absorption must not fold `name_sub` into a plain symbol and preempt the
 function reading.
+
+A declared name is not claimed by an entry that reads it as another
+name: after `ce.declare('log', 'function')`, `\operatorname{log}` is the
+declared `log`, and it takes a subscript as any other name does.
 
 ####### name
 
@@ -33478,6 +34154,82 @@ How to serialize collection indexing (the `At` operator).
 
 <MemberCard>
 
+### AbsoluteValueStyle {#absolutevaluestyle}
+
+```ts
+type AbsoluteValueStyle = "left-right" | "lvert" | "bar";
+```
+
+The bars of an absolute value: `\left|x\right|`, `\lvert x\rvert` or
+`|x|`.
+
+</MemberCard>
+
+<MemberCard>
+
+### DifferentialSpaceStyle {#differentialspacestyle}
+
+```ts
+type DifferentialSpaceStyle = "thin-space" | "none";
+```
+
+Whether a thin space `\,` is written before the differential of an
+integral: `\int f(x)\, \differentialD x` or `\int f(x) \differentialD x`.
+
+</MemberCard>
+
+<MemberCard>
+
+### OpenIntervalStyle {#openintervalstyle}
+
+```ts
+type OpenIntervalStyle = "parentheses" | "reversed-brackets";
+```
+
+The brackets of an open interval: parentheses, `(a, b)`, or reversed
+brackets, `]a, b[`. A half-open interval keeps its parenthesis, `(a, b]`.
+
+</MemberCard>
+
+<MemberCard>
+
+### InequalityStyle {#inequalitystyle}
+
+```ts
+type InequalityStyle = "le" | "leqslant";
+```
+
+The command of `LessEqual` and `GreaterEqual`: `\le`/`\ge` or
+`\leqslant`/`\geqslant`.
+
+</MemberCard>
+
+<MemberCard>
+
+### EmptySetStyle {#emptysetstyle}
+
+```ts
+type EmptySetStyle = "emptyset" | "varnothing";
+```
+
+The command of `EmptySet`: `\emptyset` or `\varnothing`.
+
+</MemberCard>
+
+<MemberCard>
+
+### ImpliesStyle {#impliesstyle}
+
+```ts
+type ImpliesStyle = "implies" | "Rightarrow";
+```
+
+The command of `Implies`: `\implies` or `\Rightarrow`.
+
+</MemberCard>
+
+<MemberCard>
+
 ### StyleOption {#styleoption}
 
 ```ts
@@ -33502,6 +34254,7 @@ type SerializeLatexOptions = NumberSerializationFormat & {
   prettify: boolean;
   materialization: boolean | number | [number, number];
   exponentialE: LatexString;
+  bareLogBase: 10 | "e";
   invisibleMultiply: LatexString;
   invisiblePlus: LatexString;
   multiply: LatexString;
@@ -33514,10 +34267,17 @@ type SerializeLatexOptions = NumberSerializationFormat & {
   logicStyle: StyleOption<LogicStyle>;
   powerStyle: StyleOption<PowerStyle>;
   numericSetStyle: StyleOption<NumericSetStyle>;
+  absoluteValueStyle: StyleOption<AbsoluteValueStyle>;
+  differentialSpaceStyle: StyleOption<DifferentialSpaceStyle>;
+  openIntervalStyle: StyleOption<OpenIntervalStyle>;
+  inequalityStyle: StyleOption<InequalityStyle>;
+  emptySetStyle: StyleOption<EmptySetStyle>;
+  impliesStyle: StyleOption<ImpliesStyle>;
   indexStyle: StyleOption<IndexStyle>;
   dotNotation: boolean;
   dmsFormat: boolean;
   angleNormalization: "none" | "0...360" | "-180...180";
+  tupleStyle: "auto" | "parentheses";
 };
 ```
 
@@ -33570,6 +34330,25 @@ are always read as the constant.
 ##### Default
 
 `\exponentialE`
+
+#### SerializeLatexOptions.bareLogBase?
+
+```ts
+bareLogBase?: 10 | "e";
+```
+
+The base of a `\log` with no base subscript in the LaTeX that is
+written, the counterpart of the parse option `bareLogBase`. Pass the same
+value to both when the written LaTeX is parsed again.
+
+- `10`: `["Log", "x"]` is written `\log(x)`.
+- `"e"`: `["Log", "x"]` is written `\log_{10}(x)`, so that it is not
+  read as the natural logarithm. `["Ln", "x"]` is written `\ln(x)` with
+  either value.
+
+##### Default
+
+`10`
 
 #### SerializeLatexOptions.invisibleMultiply
 
@@ -33644,6 +34423,86 @@ All three spellings parse back to the same expression.
 ```ts
 'text'
 ```
+
+#### SerializeLatexOptions.absoluteValueStyle
+
+```ts
+absoluteValueStyle: StyleOption<AbsoluteValueStyle>;
+```
+
+The bars of an absolute value (`Abs`, and `Count` of a set written
+`|S|`).
+
+- `'left-right'` (default): `\left|x\right|`
+- `'lvert'`: `\lvert x\rvert`
+- `'bar'`: `|x|`. A body with a bar of its own (a nested absolute
+  value) is written `\left|{…}\right|`, `\left|{|x|-1}\right|`, so that it
+  reads back as written.
+
+The `groupStyle` option `'big'` writes `\Bigl\vert x\Bigr\vert`.
+
+#### SerializeLatexOptions.differentialSpaceStyle
+
+```ts
+differentialSpaceStyle: StyleOption<DifferentialSpaceStyle>;
+```
+
+Whether a thin space is written before the differential of an
+integral.
+
+- `'thin-space'` (default): `\int\!\sin(x)\, \differentialD x`
+- `'none'`: `\int\!\sin(x) \differentialD x`
+
+#### SerializeLatexOptions.openIntervalStyle
+
+```ts
+openIntervalStyle: StyleOption<OpenIntervalStyle>;
+```
+
+The brackets of an open interval.
+
+- `'parentheses'` (default): `x\in\lparen a, b\rparen`. An open interval
+  in a position where nothing else marks it as a set is written
+  `\rbrack a, b\lbrack`, since `(a, b)` reads back as a pair.
+- `'reversed-brackets'`: `x\in\rbrack a, b\lbrack` (the ISO 80000-2
+  notation).
+
+Only a fully open interval gets reversed brackets. A half-open interval
+keeps its parenthesis with either value, `\lparen a, b\rbrack`:
+`\lbrack a, b\lbrack` would read as the start of a list.
+
+#### SerializeLatexOptions.inequalityStyle
+
+```ts
+inequalityStyle: StyleOption<InequalityStyle>;
+```
+
+The command of `LessEqual` and `GreaterEqual`.
+
+- `'le'` (default): `x\le y`, `x\ge y`
+- `'leqslant'`: `x\leqslant y`, `x\geqslant y`
+
+#### SerializeLatexOptions.emptySetStyle
+
+```ts
+emptySetStyle: StyleOption<EmptySetStyle>;
+```
+
+The command of `EmptySet`.
+
+- `'emptyset'` (default): `\emptyset`
+- `'varnothing'`: `\varnothing`
+
+#### SerializeLatexOptions.impliesStyle
+
+```ts
+impliesStyle: StyleOption<ImpliesStyle>;
+```
+
+The command of `Implies`.
+
+- `'implies'` (default): `p\implies q`
+- `'Rightarrow'`: `p\Rightarrow q`
 
 #### SerializeLatexOptions.indexStyle
 
@@ -33774,6 +34633,44 @@ ce.expr(['Degrees', 370])
   }); // "10°0'0\""
 ```
 
+#### SerializeLatexOptions.tupleStyle?
+
+```ts
+tupleStyle?: "auto" | "parentheses";
+```
+
+How to spell a `Tuple`.
+
+- `'auto'` (default): the parenthesized list `(a, b)`, except when that
+  list would parse back as a list of points (`PointList`), that is when
+  an operand is a list of numbers, or a symbol or a function parameter
+  whose value can be one. Such a tuple is spelled
+  `\operatorname{Tuple}(…)`, so that the LaTeX parses back as the same
+  `Tuple`.
+- `'parentheses'`: always the parenthesized list. Use it for a display
+  that is not parsed back: the LaTeX of a tuple with a list operand can
+  then parse back as a `PointList`, not as a `Tuple`.
+
+A tuple with one element that is spelled as a parenthesized list has a
+trailing comma, `(x,)`.
+
+##### Default
+
+```ts
+'auto'
+```
+
+##### Example
+
+```typescript
+const ce = new ComputeEngine();
+const t = ce.expr(['Tuple', ['List', 1, 2], ['List', 3, 4]]);
+t.toLatex();
+// "\operatorname{Tuple}(\bigl\lbrack1, 2\bigr\rbrack,\bigl\lbrack3, 4\bigr\rbrack)"
+t.toLatex({ tupleStyle: 'parentheses' });
+// "(\bigl\lbrack1, 2\bigr\rbrack,\bigl\lbrack3, 4\bigr\rbrack)"
+```
+
 </MemberCard>
 
 <MemberCard>
@@ -33790,6 +34687,12 @@ type ResolvedSerializeLatexOptions = Omit<SerializeLatexOptions,
   | "powerStyle"
   | "numericSetStyle"
   | "indexStyle"
+  | "absoluteValueStyle"
+  | "differentialSpaceStyle"
+  | "openIntervalStyle"
+  | "inequalityStyle"
+  | "emptySetStyle"
+  | "impliesStyle"
   | "readsAsPointList"
   | "readsBackAsPointList"
   | "readsAsCardinality"
@@ -33808,6 +34711,12 @@ type ResolvedSerializeLatexOptions = Omit<SerializeLatexOptions,
   powerStyle: (expr, level) => PowerStyle;
   numericSetStyle: (expr, level) => NumericSetStyle;
   indexStyle: (expr, level) => IndexStyle;
+  absoluteValueStyle: (expr, level) => AbsoluteValueStyle;
+  differentialSpaceStyle: (expr, level) => DifferentialSpaceStyle;
+  openIntervalStyle: (expr, level) => OpenIntervalStyle;
+  inequalityStyle: (expr, level) => InequalityStyle;
+  emptySetStyle: (expr, level) => EmptySetStyle;
+  impliesStyle: (expr, level) => ImpliesStyle;
 };
 ```
 
@@ -39717,7 +40626,7 @@ ask(pattern): BoxedSubstitution[]
 ##### IComputeEngine.verify() {#verify}
 
 ```ts
-verify(query): boolean | undefined
+verify(query): VerifyResult<Expression>
 ```
 
 ####### query
@@ -43066,6 +43975,49 @@ in LaTeX).
 
 </MemberCard>
 
+<MemberCard>
+
+##### Expression.checkIdentity() {#checkidentity}
+
+```ts
+checkIdentity(other): IdentityCheck
+```
+
+Identity of this expression and `other`, as `isIdenticallyEqual()`
+decides it, with a third outcome for two expressions that differ at a
+point. Use it to check an answer, when a wrong answer must be told from
+one that the engine could not decide.
+
+- `{ result: 'identical' }` when `isIdenticallyEqual()` is `true`.
+- `{ result: 'different' }` when `isIdenticallyEqual()` is `false`.
+- `{ result: 'different', at }` when the two expressions have finite
+  values that differ at the point `at`, which gives a number to each
+  free variable. `isIdenticallyEqual()` is `undefined` for such a pair,
+  since an assumption could make the two equal.
+- `{ result: 'undecided' }` otherwise.
+
+The point is found by evaluating both expressions at sample points. A
+point is used only when the value of each variable is in the type of
+that variable (with `n: integer`, `n` gets integer values). When an
+assumption names a free variable (`ce.assume(ce.parse('x > 0'))`), no
+point is used and the result is `'undecided'`, as for an expression
+with a function that draws random values.
+
+**Examples**
+
+```js
+ce.parse('(a+b)^2').checkIdentity(ce.parse('a^2+2ab+b^2'));
+// ➔ { result: 'identical' }
+ce.parse('x+1').checkIdentity(ce.parse('x+2'));
+// ➔ { result: 'different', at: { x: 0 } }
+```
+
+####### other
+
+`number` \| [`Expression`](#expression-5)
+
+</MemberCard>
+
 #### Tensor Expression
 
 <MemberCard>
@@ -43354,6 +44306,33 @@ type EvaluateModHandler = (ops, modulus, context) => bigint | undefined;
 ```
 
 The signature of an `evaluateMod` handler.
+
+</MemberCard>
+
+## Relational Operator
+
+<MemberCard>
+
+### IdentityCheck {#identitycheck}
+
+```ts
+type IdentityCheck = 
+  | {
+  result: "identical";
+ }
+  | {
+  result: "different";
+  at: Readonly<Record<string, Expression>>;
+ }
+  | {
+  result: "undecided";
+};
+```
+
+The result of `Expression.checkIdentity()`. `at` gives a number to each
+free variable, at which the two expressions have finite values that
+differ. It is not given when the two expressions are different for every
+value of their free variables (`2` and `3`).
 
 </MemberCard>
 
@@ -46730,6 +47709,13 @@ The engine writes the number sets with `\mathbb{…}` (`\mathbb{Z}`,
 `\mathbb{R}_{>0}`). The short commands `\Z`, `\R`, `\Q`, `\C` and `\N`, which
 MathLive defines, are read as the same sets.
 
+A relation and a bound in the subscript or the superscript of `\mathbb{R}`,
+`\mathbb{Z}` or `\mathbb{N}` (or of `\R`, `\Z`, `\N`) are read as the matching
+set: `\mathbb{R}_{>0}`, `\mathbb{R}^{>0}` and `\R^{\gt0}` are each
+`PositiveNumbers`, and `\mathbb{Z}^{\geq 0}` is `NonNegativeIntegers`. The
+relation can be `>`, `\gt`, `<`, `\lt`, `\geq`, `\ge`, `\geqslant`, `\leq`,
+`\le` or `\leqslant`.
+
 <div className="symbols-table first-column-header" style={{"--first-col-width":"22ch"}}>
 
 | Symbol     | Notation                                 | &nbsp; | Definition |
@@ -46783,7 +47769,7 @@ New sets can be defined using one of the following operators.
 | Function              | Operation                                           |                                                                                                                                                                                                                     |
 | :-------------------- | :-------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `CartesianProduct`    | $$ \operatorname{A} \times \operatorname{B} $$    | A.k.a the product set, the set direct product or cross product. [Q173740](https://www.wikidata.org/wiki/Q173740)                                                                                                    |
-| `Complement`          | $$ \operatorname{A}^\complement $$                | The set of elements that are not in $$ \operatorname{A} $$. If $$\operatorname{A}$$ is a numeric type, the universe is assumed to be the set of all numbers. [Q242767](https://www.wikidata.org/wiki/Q242767) |
+| `Complement`          | $$ \operatorname{A}^\complement $$                | The set of elements that are not in $$ \operatorname{A} $$. If $$\operatorname{A}$$ is a numeric type, the universe is assumed to be the set of all numbers. `A^c`, `A^{c}` and `\overline{A}` also read as `Complement(A)` when `A` is a set (a symbol declared as a set, a number set, or a set expression); otherwise they are a power and a conjugate. [Q242767](https://www.wikidata.org/wiki/Q242767) |
 | `Intersection`        | $$ \operatorname{A} \cap \operatorname{B} $$      | The set of elements that are in $$\operatorname{A}$$ and in $$\operatorname{B}$$ [Q185837](https://www.wikidata.org/wiki/Q185837)                                                                               |
 | `Union`               | $$ \operatorname{A} \cup \operatorname{B} $$      | The set of elements that are in $$\operatorname{A}$$ or in $$\operatorname{B}$$ [Q173740](https://www.wikidata.org/wiki/Q173740)                                                                                |
 | `Set`                 | $$\lbrace 1, 2, 3 \rbrace $$                      | Set builder notation                                                                                                                                                                                                |
@@ -46904,6 +47890,125 @@ ce.parse("\\Z_n").type;            // ➔ set<value>
 With a symbolic, zero or negative modulus, or a base other than `Integers`,
 the quotient ring stays symbolic, with no count and no membership test.
 
+## Matrix Spaces
+
+`MatrixSpace(F, m, n)` is the set of the matrices with `m` rows and `n`
+columns whose entries are elements of the number set `F` (`RealNumbers`,
+`ComplexNumbers`, `Integers`, `RationalNumbers`, …). A dimension is a positive
+integer or a symbol; a zero, negative or non-integer dimension is an
+`incompatible-type` error.
+
+In LaTeX it is a number set with the superscript `m \times n`. The dimensions
+are kept as written, and the `\times` is written back:
+
+```js
+ce.parse("\\mathbb{R}^{2\\times 3}");
+// ➔ ["MatrixSpace", "RealNumbers", 2, 3]
+
+ce.parse("\\R^{m\\times n}");
+// ➔ ["MatrixSpace", "RealNumbers", "m", "n"]
+
+ce.box(["MatrixSpace", "ComplexNumbers", 2, 2]).latex;
+// ➔ "\mathbb{C}^{2\times 2}"
+
+ce.parse("\\mathbb{R}^{2\\times 3}").type;
+// ➔ set<matrix<real^(2x3)>>
+```
+
+Only one `\times` between the two dimensions gives a matrix space. A single
+dimension gives a vector space (see [Vector Spaces](#vector-spaces)):
+`\mathbb{R}^{n}` is `["VectorSpace", "RealNumbers", "n"]`.
+
+`Element` decides the membership of a matrix from its shape and its entries.
+A symbol is decided from its declared type when the type settles the answer;
+with a symbolic dimension, only a matrix that cannot be a member gives `False`:
+
+```js
+ce.parse("\\begin{pmatrix}1 & 2\\\\ 3 & 4\\end{pmatrix} \\in \\mathbb{R}^{2\\times 2}").evaluate();
+// ➔ True
+
+ce.parse("\\begin{pmatrix}1 & 2 & 3\\\\ 4 & 5 & 6\\end{pmatrix} \\in \\mathbb{R}^{2\\times 2}").evaluate();
+// ➔ False
+
+ce.parse("\\begin{pmatrix}1 & i\\\\ 3 & 4\\end{pmatrix} \\in \\mathbb{R}^{2\\times 2}").evaluate();
+// ➔ False
+
+ce.declare("A", "matrix<real^2x2>");
+ce.parse("A \\in \\mathbb{R}^{2\\times 2}").evaluate();
+// ➔ True
+```
+
+`MatrixSpace` has no evaluate handler and does not compile.
+
+## Vector Spaces
+
+`VectorSpace(F, n)` is the set of the vectors of `n` entries that are elements
+of the number set `F`. A dimension is a positive integer or a symbol; a zero,
+negative or non-integer dimension is an `incompatible-type` error.
+
+In LaTeX it is a number set with the dimension as a superscript. The exponent
+is a positive integer, a symbol, or a sum, a difference or a product of those:
+
+```js
+ce.parse("\\mathbb{R}^3");
+// ➔ ["VectorSpace", "RealNumbers", 3]
+
+ce.parse("\\R^n");
+// ➔ ["VectorSpace", "RealNumbers", "n"]
+
+ce.parse("\\mathbb{C}^{n+1}");
+// ➔ ["VectorSpace", "ComplexNumbers", ["Add", "n", 1]]
+
+ce.box(["VectorSpace", "RealNumbers", "n"]).latex;
+// ➔ "\mathbb{R}^{n}"
+
+ce.parse("\\mathbb{R}^3").type;
+// ➔ set<tuple<real, real, real> | vector<real^3>>
+
+ce.parse("\\R^n").type;
+// ➔ set<tuple | vector<real>>
+```
+
+`\mathbb{R}^1` is `RealNumbers`. A dimension that would read back as something
+else is written as a call: `1`, `c`, a constant such as `e` or `i`, and an
+operation other than a sum, a difference, a product or a power
+(`\operatorname{VectorSpace}(\mathbb{R}, \binom{n}{2})`).
+
+The other superscripts of a set keep their reading: `\mathbb{R}^+` is
+`PositiveNumbers`, `\mathbb{Z}^*` is `["Superstar", "Integers"]`, `\R^c` is
+the complement of `RealNumbers`, and `\mathbb{R}^{2\times 3}` is a matrix
+space.
+
+`Element` decides the membership of a list or a tuple from its length and its
+entries. A tuple is a point: `(1, 2)` is an element of `\mathbb{R}^2`, as the
+list `[1, 2]` is. A matrix with one column or one row of `n` entries (a column
+vector) is not decided; another matrix is not an element. A symbol is decided from its declared type (a `vector` or a `tuple`)
+when the type settles the answer; with a symbolic dimension, only a value that
+cannot be a member gives `False`:
+
+```js
+ce.parse("[1, 2, 3] \\in \\mathbb{R}^3").evaluate();
+// ➔ True
+
+ce.parse("(1, 2) \\in \\mathbb{R}^2").evaluate();
+// ➔ True
+
+ce.parse("[1, 2, 3] \\in \\mathbb{R}^2").evaluate();
+// ➔ False
+
+ce.parse("[1, i] \\in \\mathbb{R}^2").evaluate();
+// ➔ False
+
+ce.parse("\\begin{pmatrix}1\\\\ 2\\end{pmatrix} \\in \\mathbb{R}^2").evaluate();
+// ➔ ["Element", ["List", ["List", 1], ["List", 2]], ["VectorSpace", "RealNumbers", 2]]
+
+ce.declare("v", "vector<real^3>");
+ce.parse("v \\in \\mathbb{R}^3").evaluate();
+// ➔ True
+```
+
+`VectorSpace` has no evaluate handler and does not compile.
+
 ## Relations
 
 To check the membership of an element in a set or the relationship between two sets using the following operators.
@@ -46916,9 +48021,9 @@ To check the membership of an element in a set or the relationship between two s
 | `NotElement`    | $$ x \not\in \operatorname{A} $$                                                                                                                                        | `x \not\in \operatorname{A}`                                                                               |
 | `NotSubset`     | $$ \operatorname{A} \nsubset \operatorname{B} $$                                                                                                                                       | `\operatorname{A} \nsubset \operatorname{B}`                                                                              |
 | `NotSuperset`   | $$ \operatorname{A} \nsupset \operatorname{B} $$                                                                                                                                       | `\operatorname{A} \nsupset \operatorname{B}`                                                                              |
-| `Subset`        | $$ \operatorname{A} \subset \operatorname{B} $$ <br/> $$ \operatorname{A} \subsetneq \operatorname{B} $$ <br/> $$ \operatorname{A} \varsubsetneqq \operatorname{B} $$ | `\operatorname{A} \subset \operatorname{B}` <br/> `\operatorname{A} \subsetneq \operatorname{B}` <br/> `\operatorname{A} \varsubsetneqq \operatorname{B}` |
+| `Subset`        | $$ \operatorname{A} \subset \operatorname{B} $$ <br/> $$ \operatorname{A} \subsetneq \operatorname{B} $$ <br/> $$ \operatorname{A} \varsubsetneqq \operatorname{B} $$ | `\operatorname{A} \subset \operatorname{B}` <br/> `\operatorname{A} \subsetneq \operatorname{B}` <br/> `\operatorname{A} \varsubsetneqq \operatorname{B}` <br/> `\subsetneqq`, `\varsubsetneq` |
 | `SubsetEqual`   | $$ \operatorname{A} \subseteq \operatorname{B} $$                                                                                                                       | `\operatorname{A} \subseteq \operatorname{B}`                                                              |
-| `Superset`      | $$ \operatorname{A} \supset \operatorname{B} $$<br/> $$ \operatorname{A} \supsetneq \operatorname{B} $$<br/>$$ \operatorname{A} \varsupsetneq \operatorname{B} $$     | `\operatorname{A} \supset \operatorname{B}`<br/> `\operatorname{A} \supsetneq \operatorname{B}`<br/>`\operatorname{A} \varsupsetneq \operatorname{B}` |
+| `Superset`      | $$ \operatorname{A} \supset \operatorname{B} $$<br/> $$ \operatorname{A} \supsetneq \operatorname{B} $$<br/>$$ \operatorname{A} \varsupsetneq \operatorname{B} $$     | `\operatorname{A} \supset \operatorname{B}`<br/> `\operatorname{A} \supsetneq \operatorname{B}`<br/>`\operatorname{A} \varsupsetneq \operatorname{B}` <br/> `\supsetneqq`, `\varsupsetneqq` |
 | `SupersetEqual` | $$ \operatorname{A} \supseteq \operatorname{B} $$                                                                                                                       | `\operatorname{A} \supseteq \operatorname{B}`                                                              |
 
 </div>
@@ -48281,7 +49386,20 @@ console.log(diagnostics[0].code); // incompatible-type
 ```
 
 A static type error has the engine error code in its `code` field, so a host
-can tell one static error from another without reading the message. The
+can tell one static error from another without reading the message. Its
+`args` field holds the operands of the engine error after the code, as
+strings: the name of the variable for `variable-redeclaration`,
+`read-before-declaration`, `assignment-to-undeclared-variable` and
+`constant-assignment`, the expected and the actual type for
+`incompatible-type`:
+
+```js
+const { diagnostics } = checkEpsil(ce, "let a = 1; let (a, c) = (3, 4)");
+console.log(diagnostics[0].code); // variable-redeclaration
+console.log(diagnostics[0].args); // [ 'a' ]
+```
+
+The
 `range` of a diagnostic is the `[start, end)` offsets of the source it is
 about: for a name that a statement reads before its `let`, the range of that
 name.
@@ -48296,8 +49414,12 @@ import { ComputeEngine, checkEpsil, epsilDiagnosticMessage } from "@cortex-js/co
 const ce = new ComputeEngine();
 const { diagnostics } = checkEpsil(ce, "let x: notatype = 1");
 console.log(diagnostics[0].message[0]); // type-annotation-error
-console.log(epsilDiagnosticMessage(diagnostics[0])); // Unknown type "notatype"
+console.log(epsilDiagnosticMessage(diagnostics[0])); // Unknown type `notatype`
 ```
+
+The sentence does not quote the source that the `range` names: show it with
+that range underlined. For `let b = "x" + 1`, the sentence is
+``Expected `number`, got `string` `` and the range is `"x"`.
 
 An error that only a run finds, such as a division by zero in a loop, is not in
 these diagnostics.
@@ -48431,7 +49553,7 @@ hypotenuse(3, 4)
 // ➔ 5
 ```
 
-Anonymous functions use `=>`. They are especially useful for a small
+Function literals use `=>`. They are especially useful for a small
 transformation passed to a collection operator:
 
 ```epsil
@@ -48440,7 +49562,7 @@ map(n => n^2, 1..5)
 ```
 
 Use a named function when its name explains the operation or the body needs
-room to grow; use a lambda when the transformation is local and obvious. More
+room to grow; use a function literal when the transformation is local and obvious. More
 forms, including recursion and multiple clauses, are in
 [Control Flow](/control-flow/#functions).
 
@@ -48792,7 +49914,7 @@ map(fib, 1..10)
 
 A single-clause spelling with a conditional is equivalent
 (`fact(n) = 1 if n <= 1 else n * fact(n - 1)`), as is the two-step form —
-declare with `let`, then assign a `=>` lambda. *Mutually* recursive functions
+declare with `let`, then assign a `=>` function literal. *Mutually* recursive functions
 need no declaration ceremony either: a call to a name that a later statement
 defines is resolved when that definition runs, in every form above.
 
@@ -48806,9 +49928,9 @@ odd(n) = false if n == 0 else even(n - 1)
 ## Higher-Order Functions
 
 Functions are values: they can be passed as arguments and returned from other
-functions. A `=>` lambda captures the variables in scope where it is created.
+functions. A `=>` function literal captures the variables in scope where it is created.
 
-**A numeric-derivative factory.** `deriv` returns a lambda that closes over
+**A numeric-derivative factory.** `deriv` returns a function that closes over
 both the function `f` and the step `h`. The central-difference estimate is
 computed *exactly* (as a rational):
 
@@ -48832,7 +49954,7 @@ dg(2) |> N
 ```
 
 **Function composition.** `compose` returns `f ∘ g`; the two orders give
-different results, confirming each lambda captures the right binding:
+different results, confirming each function captures the right binding:
 
 ```epsil
 compose(f, g) = x => f(g(x))
@@ -48843,9 +49965,9 @@ let h = compose(sq, inc)
 // ➔ (25, 17)
 ```
 
-**A counter factory.** `makeCounter` returns a zero-parameter lambda
+**A counter factory.** `makeCounter` returns a zero-parameter function
 (`() => …`) whose **block body** (`do { … }`) runs several statements and
-yields the last one. The lambda closes over `count` and mutates it on each
+yields the last one. The function closes over `count` and mutates it on each
 call:
 
 ```epsil
@@ -48862,7 +49984,7 @@ c()
 
 `do { … }` opens a statement block in expression position: it evaluates its
 statements in order and its value is the final one (a bare `{ … }` there is a
-set/dictionary literal instead). `() => …` is a lambda that takes no
+set/dictionary literal instead). `() => …` is a function literal that takes no
 parameters.
 
 Each `makeCounter()` call captures its own `count`, so counters are
@@ -49235,7 +50357,7 @@ let xs = [4, 8, 15, 16, 23, 42]
 // ➔ (18, 31/2, 42, 182)
 ```
 
-**Filter and reduce** with anonymous functions, chained into a pipeline —
+**Filter and reduce** with function literals, chained into a pipeline —
 `_` is the piped value:
 
 ```epsil
@@ -49273,9 +50395,9 @@ If the slot can be inferred based on the type of the previous argument, it can b
 // ➔ 25
 ```
 
-And a lambda stage is a call, `xs |> f` is `f(xs)`: the parameter takes the
+And a function literal stage is a call, `xs |> f` is `f(xs)`: the parameter takes the
 whole list, and the body maps over it where its operators broadcast (`x^2`
-squares each element). To apply a lambda to each element, declare its
+squares each element). To apply a function literal to each element, declare its
 parameter `broadcastable<number>` or use `map`:
 
 ```epsil
@@ -49377,7 +50499,8 @@ total
 
 **A frequency table.** `tally` returns `(values, counts)`; `zip` pairs them and
 `dictionaryFrom` builds the dictionary. This is the idiomatic build-then-read
-pattern (there is no in-place `d[k] = v` update):
+pattern; `d[k] = v` in a loop also works, but each write copies the
+dictionary:
 
 ```epsil
 let words = ["red","blue","red","green","blue","red","blue"]
@@ -50088,7 +51211,7 @@ odd(n) = false if n == 0 else even(n - 1)
 // ➔ [true, true]
 ```
 
-**A lambda is for an argument.** Write `x => x^2` where a function is passed
+**A function literal is for an argument.** Write `x => x^2` where a function is passed
 along and a name would add nothing; name a function you call more than once.
 
 See [Functions](/control-flow/#functions).
@@ -50334,7 +51457,7 @@ the documentation test suite and its `// ➔` output verified, so nothing here
 can drift from the implementation.
 
 **What carries over.** The shape of a program: sequential statements,
-lexically scoped functions, closures, first-class lambdas, `map`/`filter`, a
+lexically scoped functions, closures, first-class function literals, `map`/`filter`, a
 `for x in collection` loop, the conditional expression `a if c else b`,
 arbitrary-precision integers, `%` with Python's sign convention, negative
 indices, chained comparisons, and `**` for exponentiation.
@@ -50404,6 +51527,7 @@ let double = x => 2x
 | `xs + ys`, `xs.append(v)` | `join(xs, ys)`, `append(xs, v)` — both return a **new** collection |
 | `xs[2] = 9` | `xs[2] = 9` — a rebinding, `xs = replaceAt(xs, 2, 9)`: another name that holds the old list keeps it |
 | `bytearray(n)`, `array.array("d", xs)` | `arrayFrom(repeat(0, n), "integer<0..255>")`, `arrayFrom(xs, "real")` — an array, whose cells `a[i] = v` changes in place |
+| `d["k"] = 9` | `d["k"] = 9` — a rebinding, `d = replaceAt(d, "k", 9)`: another name that holds the old dictionary keeps it |
 | `d.keys()`, `d.values()` | `keys(d)`, `values(d)` |
 | `dict(zip(ks, vs))` | `dictionaryFrom(zip(ks, vs))` |
 | `collections.Counter(xs)` | `tally(xs)` → a `(values, counts)` pair |
@@ -50762,7 +51886,7 @@ function does.
 | `expr // N` | `expr \|> N` (or `~>`) |
 | `N[expr]`, `N[expr, 25]` | `N(expr)`, `N(expr, 25)` |
 | `Hold[expr]` | `HoldValues(expr)` — evaluate with assigned symbols kept symbolic |
-| `SetAttributes[f, HoldAll]; f[e_] := …` | `hold f(e) = …` — the whole definition holds its arguments; there is no per-argument `HoldFirst`/`HoldRest` (read an argument once into a `let` to evaluate it) |
+| `SetAttributes[f, HoldAll]; f[e_] := …` | `hold f(e) = …` — the whole definition holds its arguments. For `HoldFirst`, mark the parameter: `f(hold e, n) = …` holds `e` and evaluates `n` |
 | `print[x]` | *(no printing)* — the program's value is its **last statement** |
 | `%`, `Out[3]` | *(no history)* — bind with `let` |
 | `(* comment *)` | `// comment` or `/* comment */` |
@@ -52445,13 +53569,19 @@ type(f(true))
 ```
 
 A record is a value: it does not change. A new field, or a new value for a
-field, is a copy made with the spread (`{...p, z -> 3}`), and
-`deleteAt(p, key)` is a copy without the key. The type of the copy follows:
+field, is a copy made with the spread (`{...p, z -> 3}`) or with
+`replaceAt(p, "z", 3)`, and `deleteAt(p, key)` is a copy without the key.
+The assignment `p["z"] = 3` rebinds `p` to the copy that `replaceAt` makes.
+The type of a local whose first value is a record with values that widen to
+one type does not keep the keys: it is the dictionary of that type
+(`let p = {x -> 1}` gives `p` the type `dictionary<number>`), so the local
+can hold a copy with other keys. A record with values of several types keeps
+its fields. The type of the copy of a record follows:
 
 ```epsil-live
-let p = {x -> 1, y -> 2}
+const p = {x -> 1, y -> 2}
 let q = deleteAt(p, "y")
-(q, p, type(q))
+(q, p, type(deleteAt(p, "y")))
 // ➔ ({"x" -> 1}, {"x" -> 1, "y" -> 2}, TypeFrom("record{x: integer}"))
 ```
 
@@ -52847,9 +53977,9 @@ f(3)
 
 This is the same function as `= (x) => x^2 + 2x + 1`, and the same as the
 definition form `f(x: number) -> number = x^2 + 2x + 1`. The initializer may
-instead be an explicit lambda; the annotation's names must then agree with the
-lambda's (a disagreement is a diagnostic, with a fixit) — or leave the
-annotation's parameters unnamed, and let the lambda name them:
+instead be an explicit function literal; the annotation's names must then agree with the
+function literal's (a disagreement is a diagnostic, with a fixit) — or leave the
+annotation's parameters unnamed, and let the function literal name them:
 
 ```epsil
 const g : (number) -> number = (x) => x + 1
@@ -52867,9 +53997,9 @@ The names bind only where they are **written**: an annotation through a
 signature has nothing to bind (`const t : () -> number = makeCounter()` keeps
 meaning what it says), and for a curried signature only the **outermost**
 arrow binds — `const add : (x: number) -> (y: number) -> number = (y) => x + y`
-binds `x` around an explicit inner lambda. Generic (a `where` clause), effectful,
+binds `x` around an explicit inner function literal. Generic (a `where` clause), effectful,
 optional/variadic, and partially named signatures do not bind either; give
-those an explicit lambda.
+those an explicit function literal.
 
 ## Reassignment vs. declaration
 
@@ -52935,11 +54065,18 @@ locals. A binding has a fixed type contract and a separate initialization state:
 A mutable variable can be assigned again after its declaration, also in a
 branch, a loop body or a nested block. Assignment preserves the binding's
 type. An explicit annotation is its contract; otherwise the initializer's
-type is widened: a number gives `number`, a string or character gives
-`string`, a boolean gives `boolean`, and the elements of a list, set or
-tuple widen the same way. Mutable lists lose fixed lengths; tuples keep their
-arity. An empty list without an annotation has no known element type, and later
-writes do not infer one. Annotate it, for example `let xs: list<real> = []`,
+type is widened: a number gives `number`, a string gives `string`, a
+character gives `character | string`, a boolean gives `boolean`, and the
+elements of a list, set or tuple widen the same way: `let kept =
+characters("ab")` declares `kept` as `list<character | string>`. A character
+is not a string, so `kept` is refused at a parameter typed `list<string>`;
+pass `map(c => String(c), kept)` there. Mutable lists lose fixed lengths;
+tuples keep their arity. A dictionary, and a record whose values widen to one type, give a
+dictionary of that type and lose their keys: `let d = {"a" -> 1}` declares `d`
+as `dictionary<number>`, so `d["b"] = 2` is valid. A record with values of
+several types (`{ok -> true, x -> 1}`) keeps its fields, and so does a record
+in a list (`let ps = [{w -> 2, h -> 3}]`). An empty list without an
+annotation has no known element type, and later writes do not infer one. Annotate it, for example `let xs: list<real> = []`,
 when operations or compilation need that information. So `let s = 0` then
 `s = s + 0.5` is valid, while
 `let s = 0` then `s = "x"` is `assignment-type-mismatch`. A variable whose
@@ -53032,9 +54169,9 @@ function bump() scope { n = n + 1; n }
 // ➔ [1, 2, 2]
 ```
 
-A function that passes a lambda to a function that **keeps** it does not
-need the `scope` effect for the assignments of the lambda: they happen when
-the lambda is called, later. Here the host function `register` keeps a
+A function that passes a function literal to a function that **keeps** it does not
+need the `scope` effect for the assignments of the function literal: they happen when
+the function literal is called, later. Here the host function `register` keeps a
 handler and calls it at a click:
 
 ```epsil
@@ -53043,13 +54180,13 @@ function later(h) { register([h]) }
 function scene() { later(e => do { n = n + 1 }) }
 ```
 
-`scene` needs no effect specifier. A lambda given to a function of the
+`scene` needs no effect specifier. A function literal given to a function of the
 program, or to a method of a protocol, counts as an assignment by the caller
 only when the body of that function visibly calls it: with
 `function callIt(g) { g(1) }`, the function
 `function f() { callIt(x => do { n = n + x }) }` must declare `scope`, and so
 must `function f() { map(x => do { n = n + x }, [1, 2]) }`. The type of
-`scene` still has the `scope` effect of its lambda.
+`scene` still has the `scope` effect of its function literal.
 
 The declarations of a program are known when its function bodies are
 prepared, including variables declared later in the text. A function can
@@ -53404,15 +54541,15 @@ piped value goes. A value piped into a call of a
 [protocol function](/protocols/#dot-call) of its type is the
 receiver: `c |> scale(2)` is `c.scale(2)`.
 
-A stage may also be a **lambda**, written inline without parentheses — after
-`|>` the arrow binds tighter than the pipe, and the lambda's body ends at the
+A stage may also be a **function literal**, written inline without parentheses — after
+`|>` the arrow binds tighter than the pipe, and the body of the function literal ends at the
 next `|>`. A pipe is a call written the other way round: `xs |> f` is
-`f(xs)`, for a lambda as for a named function. The parameter of the lambda
+`f(xs)`, for a function literal as for a named function. The parameter of the function literal
 receives the piped value **whole**, and the operators of the body decide
 what happens to it: when the piped value is a list (or a range), a body that
 uses its parameter as a **scalar** (`x^2`, `x + 1`) computes each element,
 at every depth of a nested list, because the arithmetic operators do; `_^2`
-is shorthand for such a lambda. A lambda that must run once per element
+is shorthand for such a function literal. A function literal that must run once per element
 uses `map`, or declares its parameter `broadcastable<T>`. The following
 three pipelines are equivalent:
 
@@ -53428,7 +54565,7 @@ three pipelines are equivalent:
 
 Note the two readings of `_`: in a **call** stage it is the piped value
 (`take(_, 10)`); in an **operator-written** stage (`_^2`, `_ + 1`) it is the
-parameter of the lambda. A lambda that uses its parameter as a
+parameter of the function literal. A function literal that uses its parameter as a
 **collection** receives the whole value, as the same call would:
 `xs |> l => length(l)` and `xs |> (l: list<number>) => length(l)` are the
 length of `xs`. A named function stage is called the same way: `xs |> sum`
@@ -53449,7 +54586,7 @@ The fix is the **call** form above, with `_` marking the piped value's slot
 two-parameter `add` is this error, not a partially applied `add`.
 
 When the piped value is a collection whose elements are tuples and you want to
-name their components, `map` a lambda with a **tuple pattern** parameter — the
+name their components, `map` a function literal with a **tuple pattern** parameter — the
 extra parentheses are what make it one parameter taking a pair:
 
 ```epsil-live
@@ -53586,9 +54723,9 @@ between an operand and a type name, so `let is = 5` and `f(is)` remain legal.
 Since `is` and `in` express the same membership test, a program written back
 out from its parsed form uses `in` for both.
 
-## Anonymous functions: `=>` {#anonymous-functions}
+## Function literals: `=>` {#anonymous-functions}
 
-The mapsto operator constructs an anonymous function:
+The mapsto operator constructs a function literal:
 
 ```epsil
 x => x^2
@@ -53630,7 +54767,7 @@ literal or a per-element type annotation is a diagnostic):
 The argument must be a tuple of the pattern's shape; anything else yields an
 error value (`incompatible-type`, or `unevaluated-tuple` for a value that has
 a tuple type but did not evaluate to a tuple), the same one the destructuring
-`let` produces. A destructuring lambda is interpreted, never compiled: no
+`let` produces. A destructuring function literal is interpreted, never compiled: no
 compile target lowers the tuple match, so a compiled context falls back
 rather than emit code that binds the wrong names.
 
@@ -53640,7 +54777,7 @@ the second argument. Inside a collection operator that never happens: the
 operator decides how many arguments the callback receives (`map` supplies
 one element per source collection, `filter`/`any`/`all`/`count`/`takeWhile`
 supply one, `reduce`/`fold` supply the accumulator and the element), and a
-lambda whose parameter count cannot match is a `callback-arity` error at
+function literal whose parameter count cannot match is a `callback-arity` error at
 parse/canonicalization time rather than a list of leftover closures. The
 message names both sides and, for the pair case, the fix:
 
@@ -53664,20 +54801,20 @@ The same arrow separates a `match` case's pattern from its body
 (`pattern [if guard] => body`) — one glyph meaning "yields", in both places.
 Nothing is ambiguous: a case reserves the first `=>` at its own level for
 itself, so a pattern and a guard always end there, while a case BODY is an
-ordinary expression in which `=>` builds a lambda:
+ordinary expression in which `=>` builds a function literal:
 
 ```epsil
 match n {
-  0 => x => x + 1   // body is the lambda `x => x + 1`
+  0 => x => x + 1   // body is the function literal `x => x + 1`
   n if n > 0 => n   // guard is `n > 0`, body is `n`
 }
 ```
 
-A lambda genuinely wanted inside a pattern or a guard is parenthesized:
+A function literal genuinely wanted inside a pattern or a guard is parenthesized:
 `n if (f => f)(n) => n`.
 
 The Unicode arrows `⇒` (U+21D2) and `↦` (U+21A6) are both accepted as input
-aliases for `=>`. `⇒` is the one the serializer emits — for a lambda and for a
+aliases for `=>`. `⇒` is the one the serializer emits — for a function literal and for a
 `match` case alike — in its fancy-symbol mode; `↦`, the traditional
 mathematical mapsto glyph, is accepted but never produced.
 
@@ -53822,6 +54959,18 @@ let defaults = {"verbose" -> false, "depth" -> 3}
 (Duplicate **literal** keys are different: they are almost certainly typos,
 so they keep the literal rule — first wins, with a
 `duplicate-dictionary-key` diagnostic.)
+
+The type of a merge is `dictionary<V>`, with `V` the join of the value types
+of its parts (the copy of a value of a declared record type keeps the fields
+of the record), so a dictionary variable can take a merge of itself with a
+new entry:
+
+```epsil-live
+let counts: dictionary<integer> = {"a" -> 1}
+counts = {...counts, "b" -> 2}
+counts
+// ➔ {"a" -> 1, "b" -> 2}
+```
 
 A brace of only spreads is a dictionary merge. The union of two sets is a
 spread in `set(…)`:
@@ -54072,7 +55221,7 @@ evaluated when `a < b` is false.
 The word forms `and`, `or`, and `not`, and the equivalence infix operator
 `<=>`, are reserved but not implemented. The token `=>` is not available as
 logical implication: it is the mapsto arrow (see
-[Anonymous functions](#anonymous-functions)), which is also what separates a
+[Function literals](#anonymous-functions)), which is also what separates a
 `match` pattern from its result.
 
 ## The order of the operands of an arithmetic operator
@@ -54185,7 +55334,7 @@ nested tuples), so a genuine tuple equation with computed components —
 `(x + 1, y) = t` — stays silent.
 
 **A body that is only `name = value` is a warning when nothing reads its value.**
-The body of a `match` case, of a conditional branch or of a lambda is not a
+The body of a `match` case, of a conditional branch or of a function literal is not a
 statement, so its `=` compares, and the variable keeps its value:
 
 ```epsil
@@ -54197,22 +55346,22 @@ a
 Write `1 => do { a = 2 }` to assign, or `1 => a == 2` if the comparison was
 meant. An element or a field of a variable gets the same warning: write
 `1 => do { a[1] = 2 }` to store an element. A body whose value is read
-(`let r = match k { 1 => a = 2 }`, a lambda passed to `map`), and an equation
+(`let r = match k { 1 => a = 2 }`, a function literal passed to `map`), and an equation
 of a free name, of a constant, of a parameter or of a pattern variable, or of
 an element or a field of one, stay silent. See
 [`equation-not-assignment`](/errors/#equation-not-assignment).
 
-**An assignment in a condition is a warning.** `:=` is unconditional, so it
-reaches a condition where a bare `=` no longer can — and Epsil has no
-`if init; cond` form, so the assigned value *is* the test:
+**An assignment in a condition is an error.** `:=` always assigns, so it
+can be written in a condition where a bare `=` compares. An assignment is a
+statement, not a value, and the condition of an `if` or a `while` and a guard
+are operands like any other:
 
 ```epsil
-if flag := true { 1 }   // warning: assign-in-condition
+if flag := true { 1 }   // error: assignment-in-operand
 ```
 
-It is a warning rather than an error, since `:=` is the deliberate spelling.
-It fires only where a value is consumed as a boolean — an `if`/`while`
-condition — not for `f(a := 1)` or `[a := 1]`, which are unambiguous.
+Write `==` to compare, or assign in a statement before the condition. See
+[`assignment-in-operand`](/errors/#assignment-in-operand).
 
 **Serialization uses the explicit spellings.** An expression written back out
 by the formatter or serializer always uses `:=` for assignment and `==` for
@@ -54309,11 +55458,34 @@ number of characters. A target with no value is the error
 `incompatible-type` that `replaceAt` gives. A string and
 a tuple are written as `replaceAt` writes them, and give a list: with
 `s = "abc"`, `s[1] = "z"` gives the list of characters `["z", "b", "c"]`. A
-string position (`xs["a"] = 9`) is the error `assignment-to-list-element`,
-reported before the program runs, because `replaceAt` takes only an integer
-position. A
+string position on a list (`xs["a"] = 9`) is the error `incompatible-type`,
+because `replaceAt` takes only an integer position in a list. A
 position that is a name with no value (`xs[k] = 9` with `k` unknown) leaves
 the write unevaluated, and `xs` holds it.
+
+An entry of a dictionary has the same form, with a string key: `d["k"] = v`
+rebinds `d` to a copy with the entry `k -> v`, as `d = replaceAt(d, "k", v)`
+does. The entry is added when `d` has no key `k`, and its value is replaced
+otherwise. Another name that holds the old dictionary keeps it:
+
+```epsil
+let d = {"a" -> 1}
+let e = d
+d["b"] = 2
+d["a"] = 5
+(d, e)
+// ➔ ({"a" -> 5, "b" -> 2}, {"a" -> 1})
+```
+
+A local whose first value is a dictionary holds a dictionary of any keys
+later, with values of the widened type of its first values: after
+`let d = {"a" -> 1}`, `d["b"] = "x"` is an error, and `d` keeps its value.
+Declare the type (`let d: dictionary<number | string> = …`) to hold values of
+more types. A local whose first value is a record with values of several
+types (`{ok -> true, x -> 1}`) keeps its fields, and a write of another key
+is an error too. A key in a nested target (`d["a"][1] = 9`), and a key with
+no value when the write runs, are the error `assignment-to-list-element`. Each write copies the dictionary, so a write
+costs time in proportion to the number of entries.
 
 Operators never modify what you hand them — `append`, `sort`, `join`,
 `map`, `filter` all return a **new** collection:
@@ -54441,9 +55613,10 @@ f(a + 1)
 // ➔ Add
 ```
 
-Every parameter of a `hold` function is held (there is no per-parameter
-form), and a parameter read twice is evaluated twice — read it once into a
-`let` when that matters. See
+The `hold` prefix holds every parameter; a `hold` marker on one parameter
+(`f(hold e, n) = …`) holds only that one, and the other arguments are
+evaluated as usual. A held parameter read twice is evaluated twice — read
+it once into a `let` when that matters. See
 [Hold functions](/control-flow/#hold-functions).
 
 ## Collections: literals are values, pipelines are generators
@@ -54849,8 +56022,10 @@ value produced by an earlier statement would otherwise vanish silently. Each
 a `runtime-error` diagnostic — for example an assignment to an element past
 the end of a list (`xs[5] = 9` when `xs` has three elements), or reassigning
 a library constant such as
-`Pi`. A same-program `const` write rejected during preparation is already
-reported by the static check and is not reported a second time at runtime.
+`Pi`. An error that the static check already reported is not reported a
+second time at runtime: a diagnostic of the check with the same error code and
+the same range stands for both. So `let s = "x"; print(s * 2)` gives one
+diagnostic, on `s`.
 
 The same applies inside a block: a statement of a loop body, a function body
 or an `if` branch whose value is discarded and holds an error is reported, once
@@ -54960,7 +56135,10 @@ The two kinds of limit end differently:
   after it are not evaluated. Statements that completed before the expiry keep
   their effects. The deadline is checked before every statement (and before
   every statement of the static pass), so a program of many cheap statements
-  is bounded too, not only one whose single statement runs long.
+  is bounded too, not only one whose single statement runs long. A spent
+  **allocation limit** (the `allocationLimit` option: the number of elements
+  that the collections made during the run may have in total) ends the
+  program the same way, with the cause `"allocation-limit"`.
 - A breached **count-based cap** (`iterationLimit`, `recursionLimit`) is
   per-construct: the next statement gets a fresh allowance, so the program
   continues past it. The statement that breached evaluates to the error value,
@@ -55057,7 +56235,7 @@ function scaled(x: number, factor: number = 2) -> number { x * factor }
 ```
 
 `scaled(3)` is `6` and `scaled(3, 5)` is `15`. The same spelling works in
-every form of definition, and in an anonymous function:
+every form of definition, and in a function literal:
 
 ```epsil
 scaled(x, factor = 2) = x * factor
@@ -55143,7 +56321,7 @@ body:
 - **Anonymous** (`x => …`) when the function is an argument to another
   function and a name would add nothing: `map(x => x^2, xs)`.
 
-An anonymous function can have a multi-statement body too, by making that body
+A function literal can have a multi-statement body too, by making that body
 a [`do` block](#do-block-expressions) — but at that point a named `function` is
 usually clearer.
 
@@ -55191,6 +56369,8 @@ g()
 // ➔ 3
 ```
 
+A [hold function](#hold-functions) statement does not declare a local.
+
 The type of a local function is its declared type, or `function` when it has
 none, and a call of it is typed from that type. A call of a local function
 can name its arguments, also when it has no declared type:
@@ -55211,6 +56391,25 @@ function), and when the function has a rest parameter. A named call can skip
 a parameter whose default is a value (`k = 1`), but not one whose default
 names a constant (`k = pi`): a local of the body can hide the constant, so
 give that argument.
+
+A local function with declared parameter types can be partially applied: a
+positional call with fewer arguments than its parameters gives the function
+of the other parameters. This does not apply when a parameter has a default
+or when the function has a rest parameter. A named call of such a function
+can skip a parameter whose default is a value (`k = 1`), but not a parameter
+whose default names a constant (`k = pi`), nor a parameter after it, and not
+when the function has a rest parameter:
+
+```epsil
+function outer(a) {
+  function g(x: real, y: real) { x * y }
+  function f(x: real, k = 1, y = 2) { x + k + y }
+  let h = g(a)
+  [h(4), f(a, y: 5)]
+}
+outer(3)
+// ➔ [12,9]
+```
 
 ### Effect specifiers
 
@@ -55334,13 +56533,14 @@ hold unless(cond, body) = if !cond { body } else { nothing }
 unless(a > 5, random())
 ```
 
-`hold` applies to the **whole definition** — every parameter is held — and
-it maps to the engine's `lazy` operator flag: the definition is installed as
-a `lazy` operator, and `DefineFunction` carries it as the attribute
-`{hold: True}`. Three consequences:
+The `hold` prefix applies to the **whole definition** — every parameter is
+held — and it maps to the engine's `lazy` operator flag: the definition is
+installed as a `lazy` operator, and `DefineFunction` carries it as the
+attribute `{hold: True}`. To hold only some parameters, mark each of them
+instead ([Held parameters](#held-parameters)). For every hold function:
 
 - A hold function is **single-clause**: a literal parameter selects a clause
-  by an argument's *value*, which a hold function never has, so
+  by an argument's *value*, which a held argument does not have, so
   `hold f(0) = …` is refused (`hold-literal-parameter`), and a second clause
   of a hold function — hold or not — at a different parameter list is refused
   (`hold-single-clause`). Redefining the lone clause replaces it as usual.
@@ -55363,9 +56563,100 @@ function g() { let q = 3; q = q + 1; id(q) }
 g()   // ➔ 4
 ```
 
+- An argument cannot read a variable of the calling function in the operand
+  of `Expand`, `Simplify`, `Together`, `ReplaceAll` or another operator that
+  holds its operands: the call cannot replace the variable with its value there,
+  and the body would get the name of the variable. Such a call is the error
+  `held-argument-reads-caller-local`, also when the body does not read the
+  parameter. Evaluate the expression into a local first, as `g` does below,
+  or give the variable as an argument of the hold function. A variable in the
+  operand of `Hold` is not this error.
+
+```epsil
+hold id(e) = e
+function f(p) { id(Expand(p * (x + 1)^2)) }
+f(2)   // ➔ the error held-argument-reads-caller-local
+function g(p) { let e = Expand(p * (x + 1)^2); id(e) }
+g(2)   // ➔ 2x^2 + 4x + 2
+hold scaled(e, a) = Expand(a * e)
+function h(p) { scaled((x + 1)^2, p) }
+h(2)   // ➔ 2x^2 + 4x + 2
+```
+
+- A call of a hold function in the argument of another one gives the value
+  of the same call alone: its arguments are bound in the calling function
+  too, except a `bind` argument, which the hold function binds. The rule
+  above applies at each level.
+
+```epsil
+hold id(e) = e
+function f(p) { id(id(Numerator(p / x))) }
+f(2)   // ➔ 2, as id(Numerator(p / x))
+```
+
+A hold function statement in a function body or a block defines a hold
+function of that block, not a [local function](#local-functions): its calls
+in the block hold their arguments, and its `bind` parameters bind, as at the
+top level. A local function written before it in the block can call it.
+The body reads the locals of the run that defined it. The name is not a
+variable: when the block assigns to it, the statement is the error
+`variable-redeclaration`. A hold function with a `bind` parameter in a
+function body:
+
+```epsil
+function total(n) {
+  hold mySum(body, bind i, m) = sum(body, (i, 1, m))
+  mySum(k^2, k, n)
+}
+total(3)
+// ➔ 14
+```
+
+#### Held parameters {#held-parameters}
+
+To hold only some arguments, write `hold` before each parameter to hold,
+and no prefix:
+
+```epsil
+function plot(hold series, options: record{title: string?} = {}) {
+  [head(series), options.title]
+}
+let a = 3
+plot(a + 1, {title -> "Squares"})
+// ➔ [Add, "Squares"]
+```
+
+A parameter without the marker is an ordinary parameter. The call evaluates
+its argument once, before the body runs, in the order of the arguments, and
+checks it against the type of the parameter, as for a function without
+`hold`. An argument whose type is known before the run (a literal, a
+`const`, a `let` with a type) is checked before the program runs, and a
+variable whose value has the wrong type gives the same error when the call
+runs:
+
+```epsil
+plot(a + 1, {title -> 5})
+// ➔ the error incompatible-type, before the run:
+//   expected `record{title: string?}`, got `record{title: integer}`
+let o = {title -> 5}
+plot(a + 1, o)
+// ➔ the error incompatible-type, when the call runs
+```
+
+The held parameters follow the rules of this section, and the function is a
+hold function: it is single-clause and has no literal parameter. Its calls
+take every argument whole, so an ordinary parameter cannot be declared
+`broadcastable<T>`: `f(hold e, n: broadcastable<integer>) = n` is the error
+`hold-unsupported`. A `bind` parameter needs the prefix or at least one
+`hold` parameter. A `hold` marker on every parameter is the same as the
+prefix; with the prefix, a marker changes nothing. `DefineFunction` carries
+the names of the held parameters as the attribute `{hold: ["series"]}`.
+
 `hold` is a contextual keyword, like `type`: it claims a statement only as
-the prefix of a function definition, and stays a legal identifier everywhere
-else (`let hold = 5`, `hold(2)`). Anonymous functions have no hold form.
+the prefix of a function definition, and a parameter only when a name follows
+it (`f(hold e)`; `f(hold)` has a parameter named `hold`). It stays a legal
+identifier everywhere else (`let hold = 5`, `hold(2)`). Function literals
+have no hold form.
 
 ### Bound-variable parameters: `bind`
 
@@ -55387,9 +56678,12 @@ sum runs over the caller's `k`. The call declares that symbol in its own
 scope, exactly as `sum` does with its index: a `let k = 5` outside the call
 does not leak in, and `mySum(k * j, j, 3)` with `k = 5` is `30`. `bind` is
 contextual (`f(bind) = …` declares an ordinary parameter named `bind`) and
-requires `hold` (`bind-requires-hold`): a bound variable can only be received
-unevaluated. Every parameter of the function is held; `bind` says which of
-them names a variable.
+requires the `hold` prefix or a `hold` parameter (`bind-requires-hold`): a
+bound variable can only be received unevaluated. A `bind` parameter is held;
+`bind` says that it names a variable. In a function with `hold` parameters,
+the other parameters are evaluated
+(`function mySum(hold body, bind i, n) { … }` evaluates `n` before the body
+runs).
 
 The substitution is by **name**, and deliberately reaches inside the body's
 own binders (that is what ties `sum`'s index to the caller's variable), so it
@@ -55451,9 +56745,9 @@ twice(x) = 2x
 about(twice)
 ```
 
-### Anonymous functions
+### Function literals
 
-An anonymous function uses the ASCII mapsto arrow `=>` (`⇒` in fancy-symbol
+A function literal uses the ASCII mapsto arrow `=>` (`⇒` in fancy-symbol
 output, and `↦` is accepted as input too);
 `->` itself is taken by `KeyValuePair` and by function types in annotations,
 so the two arrows never collide. The same `=>` separates a `match` case from
@@ -55475,7 +56769,7 @@ assignment:
 let f = x => x + 1
 ```
 
-A lambda can take **no** parameters — an empty parameter list `()` before the
+A function literal can take **no** parameters — an empty parameter list `()` before the
 arrow:
 
 ```epsil
@@ -55485,7 +56779,7 @@ arrow:
 The last parameter can be a **rest parameter**, written `...name`. It has no
 position of its own: it binds one name to a tuple of every argument after the
 parameters before it, and that tuple is empty when the call supplies none. So a
-lambda with a rest parameter accepts any number of arguments:
+function literal with a rest parameter accepts any number of arguments:
 
 ```epsil
 (a, ...rest) => (a, rest)
@@ -55527,7 +56821,7 @@ Writing `->` where a function was meant — `(x, y) -> x + y`,
 fixit. The editor reads it as the intended function, and the program does
 not run until the arrow is fixed. And
 when a declaration's annotation is a function type with named parameters, the
-lambda can be omitted entirely — `const f : (x: number) -> number = x^2 + 1`
+function literal can be omitted entirely — `const f : (x: number) -> number = x^2 + 1`
 binds `x` from the annotation. See
 [Function-type annotations](/declarations/#function-type-annotations-bind-their-parameter-names).
 
@@ -55831,13 +57125,13 @@ If the guard is undecidable for a symbolic subject, the case falls through to
 the next one — consistent with `match`'s totality, a guard never leaves the
 whole expression inert.
 
-The case arrow `=>` is the same arrow that builds an anonymous function, so a
+The case arrow `=>` is the same arrow that builds a function literal, so a
 guard ends at the first `=>` written at the case's own level: in
-`n if valid => n` the guard is `valid` and the body is `n`, never the lambda
-`valid => n`. A lambda genuinely wanted in a pattern or a guard is
+`n if valid => n` the guard is `valid` and the body is `n`, never the function literal
+`valid => n`. A function literal genuinely wanted in a pattern or a guard is
 parenthesized — `n if (f => f)(n) => n` — which costs nothing, since a bare
-lambda as a guard is a function value and therefore always true. A case BODY
-has no such restriction: `0 => x => x + 1` is a case whose result is a lambda.
+function literal as a guard is a function value and therefore always true. A case BODY
+has no such restriction: `0 => x => x + 1` is a case whose result is a function.
 
 ### Destructuring
 
@@ -56415,7 +57709,7 @@ The implicit argument only fills a hole. A call that is already complete is
 never rewritten: `xs |> f(y)` applies the *value* of `f(y)` to `xs`, exactly
 as if the pipe were not there.
 
-A one-parameter **lambda** stage over a collection is applied to each
+A one-parameter **function literal** stage over a collection is applied to each
 element (an implicit `map`), so the pipeline above can shed its `map`
 entirely — `[1, 2, 3] |> n => n^2` and `[1, 2, 3] |> _^2` also produce
 `[1, 4, 9]`. See [the pipe operator](/operators/#pipe) for the exact
@@ -56491,7 +57785,7 @@ if a { if b { 1 } }
 
 To use a statement block **in expression position** — where a bare `{ … }`
 would be the collection grammar — prefix it with `do`. `do { … }` opens a
-statement block usable anywhere an expression can appear: a lambda body, an
+statement block usable anywhere an expression can appear: a function literal body, an
 assignment right-hand side, a function argument. Its value is its last
 statement, and it pushes its own lexical scope, exactly like a keyword-led
 block:
@@ -56500,8 +57794,8 @@ block:
 let y = do { let t = 3; t + 1 }
 ```
 
-Because a lambda body is an ordinary expression, `x => do { … }` gives a
-lambda the same multi-statement body a named `function` has — so a closure
+Because a function literal body is an ordinary expression, `x => do { … }` gives a
+function literal the same multi-statement body a named `function` has — so a closure
 whose body runs several statements is written with `do`:
 
 ```epsil
@@ -56549,8 +57843,8 @@ A program with this diagnostic does not run. In MathJSON, a `Break` or a
 `Block` is the error `control-outside-loop`: it does not end a loop of the
 caller, and the next statements of the block run.
 
-The loop context **resets at every function and lambda boundary**. A `break`
-written inside a function or lambda defined in a loop body does not target
+The loop context **resets at every function and function literal boundary**. A `break`
+written inside a function or function literal defined in a loop body does not target
 that loop — it is outside a loop, and diagnosed:
 
 <!-- epsil-test: expect-diagnostics -->
@@ -56940,8 +58234,9 @@ parameter with no declared type is placed by the value it receives: in
 `function f(s) { s |> map(k => k) }`, the call `f(Stack(1, []))` calls the
 member `map` of `Stack`, and `f([1, 2])` calls the library function.
 Another piped expression whose type is not known, such as `s[1]` or
-`g(s)`, is placed as the library function places it: write `s[1].map(f)`,
-or declare the type.
+`g(s)`, is placed by its value: in
+`function f(s) { s[1] |> map(k => k) }`, the call `f([Stack(1, [])])` calls
+the member, and `f([[1, 2]])` calls the library function.
 
 Two situations take the bare name away. A definition of your own of the
 same name (a `function`, a `let`, a parameter) that is lexically visible
@@ -57155,6 +58450,25 @@ type list<T> is Summable where T is Summable {
 unless `string` is made `Summable` too. The conformance is recursive for
 free — `list<list<integer>>` conforms because `list<integer>` does, as the
 second call shows.
+
+In the body of a member, the type of a local or of a type test (`x is T`)
+can name a clause variable or `Self`. Each call reads them at its receiver: for a `list<list<integer>>`,
+`T` is `list<integer>` and `Self` is `list<list<integer>>`.
+
+```epsil
+protocol Describe { function describe(self: Self) -> string }
+type integer is Describe { function describe(self) -> string { "integer" } }
+
+type list<T> is Describe where T is Describe {
+  function describe(self: list<T>) -> string {
+    let first: T = self[1]
+    describe(first)
+  }
+}
+
+describe([[1, 2], [3]])
+// ➔ "integer"
+```
 
 ### No effect specifiers on a conditional member
 
@@ -57883,9 +59197,13 @@ expression, so the math form does not take it; the **`hold`** prefix
 (a contextual keyword — `hold` is an ordinary identifier elsewhere) makes a
 definition whose arguments are bound unevaluated, see
 [Hold functions](/control-flow/#hold-functions); it does not combine
-with a type-parameter clause or a literal parameter. A parameter of a `hold`
-definition may be marked **`bind`** (`hold mySum(body, bind i, n)`): it
-receives a symbol, the bound variable. The _effect-specifier_ slot also
+with a type-parameter clause or a literal parameter. Without the prefix, a
+parameter may be marked **`hold`** (`function plot(hold series, options)`):
+only the arguments of the marked parameters are bound unevaluated, see
+[Held parameters](/control-flow/#held-parameters). A parameter of a
+`hold` definition, or of a definition with a `hold` parameter, may be marked
+**`bind`** (`hold mySum(body, bind i, n)`): it receives a symbol, the bound
+variable. The _effect-specifier_ slot also
 accepts the algebraic words **`commutative`**, **`associative`**,
 **`idempotent`**, **`involution`** (definition attributes, not effects). A
 doc comment (`///` lines or `/** … */`) immediately before a definition is
@@ -58048,13 +59366,13 @@ interest(rate: 0.05, 1000)              // ✘ positional after named
 The names checked are the ones the callee's **declaration** carries — a
 `function` definition's parameters, a
 [named function-type annotation](/declarations/#function-type-annotations-bind-their-parameter-names),
-a lambda that a `let` declares, annotated or not
+a function literal that a `let` declares, annotated or not
 (`let f = (x: number, y: string) => x + 3` then `f(y: "ok", x: 1)`, or
 `let h = (x, y) => x - y` then `h(y: 2, x: 10)`, which is `8`), or a
 protocol member's requirement (both the bare call
 `compare(other: y, self: x)` and the qualified
 `Comparable.compare(other: y, self: x)`, which dispatch on `self`
-wherever it is written). An inline lambda applied directly reads its
+wherever it is written). An inline function literal applied directly reads its
 names from the expression itself — `((x: number) => x + 1)(x: 5)` is
 `6`, and unannotated parameters work there too,
 `((x, y) => x - y)(y: 2, x: 10)` is `8`.
@@ -58089,11 +59407,11 @@ A parameter without a declared name is positional-only, and a callee
 whose parameter names the engine cannot read cannot take named
 arguments at all: a forward reference (a call *before* the statement
 that pins the callee's signature), a value typed only as `function`,
-or a local of a function body declared with `let` and a lambda, with
+or a local of a function body declared with `let` and a function literal, with
 no type, when an assignment of the body writes the local — after
 `let h = (x, y) => x - y` and `h = (y, x) => x - y`, the call
 `h(x: 1, y: 2)` is an error, because the local can hold either
-lambda; declare the type of the local as a signature with parameter
+function literal; declare the type of the local as a signature with parameter
 names to call it by name. A function can call itself by name in its
 own body with named arguments (`function pw(x, n) { … pw(x, n: n - 1)
 … }`): the names are those of its own parameters. In a later clause of
@@ -58188,7 +59506,7 @@ on the same line (`p .x`) is still a diagnosed stray token.
 - **Tuple**: `(a, b)`. A single parenthesized element, `(a)`, is just the
   parenthesized expression `a`, not a one-element tuple; `()` is a diagnostic
   (`expression-expected`) — there is no empty tuple — **except** immediately
-  before a mapsto arrow, where `() => expr` is a zero-parameter lambda.
+  before a mapsto arrow, where `() => expr` is a zero-parameter function literal.
 - **Dictionary**: `{k -> v}`; an unquoted key becomes a string key. The empty
   dictionary is spelled `{}`. (`{->}` is still accepted.) The `key: value` of
   JSON and Python (`{"a": 1}`) is a `dictionary-arrow-expected` error, with a
@@ -58330,7 +59648,7 @@ To use a tuple's elements as list elements, convert explicitly: `ListFrom(t)` is
 
 A value's type does not match what its context requires — a typed declaration (`let x: string = …`) whose initializer has a different type, an argument outside a function's signature, or a value that fails a type ascription.
 
-The message reads "expected `T`, got `U`": T is what the context requires, U is what the value actually has. A site may follow — "at `x`" quotes the offending subexpression. A type like `list<string^5>` is a list of exactly 5 strings; `integer` is a whole number, finite like every bare numeric type name.
+The message reads "expected `T`, got `U`": T is what the context requires, U is what the value actually has. The diagnostic underlines the offending subexpression. When it underlines more than that (a whole statement), a site follows: "at `x`" quotes the subexpression. A type like `list<string^5>` is a list of exactly 5 strings; `integer` is a whole number, finite like every bare numeric type name.
 
 When two arguments of a call are in each other's place, a note says so ("arguments 1 and 2 look exchanged") and the fixit exchanges them: `map([1, 2, 3], x => x^2)` becomes `map(x => x^2, [1, 2, 3])`. `map` takes its function first, because it takes any number of collections after it; `filter`, `reduce` and most other operations take the collection first.
 
@@ -58424,7 +59742,7 @@ In `f(1000, principal: 2000)` the first positional argument already occupies `pr
 
 A call passed arguments by name, but the called function has no declaration the engine can read parameter names from — it is undefined, a local function not yet declared, or held in a variable whose declared type gives no parameter names (`function`, or a signature such as `(number, number) -> number`).
 
-Named arguments are checked against the declaration the call resolves through; with no declaration visible there is nothing to check the names against. For a variable, only its declared type counts, never the function it holds now: that function can change after the call is written. A local of a function body declared with `let` and a lambda, with no type (`let h = (x, y) => x - y`), takes the names of that lambda only when no assignment of the body writes the local. Call it positionally, move the definition before the call, or declare the variable with a signature that names its parameters (`let g: (x: number, y: number) -> number = …`).
+Named arguments are checked against the declaration the call resolves through; with no declaration visible there is nothing to check the names against. For a variable, only its declared type counts, never the function it holds now: that function can change after the call is written. A local of a function body declared with `let` and a function literal, with no type (`let h = (x, y) => x - y`), takes the names of that function literal only when no assignment of the body writes the local. Call it positionally, move the definition before the call, or declare the variable with a signature that names its parameters (`let g: (x: number, y: number) -> number = …`).
 
 A function that calls itself in its own body takes the names of its own parameters: `function pw(x, n) { if n == 0 { 1 } else { x * pw(x, n: n - 1) } }` is accepted. A self-call in a later clause of a function with several clauses (`function f(0) { 1 }`, then `function f(n) { n * f(n: n - 1) }`) has no single list of names to match, and is this error: call it positionally.
 
@@ -58467,7 +59785,7 @@ The last element is `xs[-1]` — negative indices count from the end, which is u
 
 `->` and `=>` are different operators: `->` pairs a key with a value (the key must be a string, as in a dictionary entry) and also writes function TYPES in annotations (`(number) -> number`), while `=>` is the mapsto arrow that builds a function value.
 
-So `(x) -> x^2` reads as a key-value pair with a malformed key, not a lambda. Write `(x) => x^2` for the function; the fixit in the diagnostic applies exactly that rewrite.
+So `(x) -> x^2` reads as a key-value pair with a malformed key, not a function literal. Write `(x) => x^2` for the function; the fixit in the diagnostic applies exactly that rewrite.
 
 In a call, `name -> value` is a rule argument — a key-value pair whose key is the name, as in `f(GridLines -> 1, Axes -> 2)`. So `map(x -> x^2, xs)` passes a key-value pair where `map` expects a function, and the diagnostic names the argument. Write `map(x => x^2, xs)`; the fixit applies that rewrite too.
 
@@ -58491,19 +59809,27 @@ Write `{x -> 1}`; the fixit in the diagnostic replaces the `:` by `->`. The entr
 
 Braces make a dictionary: `{x -> 1, y -> 2}`, the empty dictionary `{}`, a merge `{...d1, ...d2}` and a comprehension `{k -> v for k in ks}`. A set is written with its constructor, `set(1, 2, 3)`, so a brace literal never has to wait for its first element to tell a set from a dictionary.
 
-Write `set(1, 2)` for `{1, 2}`, `set(...a, ...b)` for the union of the elements of `a` and `b`, and `setFrom([x^2 for x in xs])` for a set comprehension. In a `match` pattern, a set is `set(a, b)` too. A brace that holds one `name = value`, as the block of another language does (`x => { a = 2 }`), is a block written without `do`: write `do { a = 2 }`. The fixit in the diagnostic makes that rewrite. The literal was read as the set it meant, so any other diagnostic reported here is a separate problem.
+Write `set(1, 2)` for `{1, 2}`, `set(...a, ...b)` for the union of the elements of `a` and `b`, and `setFrom([x^2 for x in xs])` for a set comprehension. In a `match` pattern, a set is `set(a, b)` too. A brace that holds one `name = value`, as the block of another language does (`x => { a = 2 }`), is a block written without `do`: write `do { a = 2 }`. So is a brace whose first word starts a statement (`t => { let s = 0; … }`, a brace that starts with `let`, `const`, `function`, `if`, `while`, `for`, `match`, `break` or `continue`): it is read as that block, so the statements in it are checked. The fixit in the diagnostic makes that rewrite. The literal was read as what it meant, so any other diagnostic reported here is a separate problem.
+
+## `other-language-syntax`
+
+A construct of another language that Epsil spells another way. The diagnostic names the construct and gives the Epsil spelling.
+
+- `return x`: Epsil has no `return`. A function gives the value of its last expression, so `function f(x) { x + 1 }` returns `x + 1`. When the `return` ends the body of a function, the fixit removes it; an early `return` in a nested block has no local rewrite: restructure with `if … else`, whose branches are values.
+- `i++`, `i--`: write `i += 1`, `i -= 1` (the fixit).
+- `elif`: write `else if` (the fixit).
+- `# note`: a comment starts with `//` (the fixit). A `#` followed by a name is a pragma (`#error`).
+- `def f(x):`: write `function f(x) { … }`, or `f(x) = …` for a formula. The line and its indented body are skipped.
+- `function(x) { … }` as a value: write `(x) => …`, or `(x) => do { … }` for a body of statements (the fixit).
+- `for (let i = 0; i < 3; i++)`: write `for i in 0..2 { … }`. The body is checked.
+
+The rest of the program was parsed as if the Epsil spelling were there, so any other diagnostic reported here is a separate problem.
 
 ## `chained-assignment`
 
 An assignment is a statement, not a value, so assignments do not chain. In `a = b = 5` the OUTER `=` assigns and the inner one compares: `a` would receive the boolean of `b = 5`. In `a := b := 5` the inner assignment is an operand, which is not allowed.
 
 Write two statements, `b := 5; a := b`, or `a := (b == 5)` if the comparison was the intent.
-
-## `assign-in-condition`
-
-Inside a condition, `:=` assigns — and the assigned value, not a comparison, becomes the test: `if flag := true { … }` sets flag and then tests `true`.
-
-Use `==` to compare, or perform the assignment on its own line before the condition. (A bare `=` in a condition already compares, so only an explicit `:=` reaches this diagnostic.)
 
 ## `floor-division-comment`
 
@@ -58513,7 +59839,7 @@ Use `Floor(a / b)` for the integer quotient.
 
 ## `control-outside-loop`
 
-`break` and `continue`, and their call forms `Break()` and `Continue()`, are only valid directly inside a `while` or `for` body — and the loop context resets at every function and lambda boundary, so a `break` inside a lambda DEFINED in a loop is still outside the loop.
+`break` and `continue`, and their call forms `Break()` and `Continue()`, are only valid directly inside a `while` or `for` body — and the loop context resets at every function, so a `break` inside a function literal DEFINED in a loop is still outside the loop.
 
 A program with this error does not run. In MathJSON, a `Break` or `Continue` that reaches the end of a function body or a statement of a `Block` is the error `control-outside-loop`, and the next statements of the block run.
 
@@ -58535,7 +59861,7 @@ In expression position `=` is an equation, and only a statement assigns. So in `
 
 Write `1 => do { a = 2 }` to assign, or `1 => a == 2` if the comparison was meant. The same applies to `{ a = 2 }` as a body, which is a set that holds an equation. A named `function` statement that writes an outer variable must declare the `scope` effect. An explicit function-type annotation on a variable must admit that effect too: `let f: (number) scope -> nothing = x => do { a = 2 }`. An unannotated function-valued variable keeps type `function`; its value carries its effects.
 
-The warning applies to the whole body of a `match` case, of a branch of a conditional expression and of a function, when the left side is a variable that the program declares, other than a constant, or an element or a field of a declared variable (`a[1] = 2`, `p.x = 2`), and nothing reads the value of the body. The body of a function counts as unread when each read of the function's name is a call whose value is discarded. A body whose value is read (`let r = match k { 1 => a = 2 }`, a lambda passed to `map` or `solve`, the last statement of the program) and an equation of a free name, of a constant, of a parameter or of a pattern variable, or of an element or a field of one, get no warning. It is a warning: the program still runs.
+The warning applies to the whole body of a `match` case, of a branch of a conditional expression and of a function, when the left side is a variable that the program declares, other than a constant, or an element or a field of a declared variable (`a[1] = 2`, `p.x = 2`), and nothing reads the value of the body. The body of a function counts as unread when each read of the function's name is a call whose value is discarded. A body whose value is read (`let r = match k { 1 => a = 2 }`, a function literal passed to `map` or `solve`, the last statement of the program) and an equation of a free name, of a constant, of a parameter or of a pattern variable, or of an element or a field of one, get no warning. It is a warning: the program still runs.
 
 ## `unused-variable`
 
@@ -58549,6 +59875,14 @@ A local variable is given a value, by its `let` or by an assignment statement, a
 
 Remove the first value (`let s = n * n`), or read the name where it was meant. The warning is given only when no path of the program can read the first value: not when the second assignment is in a branch, when a function, a comprehension or a held expression of the scope reads the name, when a `break` or a `continue` is between the two statements, for a `const`, or for a binding at the top level of a program. It is a warning: the program still runs.
 
+## `undecided-predicate`
+
+The test of a `filter`, a `count` or a `countIf` gave a value that is neither `true` nor `false` for an element. A comparison with a name that has no value stays a comparison: for the element `z^2 + y`, the test `t => t != 0` gives `z^2 + y != 0`. A `filter` keeps an element only when its test is `true`, so this element is not kept, and `count` and `countIf` stay unevaluated.
+
+Write `isTrue(…)` around the test to decide it: `isTrue(p)` is `true` when `p` is `true`, and `false` otherwise. So `filter(pairs, t => !isTrue(t[2] == 0))` keeps each pair whose second element is not known to be `0`, and `filter(pairs, t => isTrue(t[2] != 0))` keeps each pair whose second element is known not to be `0`.
+
+Do not test with `isSame(t[2], 0)`: `isSame` compares its operands as written, before they are evaluated, so `isSame(1 + 1, 2)` is `false`. It is a warning: the program still runs.
+
 ## `list-changed-in-place`
 
 A list was changed in place with a method, as in JavaScript or Python: `xs.push(e)` or `xs.append(e)`. An Epsil list is a value and does not change in place, and a list has no `push` or `append` member. Write `xs = append(xs, e)`, which gives a new list and assigns it to `xs`. To build a list in a loop, a comprehension is often shorter: `[e for x in xs]`.
@@ -58556,6 +59890,12 @@ A list was changed in place with a method, as in JavaScript or Python: `xs.push(
 ## `add-to-one-element-list`
 
 `xs += [e]` adds `e` to each element of the list `xs`: `+` on two lists adds them element by element, as vectors (`[1, 2] + [10, 20]` is `[11, 22]`), and `+=` is `xs = xs + [e]`. It does not append, as it does in Python. To append, write `xs = append(xs, e)`; to join two lists, `xs = [...xs, ...ys]`. When `xs` is the empty list `[]`, the addition fails, and the diagnostic is an error.
+
+## `add-of-strings`
+
+Two strings were added with `+`, as JavaScript and Python do to concatenate them: `"a" + "b"`. In Epsil, `+` adds numbers, and it adds two lists element by element; it does not concatenate. Write `join("a", "b")`, which gives `"ab"`. For `s += "b"`, write `s = join(s, "b")`.
+
+An interpolation also concatenates, and it takes a value that is not a string: with `n` equal to `3`, `"n = \(n)"` is `"n = 3"`. To concatenate the strings of a list, write `stringJoin(xs)`, or `stringJoin(xs, ", ")` to put a separator between them.
 
 ## `nominal-tuple-comparison`
 
@@ -58597,9 +59937,9 @@ A spread is an override boundary: `{"a" -> 1, ...d, "a" -> 2}` is legal, and the
 
 ## `parameter-name-mismatch`
 
-A lambda and its type annotation name the same parameter differently — `const f: (a: number) -> number = (b) => b`. A parameter name binds wherever it is written, so the annotation's `a` and the lambda's `b` would both claim the same slot, and the engine will not guess which one the body meant.
+A function literal and its type annotation name the same parameter differently — `const f: (a: number) -> number = (b) => b`. A parameter name binds wherever it is written, so the `a` of the annotation and the `b` of the function literal would both claim the same slot, and the engine will not guess which one the body meant.
 
-Rename one side so the two agree — the quick fix renames the annotation's parameters to match the lambda's — or leave the annotation's parameters unnamed (`(number) -> number`): an annotation's parameter names are optional documentation, while the lambda's are the real binding.
+Rename one side so the two agree — the quick fix renames the parameters of the annotation to match those of the function literal — or leave the annotation's parameters unnamed (`(number) -> number`): an annotation's parameter names are optional documentation, while those of the function literal are the real binding.
 
 ## `absence-marker-binding`
 
@@ -58667,7 +60007,7 @@ To define a function of your own, give it another name: `mySin(x) := 5`. A name 
 
 An assignment to a list element, `xs[i] = v`, gives `xs` a new list with the element replaced, as `xs = replaceAt(xs, i, v)` does. This error is a write that cannot give a list, and the variable keeps its value.
 
-The target is a name with no value (`ys[1] = 9` with `ys` not declared). The position is a string (`xs["a"] = 1`): `replaceAt` takes only an integer position, and `epsil check` reports this before anything runs.
+The target is a name with no value (`ys[1] = 9` with `ys` not declared). A string key is in a target with more than one position (`d["a"][1] = 1`): `replaceAt` writes the entry of a key in one dictionary only, and `epsil check` reports this before anything runs. An entry of a dictionary, `d["k"] = v`, is not this error: it gives `d` a copy with the entry `k -> v`, as `d = replaceAt(d, "k", v)` does. A key with no value when the write runs (`d[k] = v` with `k` not declared) is this error.
 
 A string and a tuple are written as `replaceAt` writes them, and give a list: with `s = "abc"`, `s[1] = "z"` gives the list of characters `["z", "b", "c"]`. A position past the end, zero or not an integer is the error `out-of-range`; the length of a string is its number of characters. A target that is a number, or a position that selects a number (`xs[1, 1] = 5` when `xs` is a flat list), is the error `incompatible-type` of `replaceAt`.
 
@@ -58735,15 +60075,23 @@ To add to a variable in each pass, use the statement form: `parallel for x in xs
 
 An assignment is a statement, not a value. In `f(a := 2)` and in `x = (a := 2) + 1` the assignment is an operand of another expression. Write the assignment as a statement of its own, then use the name: `a := 2; f(a)`. The compound assignment `+=` is an assignment too: write `s += 1; f(s)`, not `f(s += 1)`.
 
+The condition of an `if` or a `while` and a guard are operands too: `if flag := true { … }` does not assign. Write `==` to compare, `if flag == true { … }`, or assign in a statement before the condition.
+
 ## `held-argument-writes-caller-local`
 
 The argument of a call of a hold function changes a variable of the calling function: `id(do { q = q + 1; q })` in a function with the local `q`. The body of a hold function evaluates its argument where it reads the parameter, outside the calling function, so the change cannot reach the variable. The call is this error, also when the body does not read the parameter.
 
 Write the change as a statement before the call, and give the variable: `q = q + 1; id(q)`. A variable that the hold function can see, of the top level or of the function where the hold function is defined, is not this error: the body of the hold function changes it. A store into a cell of an array or into a field of an object is not this error either: it changes the array or the object in place, which the calling function has too.
 
+## `held-argument-reads-caller-local`
+
+The argument of a call of a hold function reads a variable of the calling function in an operand that the call cannot replace with the value of the variable: `id(Expand(p * (x + 1)^2))` in a function with the parameter `p`. The operand of `Expand`, `Simplify`, `Together`, `N` and other operators that hold their operands is not evaluated before the call. The body of a hold function evaluates its argument outside the calling function, where the variable does not exist, so the result would keep the name `p`. The call is this error, also when the body does not read the parameter.
+
+Evaluate the expression into a local first, and give the local: `let e = Expand(p * (x + 1)^2); id(e)`. Or give the variable as an argument of its own, and use it in the body of the hold function: with `hold scaled(e, a) = Expand(a * e)`, write `scaled((x + 1)^2, p)`. A variable that the hold function can see, of the top level or of the function where the hold function is defined, is not this error. A name that the argument binds itself (the parameter of a function literal, the index of a sum, a local of a `do` block) and a name in the operand of `Hold` are not this error either.
+
 ## `assignment-type-mismatch`
 
-An assignment gives a variable a value outside its binding type, at the top level as in a block. The type is its explicit annotation (`let n: integer = 0`), or else the type of its first value, widened: a number gives `number`, a string gives `string`, a boolean gives `boolean`, and the elements of a list, a set or a tuple widen the same way. So `let s = 0` then `s = s + 0.5` is valid, and `let s = 0` then `s = "x"` is this error. An unannotated function initializer gives the variable type `function`, rather than fixing the initializer’s full signature: another function value is allowed, but a nonfunction is not. Each function value keeps its own annotations and checks its arguments when called. Use another name for a value of another type, or redeclare the name in a later program to establish a new contract.
+An assignment gives a variable a value outside its binding type, at the top level as in a block. The type is its explicit annotation (`let n: integer = 0`), or else the type of its first value, widened: a number gives `number`, a string gives `string`, a boolean gives `boolean`, and the elements of a list, a set or a tuple widen the same way. A dictionary, and a record whose values widen to one type, give a dictionary of that type, with any keys. So `let s = 0` then `s = s + 0.5` is valid, and `let s = 0` then `s = "x"` is this error. An unannotated function initializer gives the variable type `function`, rather than fixing the initializer’s full signature: another function value is allowed, but a nonfunction is not. Each function value keeps its own annotations and checks its arguments when called. Use another name for a value of another type, or redeclare the name in a later program to establish a new contract.
 
 ## `constant-assignment`
 
@@ -58762,6 +60110,22 @@ A name that the program imports was assigned. An `import` makes the name a read-
 `epsil check` reports an assignment to an imported name before anything runs, at the assignment, wherever it is: at the top level, in a block, a loop body or a function body. A `let`, a parameter or a loop variable of the same name in a block or a function makes a new binding that shadows the import, and an assignment to it is valid.
 
 To hold another value, declare another name. To change the value itself, change it in the program that exports it.
+
+## `write-outside-run`
+
+A program that runs contained wrote outside its own scope. A host such as a notebook check or an assistant tool runs a program in a scope of its own (`executeEpsil()` with the option `containWrites`): the program reads the names of the scopes around it, and may not change them. So, with `x` and the list `L` declared outside the run, `x = 3`, `x += 1`, `L[1] = 9` and `Evaluate(Parse("x := 3"))` are refused, also in a function of an outer scope that the program calls, and so is a call of a closure made outside the run that changes a local it keeps (a counter). A `type`, `protocol` or conformance statement is refused too, because it changes the types of the whole engine. A store into a cell of an array or a field of an object that existed before the run (`a[1] = 9`, `p.age = 43`) is refused, because a name outside the run can hold it; the payload is then `array` or `object`.
+
+A refused write changes nothing.
+
+To hold a new value, declare a name of the run: `let x = 3` makes a new binding that shadows the outer `x`, and an assignment to it is valid. An array or an object that the run makes can be changed.
+
+## `scope-not-declared`
+
+A function changes a variable outside it or makes an assumption, and it does not declare the `scope` effect. A function that writes outside itself must say so: an assignment to a top-level `let`, to a parameter or to a local of an enclosing function, an `assume`, or a call of a function that does one of these, in its body. A new function is not defined, and each call of it is not evaluated; a function that had a definition keeps it.
+
+With `let a = 1`, `function f(x) { a = 2; x }` is this error. Declare the effect after the parameters: `function f(x) scope { a = 2; x }`. A function literal cannot declare effects, so a function assigned as `g = (k) => do { a = k }` is written as a `function` statement: `function g(k) scope { a = k }`.
+
+To keep the function pure, declare a local instead with `let`: `function f(x) { let a = 2; x }` writes a new local `a`, and the outer `a` keeps its value.
 
 ## `unresolved-import`
 
@@ -58891,7 +60255,7 @@ A `protocol` statement appears inside a block or a function body. Protocols, lik
 
 Runtime problems in Epsil are VALUES, not exceptions: a failing subexpression evaluates to an Error value, which propagates outward through the enclosing expressions. Nothing is thrown, and the rest of the program keeps running.
 
-The parenthesized chain in the message ("in Characters argument 1, in Map argument 2") is the propagation path, innermost first — where the error was born, then the calls it traveled through. The caret in the report points at the innermost location the source can show.
+The diagnostic underlines the innermost location that the source can show. Its data holds the propagation path, innermost first ("in Characters argument 1, in Map argument 2"): where the error was born, then the calls it traveled through. The text does not show the path.
 
 Only the last statement's value is a program's result, so an error produced by an EARLIER statement would vanish silently; that is why it is reported as a diagnostic. The final statement's error simply is the program's value.
 
@@ -58917,7 +60281,9 @@ The last statement of a program is the exception: its error is the value of the 
 
 This problem was detected before anything ran, when the program was canonicalized — the same analysis `epsil check` performs.
 
-A static diagnostic never suppresses evaluation: the program still runs exactly as written (errors are values — see `epsil doc runtime-error`), so the same mistake may be reported a second time by the run itself. The label distinguishes the tiers: "Type error"/"Static error" for the pre-run analysis, "Runtime error" for the run.
+A static diagnostic never suppresses evaluation: the program still runs exactly as written (errors are values — see `epsil doc runtime-error`). When the run finds the same error at the same place, it does not report it a second time.
+
+The text of the diagnostic has no label: it says what is wrong, as in "Expected `number`, got `string`". The text of an error that only the run finds (`epsil doc runtime-error`) has none either: the code of the diagnostic tells the two apart.
 
 ## `unknown-module`
 
@@ -58959,7 +60325,7 @@ Source: https://epsil.dev/library/
 
 # Epsil Standard Library
 
-The 756 functions and constants of the standard library, by category.
+The 763 functions and constants of the standard library, by category.
 Each row gives a name, its signature (for a function) or its kind and type
 (for a constant or variable), and the first sentence of its description —
 the same description `epsil doc <name>` prints in full and the editor
@@ -58972,8 +60338,8 @@ To search the library by concept rather than by name, use
 
 - [Core](#core) — 120 definitions · [full reference](/reference/core/)
 - [Control structures](#control-structures) — 16 definitions · [full reference](/reference/control-structures/)
-- [Logic](#logic) — 27 definitions · [full reference](/reference/logic/)
-- [Collections](#collections) — 127 definitions · [full reference](/reference/collections/)
+- [Logic](#logic) — 28 definitions · [full reference](/reference/logic/)
+- [Collections](#collections) — 129 definitions · [full reference](/reference/collections/)
 - [Colors](#colors) — 23 definitions · [full reference](/reference/colors/)
 - [Regular expressions](#regular-expressions) — 4 definitions · [full reference](/reference/regexp/)
 - [Relations](#relations) — 30 definitions · [full reference](/reference/relop/)
@@ -58981,7 +60347,7 @@ To search the library by concept rather than by name, use
 - [Fractals](#fractals) — 2 definitions · [full reference](/reference/fractals/)
 - [Trigonometry](#trigonometry) — 42 definitions · [full reference](/reference/trigonometry/)
 - [Calculus](#calculus) — 24 definitions · [full reference](/reference/calculus/)
-- [Polynomials](#polynomials) — 20 definitions · [full reference](/reference/polynomials/)
+- [Polynomials](#polynomials) — 24 definitions · [full reference](/reference/polynomials/)
 - [Combinatorics](#combinatorics) — 12 definitions · [full reference](/reference/combinatorics/)
 - [Number theory](#number-theory) — 70 definitions · [full reference](/reference/number-theory/)
 - [Special functions](#special-functions) — 25 definitions · [full reference](/reference/special-functions/)
@@ -59076,7 +60442,7 @@ The [Core reference](/reference/core/) has the full description and the examples
 | `random` | `Random` | `((collection<any> \| set<real>)?) random -> any` | Random(): non-deterministic real in [0, 1) |
 | `randomChoice` | `RandomChoice` | `((T, k: number) random -> T where T: string) & ((collection<any> \| set<real>, k: number) random -> list<any>)` | RandomChoice(domain, k): a list of k independent draws from `domain`, with replacement. |
 | `randomExpression` | `RandomExpression` | `() entropy -> expression` | Generate a random expression. |
-| — | `ReleaseHold` | `(any) -> unknown` | Release an expression held by `Hold` |
+| — | `ReleaseHold` | `(any) -> unknown` | Release an expression held by `Hold` As an operand of `isSame`, which compares its operands as written, the operand is released and evaluated before the comparison, as with `evaluate`. |
 | `replaceAll` | `ReplaceAll` | `(any, any+) -> any` | ReplaceAll(expr, rules): apply one or more replacement rules to `expr`, then evaluate the result (Mathematica `expr /. rules`). |
 | — | `Rule` | `(match: expression, replace: expression, predicate: function?) -> expression` | Rule(match, replace, predicate): a pattern replacement rule. |
 | — | `RuntimeError` | `(expression<ErrorCode> \| string) -> never` | Construct an error value when evaluated: the runtime counterpart of a written `Error(…)`, which is a static diagnostic node. |
@@ -59085,7 +60451,7 @@ The [Core reference](/reference/core/) has the full description and the examples
 | `simplify` | `Simplify` | `(any, assumptions: any?) -> expression` | Simplify(expr): simplify an expression. |
 | `solve` | `Solve` | `(any, any*) -> list` | Solve(equation, unknown): the list of solutions of an equation for the unknown. |
 | — | `Spread` | `(any) -> unknown` | Spread(t): splice the elements of the tuple `t` into the enclosing argument list (Epsil surface syntax: `f(...t)`). |
-| — | `String` | `(any*) -> string` | A string created by joining its arguments. |
+| — | `String` | `(broadcastable<any>*) -> string` | A string created by joining its arguments. |
 | `stringCompare` | `StringCompare` | `(character \| string, character \| string) -> integer` | StringCompare(a, b): -1 when `a` sorts before `b`, 0 when they are equal, 1 when `a` sorts after `b`. |
 | `stringFrom` | `StringFrom` | `(any, format: string?) -> string` | StringFrom(value, format?): create a string from `value`. |
 | `stringJoin` | `StringJoin` | `(collection<character \| string>, separator: (character \| string)?) -> string` | StringJoin(xs): join the elements of the finite collection `xs` (strings or characters) into a string. |
@@ -59094,7 +60460,7 @@ The [Core reference](/reference/core/) has the full description and the examples
 | `stringSplit` | `StringSplit` | `((character \| string, (character \| string)?) -> list<string>) & ((character \| string, regexp) -> list<string>)` | StringSplit(s): split a string on runs of whitespace (the Unicode White_Space code points), dropping empty parts. |
 | — | `Subscript` | `(collection<any>, any) -> any` | Subscript notation for indexing or compound symbols. |
 | — | `Subtype` | `(subtype: string \| type, supertype: string \| type) -> boolean` | True iff the FIRST operand is a subtype of the second — `Subtype("integer", "number")` is `True`, `Subtype("number", "integer")` is `False`. |
-| `symbol` | `Symbol` | `function` | Construct a new symbol with a name formed by concatenating the arguments |
+| `symbol` | `Symbol` | `(broadcastable<any>*) -> unknown` | Construct a new symbol with a name formed by concatenating the arguments |
 | `tail` | `Tail` | `(any) -> collection` | Return the tail of an expression, the operands of the expression |
 | — | `Text` | `(any*) -> string` | A sequence of strings, annotated expressions and other Text expressions |
 | `timing` | `Timing` | `(value, repeat: integer?) -> tuple<number, value>` | `timing(expr)` evaluates `expr` and returns a pair: the time the evaluation took, in microseconds, then the value; read them as `timing(expr)[1]` and `timing(expr)[2]`. |
@@ -59156,6 +60522,7 @@ The [Logic reference](/reference/logic/) has the full description and the exampl
 | `implies` | `Implies` | `(antecedent: broadcastable<boolean>, consequent: broadcastable<boolean>) -> boolean` | Logical implication: false only when the antecedent is true and the consequent is false. |
 | `isSatisfiable` | `IsSatisfiable` | `(boolean) -> boolean` | Return `True` when some assignment of truth values to the variables of a boolean expression makes it true, `False` otherwise. |
 | `isTautology` | `IsTautology` | `(boolean) -> boolean` | Return `True` when a boolean expression is true for every assignment of truth values to its variables, `False` otherwise. |
+| `isTrue` | `IsTrue` | `(any) -> boolean` | Return True if the argument evaluates to True, and False otherwise. |
 | `kroneckerDelta` | `KroneckerDelta` | `(value+) -> integer` | Return 1 if the arguments are equal, 0 otherwise. |
 | `minimalCNF` | `MinimalCNF` | `(boolean) -> boolean` | Return a minimal conjunctive normal form (CNF) of a boolean expression: an AND of ORs of its prime implicates with the fewest clauses (for a large expression, the search for the fewest can stop at a budget and give a few more). |
 | `minimalDNF` | `MinimalDNF` | `(boolean) -> boolean` | Return a minimal disjunctive normal form (DNF) of a boolean expression: an OR of ANDs of its prime implicants with the fewest terms (for a large expression, the search for the fewest can stop at a budget and give a few more). |
@@ -59238,6 +60605,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `listFrom` | `ListFrom` | `(value*) -> list` | Create a list from the elements of a collection. |
 | — | `ListJoin` | `(collection<any>*) -> list` | Join the elements of some collections into a list. |
 | `map` | `Map` | `(mapping: (T) any -> U, collection<T>+) -> indexed_collection where T, U` | Return the collection where each element has been transformed by the mapping function. |
+| `matrixSpace` | `MatrixSpace` | `(set<number>, integer<1..>, integer<1..>) -> set` | The set of the matrices with `m` rows and `n` columns whose entries are elements of a number set. |
 | `maxBy` | `MaxBy` | `(xs: collection<T>, key: (T) any -> unknown) -> value where T` | Return the element of the collection that maximizes the given key function. |
 | — | `MemberCall` | `(receiver: any, member: string, arguments: any*) -> unknown` | Call the member `name` of a value with the value as its first argument: `c.area(2)` in Epsil. |
 | `minBy` | `MinBy` | `(xs: collection<T>, key: (T) any -> unknown) -> value where T` | Return the element of the collection that minimizes the given key function. |
@@ -59273,7 +60641,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `realNumbers` | `RealNumbers` | constant `set<real>` | The set of all finite real numbers. |
 | `reduce` | `Reduce` | `(xs: collection<T>, reducer: (unknown, T) any -> unknown, initial: value?) -> value where T` | Reduce (fold) a collection to a single value by repeatedly applying a binary function, with an optional initial value. |
 | `repeat` | `Repeat` | `(value: any, count: integer?) -> list` | Produce a sequence by repeating a single value. |
-| `replaceAt` | `ReplaceAt` | `((xs: indexed_collection<T>, index: integer, element: T) -> list<T> where T: any) & ((xs: indexed_collection<any>, index: integer, integer, any+) -> list<any>)` | Return a copy of the indexed collection with the element at the 1-based `index` replaced by `element`. |
+| `replaceAt` | `ReplaceAt` | `((xs: indexed_collection<T>, index: integer, element: T) -> list<T> where T: any) & ((xs: indexed_collection<any>, index: integer, integer, any+) -> list<any>) & ((xs: dictionary<any>, key: string, element: any) -> dictionary<any>)` | Return a copy of the indexed collection with the element at the 1-based `index` replaced by `element`. |
 | `residueClass` | `ResidueClass` | `(k: any, n: any) -> residue` | An element of ℤ/nℤ: the class of the integer `k` modulo `n`. |
 | `rest` | `Rest` | `((T) -> T where T: string) & ((indexed_collection<T>) -> list<T> where T: any)` | Return the collection without the first element. |
 | `reverse` | `Reverse` | `((T) -> T where T: string) & ((T) -> T where T: list) & ((indexed_collection<T>) -> list<T> where T: any)` | Reverse the order of the elements of an indexed collection. |
@@ -59306,6 +60674,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `union` | `Union` | `(any+) -> set` | Return the union of two or more collections as a set. |
 | `unique` | `Unique` | `((xs: T) -> T where T: string) & ((xs: T, test: (character, character) any -> boolean) -> T where T: string) & ((xs: collection<T>) -> list<T> where T: any) & ((xs: collection<T>, test: (T, T) any -> boolean) -> list<T> where T: any)` | Return a list of the unique elements of the collection. |
 | `values` | `Values` | `(dictionary<any>) -> list` | Return a list of the values of a dictionary. |
+| `vectorSpace` | `VectorSpace` | `(set<number>, integer<1..>) -> set` | The set of the vectors with `n` entries that are elements of a number set. |
 | `zip` | `Zip` | `(indexed_collection<any>+) -> list` | Combine multiple collections element-wise into a list of tuples. |
 
 ## Colors
@@ -59359,17 +60728,17 @@ The [Relations reference](/reference/relop/) has the full description and the ex
 | — | `ApproxEqual` | `(any, any*) -> boolean` | Approximately-equal relation. |
 | — | `ApproxNotEqual` | `(any, any*) -> boolean` | Approximately-not-equal relation. |
 | `congruent` | `Congruent` | `(number, number, modulo: number) -> boolean` | Indicate that two expressions are congruent modulo a number |
-| — | `Equal` | `(any, any) -> boolean` | Equality comparison (equal to). |
-| — | `Greater` | `(any, any*) -> boolean` | Greater-than comparison (strictly greater than). |
-| — | `GreaterEqual` | `(any, any*) -> boolean` | Greater-than-or-equal comparison (greater than or equal to). |
+| — | `Equal` | `(broadcastable<any>, broadcastable<any>) -> boolean` | Equality comparison (equal to). |
+| — | `Greater` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Greater-than comparison (strictly greater than). |
+| — | `GreaterEqual` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Greater-than-or-equal comparison (greater than or equal to). |
 | `identicallyEqual` | `IdenticallyEqual` | `(any, any) -> boolean` | Identity comparison (`\equiv`). |
-| `isSame` | `IsSame` | `(any, any) -> boolean` | Compare two expressions for structural equality |
-| — | `Less` | `(any, any*) -> boolean` | Less-than comparison (strictly less than). |
-| — | `LessEqual` | `(any, any*) -> boolean` | Less-than-or-equal comparison (less than or equal to). |
+| `isSame` | `IsSame` | `(any, any) -> boolean` | Compare two expressions for structural equality The operands are compared as written: they are not evaluated, so `isSame(1 + 1, 2)` is False. |
+| — | `Less` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Less-than comparison (strictly less than). |
+| — | `LessEqual` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Less-than-or-equal comparison (less than or equal to). |
 | — | `NotApprox` | `(any, any*) -> boolean` | Negated approximate-equality relation (not approximately equal). |
 | — | `NotApproxEqual` | `(any*) -> unknown` | Negated approximately-equal relation. |
 | — | `NotApproxNotEqual` | `(any, any*) -> boolean` | Negated approximately-not-equal relation. |
-| — | `NotEqual` | `(any, any*) -> boolean` | Inequality comparison (not equal to). |
+| — | `NotEqual` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Inequality comparison (not equal to). |
 | — | `NotGreater` | `(any, any*) -> boolean` | Negated greater-than relation (not greater than). |
 | — | `NotGreaterNotEqual` | `(any, any*) -> boolean` | Neither greater than nor equal to. |
 | — | `NotLess` | `(any, any*) -> boolean` | Negated less-than relation (not less than). |
@@ -59394,7 +60763,7 @@ The [Arithmetic reference](/reference/arithmetic/) has the full description and 
 |:------|:---------|:----------|:--------|
 | `abs` | `Abs` | `(broadcastable<complex \| infinity \| quantity>) -> number` | Absolute value (magnitude) of a number. |
 | `absArg` | `AbsArg` | `(broadcastable<complex \| infinity>) -> tuple<+oo \| real, real>` | Tuple of magnitude and argument of a complex number. |
-| — | `Add` | `(value+) -> value` | Sum of two or more values. |
+| — | `Add` | `(broadcastable<value>+) -> value` | Sum of two or more values. |
 | `airyAi` | `AiryAi` | `(broadcastable<complex \| infinity>) -> number` | Airy function of the first kind |
 | `airyAiPrime` | `AiryAiPrime` | `(broadcastable<complex \| infinity>) -> number` | Derivative of the Airy function of the first kind |
 | `airyBi` | `AiryBi` | `(broadcastable<complex \| infinity>) -> number` | Airy function of the second kind |
@@ -59408,12 +60777,12 @@ The [Arithmetic reference](/reference/arithmetic/) has the full description and 
 | `beta` | `Beta` | `(broadcastable<complex \| infinity>, broadcastable<complex \| infinity>, broadcastable<complex \| infinity>?, broadcastable<complex \| infinity>?) -> number` | Euler beta function |
 | `catalanConstant` | `CatalanConstant` | constant `real<0.915965594177219..0.9159655941772191>` = `0.915965594177219015055` | Catalan's constant G ≈ 0.9160. |
 | `ceil` | `Ceil` | `(x: broadcastable<real \| signed_infinity \| ~oo>, step: broadcastable<real>?) -> real \| signed_infinity \| ~oo` | Rounds a number up to the next largest integer, or with a step to the least multiple of the step that is at least the number. |
-| `chop` | `Chop` | `(x: T, tolerance: real<0..>?) -> T where T: number` | Replace tiny numeric values with zero. |
+| `chop` | `Chop` | `(x: broadcastable<T>, tolerance: broadcastable<real<0..>>?) -> T where T: number` | Replace tiny numeric values with zero. |
 | `clamp` | `Clamp` | `(x: broadcastable<real \| signed_infinity>, lower: broadcastable<real \| signed_infinity>, upper: broadcastable<real \| signed_infinity>) -> real \| signed_infinity` | Clamp a value to the range [lo, hi] = min(max(x, lo), hi). |
 | `complex` | `Complex` | `(real: number, imaginary: number) -> complex` | Construct a complex number from real and imaginary parts. |
 | `complexInfinity` | `ComplexInfinity` | constant `number` = `~oo` | Complex infinity, a single unsigned infinity in the complex plane. |
 | `complexRoots` | `ComplexRoots` | `(broadcastable<complex>, broadcastable<integer>) -> list<number>` | All n-th complex roots of a number. |
-| `conjugate` | `Conjugate` | `(T) -> T where T: number` | Complex conjugate of a number, or the pointwise conjugate of a function. |
+| `conjugate` | `Conjugate` | `(broadcastable<T>) -> T where T: number` | Complex conjugate of a number, or the pointwise conjugate of a function. |
 | — | `ContinuationPlaceholder` | constant `unknown` | This symbol indicates that some elements in a collection have been omitted, for example in a long list of numbers, or in an infinite set |
 | `denominator` | `Denominator` | `(broadcastable<number>) -> nothing \| number` | Denominator of an expression |
 | `digamma` | `Digamma` | `(broadcastable<complex \| infinity>) -> number` | Digamma function, the logarithmic derivative of the gamma function |
@@ -59481,7 +60850,7 @@ The [Arithmetic reference](/reference/arithmetic/) has the full description and 
 | `rationalize` | `Rationalize` | `(x: broadcastable<real>, tolerance: broadcastable<real<0..>>?) -> rational` | Approximate a real number by a rational. |
 | `re` | `Re` | `(broadcastable<complex \| infinity>) -> number` | `re` is an alias for `real`, which is the preferred name. |
 | `real` | `Real` | `(broadcastable<complex \| infinity>) -> number` | Real part of a complex number. |
-| `remainder` | `Remainder` | `(T, T) -> T where T: number` | IEEE remainder: the signed remainder after dividing x by y, with the quotient rounded to the nearest integer (ties round toward +Infinity, matching JavaScript `Math.round`) |
+| `remainder` | `Remainder` | `(broadcastable<T>, broadcastable<T>) -> T where T: number` | IEEE remainder: the signed remainder after dividing x by y, with the quotient rounded to the nearest integer (ties round toward +Infinity, matching JavaScript `Math.round`) |
 | `root` | `Root` | `(broadcastable<complex \| infinity>, broadcastable<complex \| infinity>) -> number` | n-th root of a value. |
 | `round` | `Round` | `(x: broadcastable<real \| signed_infinity \| ~oo>, step: broadcastable<real>?) -> real \| signed_infinity \| ~oo` | Rounds a number to the nearest integer, or with a step to the nearest multiple of the step. |
 | `sign` | `Sign` | `(broadcastable<complex \| signed_infinity \| ~oo>) -> complex` | Sign of a number: -1, 0, or 1 for a real; `z/\|z\|`, the point of the unit circle in its direction, for a complex `z`. |
@@ -59602,6 +60971,10 @@ The [Polynomials reference](/reference/polynomials/) has the full description an
 | `expandAll` | `ExpandAll` | `(value) -> value` | Recursively expand out products and positive integer powers, including those in the arguments of other functions. |
 | `factor` | `Factor` | `(expr: value, variable: symbol?, generator: value?) -> value` | Factor a polynomial expression into a product of irreducible factors. |
 | `groebnerBasis` | `GroebnerBasis` | `(polynomials: value, variables: value, options: value?) -> list` | Return the reduced Gröbner basis of the ideal generated by a list of polynomials, as a list of polynomials sorted by decreasing leading monomial. |
+| `isCollected` | `IsCollected` | `(any) -> boolean` | True if the expression, as written, has no like terms to collect: no two terms of a sum with the same monomial part (`2x + 3x`, `ab + ba`), no term that repeats a factor (`x·x`) or has two number factors (`2·3x`), and no term `0`, factor… |
+| `isExpanded` | `IsExpanded` | `(any) -> boolean` | True if the expression, as written, is a collected sum in which no product has a sum as a factor and no sum is raised to an integer power other than -1: `a^2 + 2ab + b^2`, not `(a + b)^2` or `2(x + 1)`. |
+| `isFactored` | `IsFactored` | `(any) -> boolean` | True if the expression, as written, is a product of factors irreducible over the rationals, with no integer content left in a factor and like factors written as one power: `(x - 1)(x + 1)` and `2(3x + 2)`, not `x^2 - 1`, `6x + 4` or… |
+| `isLowestTerms` | `IsLowestTerms` | `(any) -> boolean` | True if no fraction in the expression, as written, has a numerator and a denominator whose integer coefficients have a common factor: `2/4` and `2x/4` are not in lowest terms. |
 | `partialFraction` | `PartialFraction` | `(expr: value, variable: symbol?) -> value` | Decompose a rational expression into partial fractions. |
 | `piecewiseExpand` | `PiecewiseExpand` | `(value) -> value` | `piecewiseExpand(expr)` rewrites `abs`, `sign`, `min`, `max` and `heaviside`, wherever they occur in `expr`, into a conditional value `Which(c1, v1, …, True, vd)`. |
 | `polynomial` | `Polynomial` | `(coefficients: list<value>, variable: symbol) -> value` | Construct a polynomial from a list of coefficients (highest to lowest degree) and a variable. |
@@ -59655,7 +61028,7 @@ The [Number theory reference](/reference/number-theory/) has the full descriptio
 | `eulerE` | `EulerE` | `(n: broadcastable<integer>, x: broadcastable<number>?) -> number` | Return the nth Euler number Eₙ (1, 0, -1, 0, 5, 0, -61, …) for `eulerE(n)`, or the Euler polynomial Eₙ(x) for `eulerE(n, x)`. |
 | `eulerPhi` | `EulerPhi` | `(broadcastable<integer>) -> integer` | `eulerPhi` is an alias for `totient`, which is the preferred name. |
 | `eulerian` | `Eulerian` | `(n: broadcastable<integer>, m: broadcastable<integer>) -> integer` | Eulerian number A(n, m): number of permutations of &#123;1..n&#125; with exactly m ascents. |
-| `extendedGCD` | `ExtendedGCD` | `(broadcastable<integer>, broadcastable<integer>, broadcastable<integer>*) -> tuple` | Return the extended GCD of `a` and `b` as a tuple `(g, x, y)` where `g = gcd(a, b)` is non-negative and `a·x + b·y = g` (Bézout coefficients). |
+| `extendedGCD` | `ExtendedGCD` | `(broadcastable<integer>, broadcastable<integer>*) -> tuple` | Return the extended GCD of integers `a₁, …, aₙ` as a tuple `(g, [x₁, …, xₙ])`: `g = gcd(a₁, …, aₙ)` is non-negative and the list holds the Bézout coefficients, with `Σ aᵢ·xᵢ = g`. |
 | `factorInteger` | `FactorInteger` | `(broadcastable<rational>) -> list<tuple<integer, integer>>` | Return the prime factorization of an integer `n` as a list of `[prime, exponent]` tuples, ordered by ascending prime. |
 | `fromContinuedFraction` | `FromContinuedFraction` | `(collection<any>) -> number` | Reconstruct the value of a continued fraction given its list of integer terms `[a0, a1, …]`. |
 | `fromDigits` | `FromDigits` | `(digits: collection<any>, base: number?) -> number` | Reconstruct a number from its digits (most-significant first) in the given `base` (default 10). |
@@ -59826,7 +61199,7 @@ The [Statistics reference](/reference/statistics/) has the full description and 
 | `interquartileRange` | `InterquartileRange` | `((collection<number> \| number)+) -> +oo \| nan \| real<0..>` | Interquartile range (Q3 - Q1) of a collection. |
 | `kurtosis` | `Kurtosis` | `((collection<number> \| number)+) -> nan \| real` | Kurtosis of a collection of numbers. |
 | `linearRegression` | `LinearRegression` | `(any+) -> tuple<number, number>` | Least-squares linear fit b0 + b1·x. |
-| `mean` | `Mean` | `((collection<number> \| distribution \| number)+) -> number` | Arithmetic mean (average) of a collection of numbers. |
+| `mean` | `Mean` | `((collection<number> \| collection<tuple> \| distribution \| number)+) -> number \| tuple` | Arithmetic mean (average) of a collection of numbers, or of a list of points. |
 | `median` | `Median` | `((collection<number> \| number)+) -> nan \| real \| signed_infinity` | Median of a collection of numbers. |
 | `mode` | `Mode` | `((collection<number> \| number)+) -> nan \| real \| signed_infinity` | Most frequently occurring value in a collection. |
 | `negativeBinomialDistribution` | `NegativeBinomialDistribution` | `(n: integer<1..>, p: real<0..1>) -> expression<NegativeBinomialDistribution>` | Negative binomial distribution: the number of failures before the n-th success (n a positive integer), each trial a success with probability p (0 &lt; p ≤ 1). |
@@ -60326,7 +61699,7 @@ The name of a library function is also a function value:
 A function that is not bound to a name is an **anonymous function**. It is
 often the argument of another function: `map(x => 2 * x, xs)`, or with a
 wildcard, `map(_ * 2, xs)`. See
-[Anonymous functions](/control-flow/#anonymous-functions).
+[Function literals](/operators/#anonymous-functions).
 
 ### Evaluating a function literal
 
@@ -62267,6 +63640,8 @@ Structured error code with optional arguments.
 
 Evaluate an expression.
 
+As an operand of `isSame`, which compares its operands as written, the expression is evaluated before the comparison: `isSame(evaluate(1 + 1), 2)` is True.
+
 ```epsil
 evaluate(x + x)
 // ➔ 2x
@@ -63748,7 +65123,7 @@ randomExpression()
 
 `(any) -> unknown`
 
-Release an expression held by `Hold`
+Release an expression held by `Hold` As an operand of `isSame`, which compares its operands as written, the operand is released and evaluated before the comparison, as with `evaluate`.
 
 ```epsil
 ReleaseHold(Hold(1 + 2))
@@ -64076,7 +65451,7 @@ max(...(4, 9, 2))
 
 ### String
 
-`(any*) -> string`
+`(broadcastable<any>*) -> string`
 
 A string created by joining its arguments. The arguments are converted to their default string representation.
 
@@ -64603,7 +65978,7 @@ Subtype("integer", "number")
 
 ### symbol
 
-`function`
+`(broadcastable<any>*) -> unknown`
 
 Construct a new symbol with a name formed by concatenating the arguments
 
@@ -66416,7 +67791,7 @@ Source: https://epsil.dev/reference/logic/
 
 # Logic
 
-The 27 definitions of the logic library, each with its Epsil spelling, its MathJSON name, its signature and its full description.
+The 28 definitions of the logic library, each with its Epsil spelling, its MathJSON name, its signature and its full description.
 
 ## Logical operators
 
@@ -67036,6 +68411,28 @@ isTautology(A)
 ```
 
 </MathJson>
+
+### isTrue
+
+MathJSON `IsTrue` · `(any) -> boolean`
+
+- argument 1 — The test, evaluated first. Sample: `x == 0`.
+
+Return True if the argument evaluates to True, and False otherwise.
+
+A test that is neither True nor False, such as `x == 0` for an `x` with no value, gives False, so `filter(xs, t => Not(isTrue(t == 0)))` keeps every element that is not known to be 0.
+
+For "not known to be false", write `Not(isTrue(Not(p)))`.
+
+```epsil
+isTrue(1 + 1 == 2)
+// ➔ true
+```
+
+```epsil
+isTrue(x == 0)
+// ➔ false
+```
 
 ### kroneckerDelta
 
@@ -70281,6 +71678,30 @@ map((x: integer) => x > 0, [1, Missing])
 
 </MathJson>
 
+### matrixSpace
+
+MathJSON `MatrixSpace` · `(set<number>, integer<1..>, integer<1..>) -> set`
+
+- argument 1 — The set of the entries. Sample: `realNumbers`.
+- argument 2 — The number of rows. Sample: `2`.
+- argument 3 — The number of columns. Sample: `3`.
+
+The set of the matrices with `m` rows and `n` columns whose entries are elements of a number set.
+
+`matrixSpace(realNumbers, m, n)` is ℝ^&#123;m×n&#125;, written `\mathbb{R}^{m\times n}`.
+
+A dimension is a positive integer or a symbol. `Element(A, matrixSpace(F, m, n))` is `True` for a matrix of that shape whose entries are in `F`, and `False` for a matrix of another shape, or with an entry that is not in `F`. A symbol is decided from its type when the type settles the answer.
+
+```epsil
+matrixSpace(realNumbers, 2, 3)
+// ➔ MatrixSpace(realNumbers, 2, 3)
+```
+
+```epsil
+Element([[1, 2], [3, 4]], matrixSpace(realNumbers, 2, 2))
+// ➔ true
+```
+
 ### maxBy
 
 `(xs: collection<T>, key: (T) any -> unknown) -> value where T`
@@ -71266,17 +72687,20 @@ take(repeat(7), 3) == take(cycle([7]), 3)
 
 ### replaceAt
 
-`((xs: indexed_collection<T>, index: integer, element: T) -> list<T> where T: any) & ((xs: indexed_collection<any>, index: integer, integer, any+) -> list<any>)`
+`((xs: indexed_collection<T>, index: integer, element: T) -> list<T> where T: any) & ((xs: indexed_collection<any>, index: integer, integer, any+) -> list<any>) & ((xs: dictionary<any>, key: string, element: any) -> dictionary<any>)`
 
-- `xs` — The collection; a string gives a list of its characters. Sample: `[1, 2, 3]`.
+- `xs` — The collection; a string gives a list of its characters. A dictionary or a record gives a dictionary. Sample: `[1, 2, 3]`.
 - `index` — The 1-based position of the element to replace; a negative index counts from the end. With more positions, the position in the outermost level. Sample: `2`.
 - `element` — The new element. Sample: `20`.
+- `key` — The key of the entry to write in a dictionary or a record; an entry is added when there is none. Sample: `"b"`.
 
 Return a copy of the indexed collection with the element at the 1-based `index` replaced by `element`.
 
 A negative index counts from the end. An out-of-range, zero, or non-integer index leaves the expression unevaluated.
 
 With more than one position, as `At` takes them, the last operand is the value, and each position selects one level of a nested collection (e.g., a matrix).
+
+On a dictionary or a record, `replaceAt(d, key, value)` returns a copy with the entry `key -> value`: the entry is added when `d` has no entry of the string `key`, and its value is replaced otherwise; `d` does not change.
 
 ```epsil
 replaceAt([1, 2, 3], 2, 20)
@@ -71286,6 +72710,11 @@ replaceAt([1, 2, 3], 2, 20)
 ```epsil
 replaceAt([[1, 2], [3, 4]], 2, 1, 9)
 // ➔ [[1,2],[9,4]]
+```
+
+```epsil
+replaceAt({a -> 1}, "b", 2)
+// ➔ {"a" -> 1, "b" -> 2}
 ```
 
 The collection is not changed. An index out of range, or a symbol, at any
@@ -72488,6 +73917,29 @@ The values are in the iteration order of the dictionary, the order of the
 ```
 
 </MathJson>
+
+### vectorSpace
+
+MathJSON `VectorSpace` · `(set<number>, integer<1..>) -> set`
+
+- argument 1 — The set of the entries. Sample: `realNumbers`.
+- argument 2 — The number of entries. Sample: `3`.
+
+The set of the vectors with `n` entries that are elements of a number set.
+
+`vectorSpace(realNumbers, n)` is ℝ^n, written `\mathbb{R}^n`.
+
+The dimension is a positive integer or a symbol. `Element(v, vectorSpace(F, n))` is `True` for a list or a tuple of `n` entries in `F`: the point `(1, 2)` is an element of ℝ^2. It is `False` for another length, a matrix, or an entry that is not in `F`. A symbol is decided from its type when the type settles the answer.
+
+```epsil
+vectorSpace(realNumbers, 3)
+// ➔ VectorSpace(realNumbers, 3)
+```
+
+```epsil
+Element([1, 2, 3], vectorSpace(realNumbers, 3))
+// ➔ true
+```
 
 ### zip
 
@@ -73914,7 +75366,7 @@ congruent(26, 11, 5)
 
 ### Equal
 
-`(any, any) -> boolean`
+`(broadcastable<any>, broadcastable<any>) -> boolean`
 
 Equality comparison (equal to).
 
@@ -73922,7 +75374,7 @@ Equality comparison (equal to).
 
 ### Greater
 
-`(any, any*) -> boolean`
+`(broadcastable<any>, broadcastable<any>*) -> boolean`
 
 Greater-than comparison (strictly greater than).
 
@@ -73930,7 +75382,7 @@ Greater-than comparison (strictly greater than).
 
 ### GreaterEqual
 
-`(any, any*) -> boolean`
+`(broadcastable<any>, broadcastable<any>*) -> boolean`
 
 Greater-than-or-equal comparison (greater than or equal to).
 
@@ -73981,10 +75433,10 @@ congruence, and parses as `Congruent`.
 
 `(any, any) -> boolean`
 
-- argument 1 — One expression, compared as written, before it is put in canonical form. Sample: `x + 1`.
+- argument 1 — One expression, compared as written, before it is put in canonical form. An operand wrapped in `Evaluate` or `ReleaseHold` is compared by its value. Sample: `x + 1`.
 - argument 2 — The other expression. Sample: `1 + x`.
 
-Compare two expressions for structural equality
+Compare two expressions for structural equality The operands are compared as written: they are not evaluated, so `isSame(1 + 1, 2)` is False. To compare the value of an operand, wrap it in `evaluate` (or `ReleaseHold`): `isSame(evaluate(1 + 1), 2)` is True. To test mathematical equality, write `isTrue(a == b)`.
 
 ```epsil
 isSame(x + 1, x + 1)
@@ -73994,6 +75446,16 @@ isSame(x + 1, x + 1)
 ```epsil
 isSame(x + 1, 1 + x)
 // ➔ false
+```
+
+```epsil
+isSame(1 + 1, 2)
+// ➔ false
+```
+
+```epsil
+isSame(evaluate(1 + 1), 2)
+// ➔ true
 ```
 
 `isSame(a, b)` is `True` when the two expressions are written the same way,
@@ -74014,7 +75476,7 @@ function, compare their `canonicalForm(…, "Order")`.
 
 ### Less
 
-`(any, any*) -> boolean`
+`(broadcastable<any>, broadcastable<any>*) -> boolean`
 
 Less-than comparison (strictly less than).
 
@@ -74022,7 +75484,7 @@ Less-than comparison (strictly less than).
 
 ### LessEqual
 
-`(any, any*) -> boolean`
+`(broadcastable<any>, broadcastable<any>*) -> boolean`
 
 Less-than-or-equal comparison (less than or equal to).
 
@@ -74052,7 +75514,7 @@ Negated approximately-not-equal relation.
 
 ### NotEqual
 
-`(any, any*) -> boolean`
+`(broadcastable<any>, broadcastable<any>*) -> boolean`
 
 Inequality comparison (not equal to).
 
@@ -74637,7 +76099,7 @@ r
 
 ### Add
 
-`(value+) -> value`
+`(broadcastable<value>+) -> value`
 
 Sum of two or more values.
 
@@ -75293,7 +76755,7 @@ Rounds a number up to the next largest integer, or with a step to the least mult
 
 ### chop
 
-`(x: T, tolerance: real<0..>?) -> T where T: number`
+`(x: broadcastable<T>, tolerance: broadcastable<real<0..>>?) -> T where T: number`
 
 - `x` — The number, or a collection of numbers, whose tiny parts are set to zero; the real and imaginary parts of a complex number are chopped separately. Sample: `3 + 1e-15i`.
 - `tolerance` — The largest magnitude that is set to zero; by default the tolerance of the engine, 1e-10. Sample: `0.01`.
@@ -75440,7 +76902,7 @@ See also: [n-th root](https://en.wikipedia.org/wiki/Nth_root),
 
 ### conjugate
 
-`(T) -> T where T: number`
+`(broadcastable<T>) -> T where T: number`
 
 - argument 1 — The number, or a collection of numbers. Sample: `3 + 4i`.
 
@@ -77244,7 +78706,7 @@ real(e^(i * pi / 3))
 
 ### remainder
 
-MathJSON `Remainder` · `(T, T) -> T where T: number`
+MathJSON `Remainder` · `(broadcastable<T>, broadcastable<T>) -> T where T: number`
 
 - argument 1 — The dividend. Sample: `7`.
 - argument 2 — The divisor; a divisor of 0 gives NaN. Sample: `3`.
@@ -80522,7 +81984,7 @@ Source: https://epsil.dev/reference/polynomials/
 
 # Polynomials
 
-The 20 definitions of the polynomials library, each with its Epsil spelling, its MathJSON name, its signature and its full description.
+The 24 definitions of the polynomials library, each with its Epsil spelling, its MathJSON name, its signature and its full description.
 
 ## The variable of a polynomial
 
@@ -81073,6 +82535,86 @@ where `polys` and `vars` are `List` expressions and `options` is a
 ```
 
 </MathJson>
+
+### isCollected
+
+MathJSON `IsCollected` · `(any) -> boolean`
+
+- argument 1 — The expression to test, usually in a `Hold`. Sample: `Hold(2/4)`.
+
+True if the expression, as written, has no like terms to collect: no two terms of a sum with the same monomial part (`2x + 3x`, `ab + ba`), no term that repeats a factor (`x·x`) or has two number factors (`2·3x`), and no term `0`, factor `1` or exponent `1`.
+
+Wrap the expression in `Hold` to read it as written: any other operand is read in its canonical form, which already reduces `2/4` to `1/2`.
+
+```epsil
+isCollected(Hold(2x + 3x))
+// ➔ false
+```
+
+```epsil
+isCollected(Hold(5x + y))
+// ➔ true
+```
+
+### isExpanded
+
+MathJSON `IsExpanded` · `(any) -> boolean`
+
+- argument 1 — The expression to test, usually in a `Hold`. Sample: `Hold(2/4)`.
+
+True if the expression, as written, is a collected sum in which no product has a sum as a factor and no sum is raised to an integer power other than -1: `a^2 + 2ab + b^2`, not `(a + b)^2` or `2(x + 1)`.
+
+Wrap the expression in `Hold` to read it as written: any other operand is read in its canonical form, which already reduces `2/4` to `1/2`.
+
+```epsil
+isExpanded(Hold((a + b)^2))
+// ➔ false
+```
+
+```epsil
+isExpanded(Hold(a^2 + 2a*b + b^2))
+// ➔ true
+```
+
+### isFactored
+
+MathJSON `IsFactored` · `(any) -> boolean`
+
+- argument 1 — The expression to test, usually in a `Hold`. Sample: `Hold(2/4)`.
+
+True if the expression, as written, is a product of factors irreducible over the rationals, with no integer content left in a factor and like factors written as one power: `(x - 1)(x + 1)` and `2(3x + 2)`, not `x^2 - 1`, `6x + 4` or `(x + 1)(x + 1)`.
+
+Wrap the expression in `Hold` to read it as written: any other operand is read in its canonical form, which already reduces `2/4` to `1/2`.
+
+```epsil
+isFactored(Hold((x - 1)(x + 1)))
+// ➔ true
+```
+
+```epsil
+isFactored(Hold(x^2 - 1))
+// ➔ false
+```
+
+### isLowestTerms
+
+MathJSON `IsLowestTerms` · `(any) -> boolean`
+
+- argument 1 — The expression to test, usually in a `Hold`. Sample: `Hold(2/4)`.
+
+True if no fraction in the expression, as written, has a numerator and a denominator whose integer coefficients have a common factor: `2/4` and `2x/4` are not in lowest terms. A common factor that is not a number is not looked for.
+
+Wrap the expression in `Hold` to read it as written: any other operand is read in its canonical form, which already reduces `2/4` to `1/2`.
+
+```epsil
+isLowestTerms(Hold(2/4))
+// ➔ false
+```
+
+```epsil
+isLowestTerms(Hold(x/2))
+// ➔ true
+```
 
 ### partialFraction
 
@@ -82631,7 +84173,7 @@ dirichletL(1009, 2, 2)
 - argument 1 — The divisor; 0 divides only 0. Sample: `3`.
 - argument 2 — The integer to test for divisibility. Sample: `12`.
 
-`divides(a, b)` returns `True` if `a` divides `b` (i.e. `b` is an integer multiple of `a`), corresponding to the notation `a ∣ b`. Both operands are integers; a symbolic operand keeps the relation unevaluated.
+`divides(a, b)` returns `True` if `a` divides `b` (i.e. `b` is an integer multiple of `a`), corresponding to the notation `a ∣ b`. Both operands are integers. A symbolic operand keeps the relation unevaluated, unless the form of `b` shows a multiple of `a`: `divides(a, a·b)` is `True` for integers `a` and `b`.
 
 ```epsil
 divides(3, 12)
@@ -82882,22 +84424,26 @@ See also: [Eulerian number](https://en.wikipedia.org/wiki/Eulerian_number).
 
 ### extendedGCD
 
-`(broadcastable<integer>, broadcastable<integer>, broadcastable<integer>*) -> tuple`
+`(broadcastable<integer>, broadcastable<integer>*) -> tuple`
 
-- argument 1 — The first integer; its Bézout coefficient is the second entry of the result. Sample: `12`.
-- argument 2 — The second integer; its Bézout coefficient is the third entry of the result. Sample: `18`.
-- arguments 3, … — A further integer; its Bézout coefficient follows those of the integers before it. Sample: `27`.
+- argument 1 — The first integer; its Bézout coefficient is the first entry of the coefficient list. Sample: `12`.
+- arguments 2, … — A further integer; its Bézout coefficient follows those of the integers before it in the coefficient list. Sample: `18`.
 
-Return the extended GCD of `a` and `b` as a tuple `(g, x, y)` where `g = gcd(a, b)` is non-negative and `a·x + b·y = g` (Bézout coefficients). With more operands, `ExtendedGCD(a₁, …, aₙ)` is the tuple `(g, x₁, …, xₙ)` with `g = gcd(a₁, …, aₙ)` and `Σ aᵢ·xᵢ = g`.
+Return the extended GCD of integers `a₁, …, aₙ` as a tuple `(g, [x₁, …, xₙ])`: `g = gcd(a₁, …, aₙ)` is non-negative and the list holds the Bézout coefficients, with `Σ aᵢ·xᵢ = g`. For one integer the result is `(|a|, [sign a])`, and `(0, [0])` for zero.
 
 ```epsil
 extendedGCD(12, 18)
-// ➔ (6, -1, 1)
+// ➔ (6, [-1,1])
 ```
 
 ```epsil
 extendedGCD(12, 18, 27)
-// ➔ (3, 4, -4, 1)
+// ➔ (3, [4,-4,1])
+```
+
+```epsil
+extendedGCD(-12)
+// ➔ (12, [-1])
 ```
 
 240 · (-9) + 46 · 47 is 2, the GCD of 240 and 46:
@@ -83633,7 +85179,7 @@ See also: [Lucas number](https://en.wikipedia.org/wiki/Lucas_number).
 
 `(a: number, variable: any) -> expression`
 
-- `a` — The algebraic number, a polynomial in one generator (a radical of a rational, `i`, the golden ratio or a `PolynomialRoot`); another value stays unevaluated. Sample: `sqrt(2)`.
+- `a` — The algebraic number: a polynomial in one generator (a radical of a rational, `i`, the golden ratio or a `PolynomialRoot`), or a sum, product, quotient or rational power of such numbers; another value stays unevaluated. Sample: `sqrt(2)`.
 - `variable` — The variable of the polynomial. Sample: `x`.
 
 The minimal polynomial of the algebraic number a in x: primitive over ℤ, positive leading coefficient.
@@ -83646,6 +85192,11 @@ minimalPolynomial(sqrt(2), x)
 ```epsil
 minimalPolynomial(1 + root(2, 3), x)
 // ➔ x^3 - 3x^2 + 3x - 3
+```
+
+```epsil
+minimalPolynomial(sqrt(2) + sqrt(3), x)
+// ➔ x^4 - 10x^2 + 1
 ```
 
 `minimalPolynomial(a, x)` is the minimal polynomial of the algebraic number
@@ -90297,7 +91848,7 @@ standardDeviation(normalDistribution(mu, sigma))
 // ➔ sigma
 ```
 
-<MathJson name="StandardDeviation">
+<MathJson name="StandardDeviation" latex={["stddev"]}>
 
 `["StandardDeviation", collection]`, `["StandardDeviation", distribution]`.
 
@@ -90415,12 +91966,12 @@ unitConvert(quantity(36, "km/h"), "m/s")
 // ➔ 10 m/s
 ```
 
-Write a unit as a string when its name is also the name of a function, such
-as `min` (minute) or `lb` (pound): a bare `min` is the function `min`, not
-the unit.
+In a unit operand, a name is the unit also when it is the name of a
+function, such as `min` (minute) or `lb` (pound). In another place, a bare
+`min` is the function `min`.
 
 ```epsil
-unitConvert(quantity(2, h), "min")
+unitConvert(quantity(2, h), min)
 // ➔ 120 min
 ```
 
@@ -91311,7 +92862,7 @@ where the parser stopped:
 
 ```shell
 $ npx epsil --from latex -e '1+'
-error: Runtime error: unexpected operator at `+`
+error: Unexpected operator at `+`
 ```
 
 In the REPL, `--from latex` makes each entry a LaTeX expression (`.load`
@@ -91356,7 +92907,7 @@ $ npx epsil --compile -e 'f(x) = x^2 + 1
 f(3)'
 10
 $ npx epsil --compile -e 'x + 1'
-error: Runtime error: unbound symbol: `x` has no value; a compiled program cannot keep a symbol symbolic
+error: Unbound symbol: `x` has no value; a compiled program cannot keep a symbol symbolic
  --> 1:1
   |
 1 | x + 1
@@ -91425,7 +92976,7 @@ are 1-based. A `fixits` entry is a replacement (`value`) for the source range
 With `--effects`, `check` also reports what the engine inferred about the
 **effects** of each top-level function the program defines — a `function`
 statement (any of its spellings), or a `let`/`const` whose value is written
-as a lambda. The report goes to standard output, one line per function:
+as a function literal. The report goes to standard output, one line per function:
 
 ```shell
 $ npx epsil check --effects --eval 'function f(x) { Print(x); x + 1 }
@@ -92310,7 +93861,7 @@ let x = 5                 // mutable declaration
 const tau = 6.28          // immutable; reassigning yields an Error value
 x = x + 3                 // assignment: a bare `=` assigns only as a STATEMENT
 f(x) = x^2                // function definition, math style
-let square = x => x^2    // anonymous function ("=>" is the lambda arrow)
+let square = x => x^2    // function literal ("=>" is its arrow)
 cube : (x: number) -> number = x^3   // a named function-type annotation binds x
 function g(n) {           // function definition, block style
   let t = n + 1           // blocks are lexically scoped
@@ -92318,6 +93869,7 @@ function g(n) {           // function definition, block style
 }
 hold h(e) = head(e)       // hold: arguments arrive UNEVALUATED (h(x + 1) ➔ Add)
 hold mySum(body, bind i, n) = sum(body, (i, 1, n))  // bind: a bound-variable slot; mySum(k^2, k, 3) ➔ 14
+p(hold e, n) = [head(e), n]  // hold marker: only e is held, n is evaluated and type-checked; p(x + 1, 1 + 1) ➔ [Add, 2]
 function op(a, b) commutative associative -> number { a + b }  // algebraic words in the specifier slot
 /// A doc comment right before a definition is its description (About, hover)
 let parity = "even" if x % 2 == 0 else "odd"  // conditional expression; if is also an expression: if c { a } else { b }
@@ -92389,12 +93941,13 @@ actually happens → write instead:**
 | `cond ? a : b` | Parse diagnostic | `a if cond else b`, or `if cond { a } else { b }` — both are expressions |
 | `elif` | Parse diagnostic | `else if` |
 | `return` | Reserved word, **not implemented** | A block's value is its last expression |
-| `break` / `continue` | Work as expected inside a `while`/`for` body; the loop context resets at every function and lambda boundary | *(nothing to change)* |
+| `break` / `continue` | Work as expected inside a `while`/`for` body; the loop context resets at every function and function literal boundary | *(nothing to change)* |
 | `print(x)` | Inert unknown call; nothing prints | The program's value is its **last statement** |
 | `len(xs)` | Inert + did-you-mean | `length(xs)` |
 | `s[0]` / `len(s)` on a string | Works — a string is a collection of its characters (grapheme clusters), 1-based | `s[1]`, `length(s)` |
 | `"a" + "b"` | Error values inside an `Add` | `"\(a) and \(b)"` interpolation, or `join(a, b)` |
 | `xs[2] = 9` | Works, as a rebinding: `xs = replaceAt(xs, 2, 9)`. Collections are immutable values, so another name that holds the old list keeps it | *(nothing to change)* |
+| `d["k"] = 9` | Works, as a rebinding: `d = replaceAt(d, "k", 9)` adds the entry or replaces its value. Each write copies the dictionary | *(nothing to change)* |
 | A buffer written in place (`bytearray`, a NumPy array) | A list is rebuilt at each element write | An array: `let a = arrayFrom(repeat(0, n), "integer<0..255>")`, then `a[i] = v` stores in place, and every name that holds `a` sees it. Not a collection: `sum(listFrom(a))` ([Arrays](/evaluation/#arrays)) |
 | `and` / `or` / `not` | Parse diagnostics (reserved words) | `&&`, `\|\|`, `!` |
 | `x**0.5` habits: `x^1/2` | Parses as `(x^1)/2` — precedence, not a root | `sqrt(x)` or `x^(1/2)` |
@@ -92428,12 +93981,12 @@ functions, and a hand-written loop for one of them is longer and slower.
    broadcasts, evaluate it on a short list.
 3. **A pipeline**: `map(f, xs)` and `filter(xs, pred)` (note the argument
    order of each), `count`, `fold`, `reduce`, chained with `|>`. A pipe stage
-   that is a one-parameter lambda takes the whole list or range, and its body
+   that is a one-parameter function literal takes the whole list or range, and its body
    maps where its operators broadcast, so it needs no `map`:
-   `xs |> x => x^2` and `xs |> _^2` are `xs^2`. A lambda whose parameter is
+   `xs |> x => x^2` and `xs |> _^2` are `xs^2`. A function literal whose parameter is
    declared `broadcastable<number>` is applied to each element. In an
    operator-written stage (`_^2`, `_ + 1`) `_` is the parameter of that
-   lambda; in a call stage (`take(_, 10)`, `length(_)`) `_` is the whole piped
+   function literal; in a call stage (`take(_, 10)`, `length(_)`) `_` is the whole piped
    value.
 4. **A loop**, for an effect (a `print`, a write to an array) or for a state
    whose next value depends on the previous one and whose number of turns is
@@ -92672,8 +94225,9 @@ sort([3, 1, 4, 1, 5], (a, b) => a > b)
   — except for a `hold` function (`hold f(e) = …`), which receives the
   expression as written and evaluates it wherever the body reads it
   (call-by-name: `hold twice(e) = e + e` evaluates `e` twice; `let v = e`
-  once). Every parameter of a hold function is held; there is no
-  per-parameter form.
+  once). The prefix holds every parameter; a `hold` marker on a parameter
+  (`f(hold e, n) = …`) holds only that one, and the other arguments are
+  evaluated and type-checked as in an ordinary function.
 - **Binder variables stay symbolic**: `D(expr, x)` and `integrate(expr, x)`
   treat `x` symbolically even if `x` has an assigned value; the *result*
   then evaluates with the value. So `let x = 2` followed by
@@ -93073,7 +94627,35 @@ When the budget expires the program stops: `result.value` is the
 See [Evaluation](/evaluation/#interruptibility) for the rest of the
 cancellation model. The option `timeLimitMs` does the same without the span:
 `executeEpsil(ce, source, { timeLimitMs: 500 })`. It bounds the whole run,
-beside `statementTimeLimitMs`, which bounds each statement.
+beside `statementTimeLimitMs`, which bounds each statement. The option
+`allocationLimit` bounds the number of elements that the collections made
+during the run may have in total; over it, the run ends the same way, with
+`Error(message, "allocation-limit")`.
+
+A host that runs a program it did not write (an answer check, a tool of an
+assistant) can keep the writes of the run in a scope of its own with the
+option `containWrites`. The program reads the names of the scopes around it,
+and a write to them is refused:
+
+```ts
+ce.pushScope();
+const result = executeEpsil(ce, source, { containWrites: true });
+ce.popScope();
+```
+
+With `let x = 1` in the global scope, `x = 3`, `x += 1` and
+`Evaluate(Parse("x := 3"))` each give the error value
+`["Error", ["ErrorCode", "write-outside-run", "x"]]` and change nothing, also
+when the write is in a function of an outer scope that the program calls. With
+`let L = [1, 2, 3]`, `L[1] = 9` is refused the same way. A closure made before
+the run that changes a local it keeps (a counter) is refused when the run calls
+it. A
+`type`, `protocol` or conformance statement is refused too, because it changes
+the types of the whole engine, and so is a store into a cell of an array or a
+field of an object that existed before the run (the payload is `array` or
+`object`). The program can declare its own names (`let x = 3` shadows the outer
+`x`) and change the arrays and objects that it makes. The option requires the
+`interpret` mode: with `compile` or `compile-only` it throws an `Error`.
 
 ### What a run reports
 
@@ -94186,7 +95768,7 @@ const c = 6.28
 A **named literal function-type annotation binds the initializer's
 parameters** (the "lambda lift" — see
 [Declarations](/declarations/#function-type-annotations-bind-their-parameter-names)):
-before lowering, the parser wraps a non-lambda initializer in a `Function`
+before lowering, the parser wraps an initializer that is not a function literal in a `Function`
 whose parameters come from the annotation, so the declared value is exactly
 what the explicit `=>` spelling produces:
 
@@ -94424,7 +96006,7 @@ gives `{"str": "oo"}`, and `f(-oo) = …` gives `{"str": "-oo"}`. The `Infinity`
 spelling is normalized to `oo` on the way in — `f(Infinity) = …` also lowers to
 `{"str": "oo"}` — so the two spellings produce the same clause.
 
-### Anonymous functions
+### Function literals
 
 ```epsil
 x => x + 1
@@ -94454,7 +96036,7 @@ f = x => x + 1
 ["Assign", "f", ["Function", ["Add", "x", 1], "x"]]
 ```
 
-A zero-parameter lambda is a `Function` with only a body:
+A zero-parameter function literal is a `Function` with only a body:
 
 ```epsil
 () => 42
@@ -94767,9 +96349,9 @@ for x in a in b { x }
 
 `break` and `continue` lower to the engine's `Break()` / `Continue()`
 primitives, and serialize back in that call form. The rule that a `break` may
-not cross a function or lambda boundary is not a style choice: the engine's
+not cross a function or function literal boundary is not a style choice: the engine's
 `Block` short-circuits on `Break`/`Continue` structurally, so a `Break`
-returned out of a lambda body would otherwise transfer control to whatever loop
+returned out of a function literal body would otherwise transfer control to whatever loop
 happened to be running. The engine's `Break(v)` — which makes the loop evaluate
 to `v` — has no Epsil spelling yet.
 
@@ -95072,7 +96654,7 @@ ce.parse("\\int \\frac{x^2}{\\sqrt{a+b x^3}}\\,dx").evaluate().latex;
 // ➔ "\frac{2\sqrt{bx^3+a}}{3b}"
 
 ce.parse("\\int \\frac{\\sqrt{1+x}}{x}\\,dx").evaluate().latex;
-// ➔ "2\sqrt{x+1}-2\mathrm{artanh}(\sqrt{x+1})"
+// ➔ "2\sqrt{x+1}-2\operatorname{artanh}(\sqrt{x+1})"
 ```
 
 The current corpus is Rubi's **Chapter 1** (algebraic functions): polynomial
@@ -95105,10 +96687,10 @@ as an exponential of a logarithm:
 
 ```js
 ce.parse("\\int x^m e^x\\,dx").evaluate().latex;
-// ➔ "\frac{\Gamma(m+1, -x)x^{m}}{\exp(m\ln(-x))}"
+// ➔ "\frac{\Gamma(m+1, -x)x^{m}}{\exponentialE^{m\ln(-x)}}"
 
 ce.parse("\\int \\sqrt[3]{x} e^x\\,dx").evaluate().latex;
-// ➔ "\frac{\Gamma(\frac{4}{3}, -x)\sqrt[3]{x}}{\exp(\frac{\ln(-x)}{3})}"
+// ➔ "\frac{\Gamma(\frac{4}{3}, -x)\sqrt[3]{x}}{\exponentialE^{\frac{\ln(-x)}{3}}}"
 ```
 
 $\exp(m\ln(-x))$ is the principal value of $(-x)^m$. The engine evaluates
@@ -95116,6 +96698,36 @@ $(-x)^m$ as the real root when $-x$ is negative and $m$ is a fraction with an
 odd denominator ($(-8)^{1/3}$ is $-2$), and the antiderivative needs the
 principal value there, because the gamma function is a principal value. The
 other powers of the answer keep their form.
+
+### Roots of Negative Bases
+
+The rules compute an antiderivative for the principal value of each power of
+the integrand. The engine evaluates a power whose exponent is a fraction with
+an odd denominator, such as $\sqrt[3]{1-x}$, as the real root when its base is
+negative. These two readings agree only where the base is nonnegative.
+
+Thus an answer that holds an incomplete gamma function, a hypergeometric
+function, an elliptic integral or a root of even index of such a base is an
+antiderivative of the integrand only where each base of the integrand that
+has an exponent with an odd denominator is nonnegative:
+
+```js
+ce.parse("\\int (1-x)^{1/3}\\sqrt{x}\\,dx").evaluate().latex;
+// ➔ "\frac{1}{3}\times2\mathrm{Hypergeometric2F1}(-\frac{1}{3}, \frac{3}{2}, \frac{5}{2}, x)\sqrt{x}^{3}"
+```
+
+For $0 \le x \le 1$, the derivative of this answer is the integrand. For
+$x > 1$, $1-x$ is negative: at $x = 1.4$ the integrand is $-0.8718$, and the
+derivative of the answer is $0.4359 + 0.7550i$, the integrand multiplied by
+$e^{-2i\pi/3}$. A definite integral over an interval where such a base is
+negative has the same limit:
+
+```js
+ce.parse("\\int_1^2 (1-x)^{1/3}\\sqrt{x}\\,dx").evaluate().N().toString();
+// ➔ "(0.468267042058258413582 + 0.811062308354896025586i)"
+```
+
+The value of this integral with the real root is $-0.9365$.
 
 ## Step-by-Step Explanations
 
@@ -95128,7 +96740,7 @@ stable machine id and an English description:
 const expr = ce.parse("\\int x\\sqrt{1+x}\\,dx");
 for (const step of expr.explain("Integrate").steps)
   console.log(step.value.latex, "—", step.description);
-// ➔ \int\!\sqrt{x+1}^{3}-\sqrt{x+1}\,\mathrm{d}x — Apply integration rule 1.1.1.2#19 (Rubi)
+// ➔ \int\!\sqrt{x+1}^{3}-\sqrt{x+1}\, \differentialD x — Apply integration rule 1.1.1.2#19 (Rubi)
 // ➔ … — Integrate term by term: ∫(u+v) dx = ∫u dx + ∫v dx
 // ➔ … — Move the constant factor out of the integral
 // ➔ \frac{1}{5}(2\sqrt{x+1}^{5})-\frac{1}{3}(2\sqrt{x+1}^{3}) — Apply integration rule 1.1.1.1#17 (Rubi)
