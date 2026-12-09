@@ -567,7 +567,7 @@ export declare function fpsincos(x: bigint, bits: number): [bigint, bigint];
 export declare function fpatan(x: bigint, bits: number): bigint;
 export { BigDecimal } from './big-decimal.js';
 import './transcendentals.js';
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 export { loadCombinatorics } from './compute-engine/combinatorics/loader.js';
 export type { CombinatoricsArea, CombinatoricsLoadOptions, CombinatoricsLoadReport, } from './compute-engine/combinatorics/loader.js';
 /**
@@ -809,7 +809,7 @@ export type StyledBlock = {
  * a host that stores code and runs it elsewhere can tell that the two ends
  * were built from different releases: compare the strings.
  */
-export declare const RUNTIME_VERSION = "0.213.0";
+export declare const RUNTIME_VERSION = "{{SDK_VERSION}}";
 /**
  * The version of the interval library that compiled `interval-js` code calls
  * as `_IA`. An `interval-js` compilation result carries it as
@@ -818,7 +818,7 @@ export declare const RUNTIME_VERSION = "0.213.0";
  * from different releases: compare the strings. The placeholder is replaced
  * with the package version by the build (`scripts/build.sh`).
  */
-export declare const INTERVAL_RUNTIME_VERSION = "0.213.0";
+export declare const INTERVAL_RUNTIME_VERSION = "{{SDK_VERSION}}";
 import { SignalOrigin } from './signals.js';
 export declare class Origin {
     url: string;
@@ -2275,6 +2275,14 @@ export interface TypeInferenceFailure {
      * declared-bound violation, the constraining position for an upper bound
      * (§8 deterministic blame). `undefined` when no position is on record. */
     index?: number;
+    /** For a `'bound'` failure of a variable solved from the operands: every
+     * position whose own contribution violates the declared bound, with that
+     * contribution, in order (`index` is the first). Empty when only the join
+     * of the contributions violates it. `undefined` for the other failures. */
+    violators?: ReadonlyArray<{
+        index: number;
+        type: Type;
+    }>;
     /** The §8 supplementary line (variable, solved value, pinning positions,
      * declared bound). */
     detail: string;
@@ -3584,6 +3592,24 @@ export declare function couldMatch(a: Type, b: Type): boolean;
  * pair of arms that are not both collections is answered by `couldMatch`.
  */
 export declare function couldMatchNonEmpty(a: Type, b: Type): boolean;
+/**
+ * Whether the type `range` and a list type share a value, or `undefined`
+ * when the pair is not `range` and a list type.
+ *
+ * A value of the type `range` is a non-empty list of positive integers
+ * (`Range` gets this type only when `1 <= lower <= upper` and the step is
+ * 1, `isIndexSpanD` in `library/collections.ts`). So `range` shares a value
+ * with a list type when a non-empty list of positive integers is a value of
+ * that type: `range` and `list<integer^3>` share `[1, 2, 3]`, `range` and
+ * `list<integer^0>`, `list<string^3>` or `list<integer<..0>^3>` share no
+ * value. The subtype test `range <: list<integer>` cannot answer for a list
+ * with a fixed length, since a range of another length is not in it.
+ *
+ * The answer can be `true` for a list type that holds no run of
+ * consecutive integers (`list<integer<1..2>^3>`): it is never `false` for a
+ * pair that shares a value.
+ */
+export declare function rangeSharesValueWithList(a: Type, b: Type): boolean | undefined;
 /** The arms of `t` for `couldMatchNonEmpty`: the arms of a union, the two
  * arms of a `broadcastable<T>` (`T` and its collection arm), and the
  * definition of a transparent alias, read to a bounded depth. A bare
@@ -6570,6 +6596,9 @@ export type CancellationCause = 'timeout' | 'step-budget' | 'allocation-limit' |
  *  - `allocation`: the allocation budget of the innermost span that has one
  *    (see `AllocationBudget`). A span with no budget of its own keeps the
  *    budget of the enclosing frame.
+ *  - `derivative`: the budget of nodes for the differentiations of the
+ *    innermost span that has one (see `DerivativeBudget`), kept by a span
+ *    with no such budget of its own, as `allocation` is.
  */
 export interface DeadlineFrame {
     at: number;
@@ -6577,6 +6606,7 @@ export interface DeadlineFrame {
     spans: string[];
     budgets?: StepBudget[];
     allocation?: AllocationBudget;
+    derivative?: DerivativeBudget;
     /**
      * The pause clock of the debug run that the frame belongs to (see
      * `PauseClock`). The frame's clock is `Date.now()` minus the paused time
@@ -6653,7 +6683,10 @@ export interface StepBudget {
  * progress (`engine._allocationFrame`), is charged its number of elements
  * (`chargeAllocation()`): the operands of a function expression (a list, a
  * tuple, a sum), the code units of a string, the cells of an array, the
- * entries of a dictionary and the fields of an object (at least one). The
+ * entries of a dictionary and the fields of an object (at least one). A
+ * lazy `Join` view is charged the elements of its operands, as if it copied
+ * them, because a chain of views that share their operands stands for a
+ * number of elements that grows faster than its nodes. The
  * charge is the total of what the span made,
  * not the size of what is still alive: a collection that is made and dropped
  * is charged too. A collection that the code of a compiled statement makes is
@@ -6679,6 +6712,30 @@ export interface AllocationBudget {
     /** The number of elements that the span may make. */
     readonly limit: number;
     readonly parent?: AllocationBudget;
+}
+/**
+ * A budget of nodes for the symbolic differentiations of a span
+ * (`ce.withDerivativeBudget`).
+ *
+ * The search for the closed form of a derivative costs time in proportion
+ * to the nodes it builds, and only the host knows how many evaluations of
+ * the closed form will repay it. The differentiator
+ * (`symbolic/derivative.ts`) counts what each differentiation needs: the
+ * nodes it measures, each node once, or the size of its largest result
+ * when that is more. At the end of the differentiation it subtracts that
+ * number from `left`, which stops at 0. A differentiation that needs more
+ * than `left` declines as one over the fixed size limit does, and sets
+ * `spent`. Nothing throws: the unevaluated derivative is the result.
+ *
+ * `parent` is the budget of the enclosing frame when there is one: a
+ * differentiation is limited by the smallest `left` of the chain, and is
+ * charged to each budget of it.
+ */
+export interface DerivativeBudget {
+    left: number;
+    /** True once a differentiation declined because of this budget. */
+    spent: boolean;
+    readonly parent?: DerivativeBudget;
 }
 /** Charge `count` elements against the allocation budget of `frame` and of
  * each enclosing budget. A frame with no allocation budget charges nothing.
@@ -7152,7 +7209,7 @@ type OnlyFirst<F, S> = F & {
     [Key in keyof Omit<S, keyof F>]?: never;
 };
 export {};
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 export { compile, canCompile, } from './compute-engine/compilation/compile-expression.js';
 export type { CanCompileResult } from './compute-engine/compilation/compile-expression.js';
 export { functionLiteralKey, StaleReferenceError, } from './compute-engine/compilation/references.js';
@@ -7936,6 +7993,14 @@ export declare function viewOverListedSource(expr: Expression): Expression | nul
  * call (`std::Take`) is not rebuilt as a user function of the same name.
  */
 export declare function viewOverDrawnSource(expr: Expression, rebuild: RebuildWithSameBinding): Expression | undefined;
+/**
+ * Whether {@link viewOverDrawnSource} can give a view for `expr`, decided
+ * without evaluating the source: `expr` is a chain of views that read their
+ * source by position, over an eager producer that may draw. `false` means
+ * that it gives none. `true` is also the answer when the evaluation of the
+ * source would show that it gives none.
+ */
+export declare function mayReadDrawnSource(expr: Expression): boolean;
 /**
  * True when `xs`'s elements can actually be ENUMERATED — so that a walk of it
  * that yields nothing means the collection is EMPTY, rather than that there
@@ -9788,8 +9853,8 @@ export interface WindowedParams {
     keepPartial: boolean;
 }
 /**
- * A parameterized builder for the lazy `collection` handlers shared by the
- * windowing operators — `Partition` (chunk form `Partition(xs, n)` and
+ * A parameterized builder for the geometric `collection` handlers shared by
+ * the windowing operators — `Partition` (chunk form `Partition(xs, n)` and
  * sliding-window form `Partition(xs, n, step)`) and `SlidingWindow(xs, k,
  * step?)`. `getParams(expr)` extracts the window geometry from a given operator
  * expression, or returns `undefined` for a form that has no lazy view (e.g.
@@ -9802,8 +9867,12 @@ export interface WindowedParams {
  *   partial chunk is KEPT → `size = step = n`, `keepPartial = true`.
  * - Sliding window (`Partition(xs, n, step)`, `SlidingWindow(xs, k, step?)`):
  *   only COMPLETE windows are emitted → `keepPartial = false`.
+ *
+ * The `at` and `iterator` handlers, which read the source, are added by
+ * `stringAwareWindowedCollectionOps()` (`library/collections.ts`), with the
+ * asynchronous walk that shares their code.
  */
-export declare function windowedCollectionOps(getParams: (collection: Expression) => WindowedParams | undefined): CollectionHandlers;
+export declare function windowedCollectionOps(getParams: (collection: Expression) => WindowedParams | undefined): Omit<CollectionHandlers, 'at' | 'iterator'>;
 export declare function repeat(value: Expression, count?: number): Iterator<Expression>;
 /**
  * Does `x` supply CELLS to a zip, or is it lifted whole into every cell?
@@ -10857,6 +10926,7 @@ import type { Type } from '../common/type/types.js';
 type ValidateArgumentsFn = (ce: ComputeEngine, ops: ReadonlyArray<Expression>, signature: Type, lazy?: boolean, threadable?: boolean, stripMissing?: undefined, internals?: {
     listElementCheck?: boolean;
     lazyListElementCheck?: boolean;
+    readsComputedViews?: boolean | ((index: number) => boolean);
     literalApplication?: boolean;
     mapElement?: boolean;
 }) => ReadonlyArray<Expression> | null;
@@ -11219,11 +11289,19 @@ export type ErrorArgPolicy = 'bubble' | 'bind';
  * first. Reading such a parameter in the body then evaluates the argument
  * expression there (call-by-name); a structural operator such as `Head` sees
  * the expression itself. The flag is set by the multi-clause selector for a
- * `hold` definition (`selectAndApply`, multi-clause.ts) and by nothing else:
- * an ordinary application always evaluates its arguments first.
+ * `hold` definition (`selectAndApply`, multi-clause.ts) and for a `lazy`
+ * operator whose `evaluate` is a function literal: an ordinary application
+ * always evaluates its arguments first.
+ *
+ * An array holds only some arguments: one flag per PARAMETER position, `true`
+ * for a held parameter (an Epsil `function f(hold e, n)`). A rest parameter's
+ * flag applies to every argument it collects. The other arguments are
+ * evaluated, as in an ordinary application (`holdsArgumentAt()`). Any check
+ * that applies to the whole application, such as the decision to skip the
+ * application memo, reads an array as "some arguments are held".
  */
 export type ApplyOptions = Partial<EvaluateOptions> & {
-    holdArguments?: boolean;
+    holdArguments?: boolean | ReadonlyArray<boolean>;
     /**
      * The application is one element of the map of a `broadcastable<T>`
      * parameter (`ApplyWhole`). An argument with no value whose type does not
@@ -13801,9 +13879,10 @@ export interface Expression {
      * indicated.
      *
      * The occurrences replaced are exactly those that `freeVariables` reports
-     * as free. A name bound by a binder is not replaced where the binder binds
-     * it: the index of a `Sum`, `Product` or `Comprehension`, the parameter of
-     * a `Function` literal, the variable of a definite `Integrate`, a local of
+     * as free, except the target of an `Assign` (see below). A name bound by
+     * a binder is not replaced where the binder binds it: the index of a
+     * `Sum`, `Product` or `Comprehension`, the parameter of a `Function`
+     * literal, the variable of a definite `Integrate`, a local of
      * a `Block`. So `["Sum", "j", ["Limits", "j", 1, 3]]` is unchanged by
      * `subs({j: 5})`, and in `["Add", "j", ["Sum", "j", ["Limits", "j", 1, 3]]]`
      * only the first `j` is replaced. The bounds of a `Limits` clause of a
@@ -13856,6 +13935,16 @@ export interface Expression {
      * another name that reads such a variable (`x` replaced by `a` with `a`
      * replaced by `3`) is inserted as it is, and reads the value that the
      * first statement assigns.
+     *
+     * The target of an `Assign` is free, but a value in its place is not a
+     * valid target. So an `Assign` keeps its target, and each name of a
+     * destructuring `Tuple` target, unless the replacement is a name:
+     * `["If", ["Greater", "z", 0], ["Assign", "z", 5], 0]` with `z` replaced
+     * by `7` is `["If", ["Greater", 7, 0], ["Assign", "z", 5], 0]`, and with
+     * `z` replaced by `w` it is `["If", ["Greater", "w", 0], ["Assign", "w",
+     * 5], 0]`. The name of a constant (`Pi`) is not a valid target either,
+     * so it does not replace the target. A wildcard target (`_x`) is always
+     * replaced.
      *
      * The substitution avoids variable capture. When a replacement contains a
      * free name that a binder binds, and the substitution replaces an
@@ -14719,6 +14808,18 @@ export interface Expression {
      * therefore a very strong indication, but not a formal proof
      * ([Richardson's theorem](https://en.wikipedia.org/wiki/Richardson%27s_theorem)
      * makes a complete decision procedure impossible).
+     *
+     * When each free variable is known to be non-negative, by an assumption
+     * (`ce.assume(ce.parse('x > 0'))`) or by its type (`real<0..>`), the
+     * identity is on that domain: two expressions that differ at a sample
+     * point are sampled again at non-negative points that are in the type of
+     * each variable and at which each assumption about the variables is
+     * `True`. With `x > 0`, `√(x²)` and `x` are `true`, and `ln((x−1)³)` and
+     * `3 ln(x−1)`, which differ at `x = 1/2`, are `undefined`. Another domain
+     * (`x ≠ 0`, `x > −1`, `x > y`) is not used. A `true` needs agreement at
+     * 20 or more points of the domain, and the random points are in
+     * [0, 1000]: a domain that holds few of them (`real<0..2>`, `0 < x < 1`,
+     * `x > 2000`) gives `undefined`.
      *
      * This is the API counterpart of the `IdenticallyEqual` operator (`\equiv`
      * in LaTeX).
@@ -17166,6 +17267,53 @@ export interface BaseCollectionHandlers {
      * @category Definitions
      */
     iterator: (collection: Expression) => Iterator<Expression, undefined> | undefined;
+    /**
+     * The walk of the elements on the asynchronous route, written once with
+     * the synchronous iterator (`boxed-expression/element-steps.ts`): each
+     * step yields an element, or the promise of a callback applied with the
+     * options `route`, which the reader awaits. `undefined` when the
+     * collection is read with `iterator` on both routes. A host collection
+     * has no such handler.
+     *
+     * @internal
+     */
+    walkSteps?: (collection: Expression, route: Partial<EvaluateOptions>) => Iterator<Expression | PromiseLike<unknown>, undefined, unknown> | undefined;
+    /**
+     * Return an asynchronous iterator over the elements of the collection, or
+     * `undefined` to have the collection read with `iterator`.
+     *
+     * It is used by `evaluateAsync()`: an operator that reads the elements of
+     * the collection (`Sum`, `Map` with the `materialization` option, `Take`,
+     * `Any`, …) reads them with this iterator, and awaits each element.
+     * `evaluate()` always reads the collection with `iterator`. A collection
+     * without this handler is read with `iterator` on both routes. The
+     * handler is read from the `collection` of an operator definition; a
+     * symbol declared with collection handlers is read with `iterator` on
+     * both routes.
+     *
+     * The contract of the handler:
+     *
+     * - **Values.** The iterator gives the same elements as `iterator`, in the
+     *   same order. Each element is an `Expression`.
+     * - **Demand.** The engine calls `next()` only after the promise of the
+     *   previous `next()` has settled, and only while the reader needs
+     *   another element: `First(xs)` calls `next()` once. When the reader
+     *   stops before the end (a short-circuit of `Any`, the end of a `Take`,
+     *   an error, an abort), the engine calls `return()`, without awaiting
+     *   it. When a `next()` rejects, the error is the error of the reader,
+     *   and `return()` is not called.
+     * - **Context.** The handler, and each call of `next()` and `return()`,
+     *   starts in the evaluation context of the reader. Code after an
+     *   `await` in the host runs outside it: read engine state before the
+     *   first `await`. `options.signal` is the abort signal of the
+     *   evaluation. The engine checks it when each promise settles; a long
+     *   wait in the host should observe it.
+     *
+     * Each call of the handler, and of a method of the iterator, is a call of
+     * a collection handler for the memos (see `OperatorDefinition.pure`),
+     * from its start to the end of its promise.
+     */
+    asyncIterator?: (collection: Expression, options: EvaluateHandlerOptions) => AsyncIterator<Expression, undefined> | undefined;
     /** Return the number of elements in the collection.
      *
      * An empty collection has a count of 0. An infinite collection has a count
@@ -17266,6 +17414,23 @@ export interface BaseCollectionHandlers {
      */
     contains?: (collection: Expression, target: Expression) => boolean | undefined;
     /**
+     * The asynchronous form of `contains`, used by `Contains` under
+     * `evaluateAsync()`. The promise gives `true` if `target` is in the
+     * collection, `false` if it is not, and `undefined` when the membership
+     * cannot be determined (`Contains` then stays unevaluated).
+     *
+     * A finite collection without this handler that has an `asyncIterator`
+     * is searched with that iterator, up to the first element that is the
+     * same as `target` (the `isSame()` comparison); so is the search of
+     * `IndexOf`. A collection that has a `contains` handler (for `Contains`),
+     * an `indexOf` handler (for `IndexOf`) or an `indexWhere` handler (for
+     * both) is searched with that handler instead, as by `evaluate()`. A
+     * collection that is not known to be finite is not searched with the
+     * iterator. The contract of `asyncIterator` (values, demand, context)
+     * applies to this handler too: the answer is the one `contains` gives.
+     */
+    containsAsync?: (collection: Expression, target: Expression, options: EvaluateHandlerOptions) => Promise<boolean | undefined>;
+    /**
      * Return the number of elements of the collection that are structurally
      * the same as `target` (the `isSame()` comparison), without a walk of the
      * collection. `Count(xs, v)` reads it.
@@ -17324,6 +17489,34 @@ export interface IndexedCollectionHandlers {
      * If the index is invalid, return `undefined`.
      */
     at: (collection: Expression, index: number | string) => undefined | Expression;
+    /**
+     * The element at a 1-based position on the asynchronous route, written
+     * once with `at` (see `walkSteps`): a computation that yields the promise
+     * of each callback it applies with the options `route`, which the reader
+     * awaits, and returns the element. `undefined` when the element is read
+     * with `at` on both routes.
+     *
+     * @internal
+     */
+    atSteps?: (collection: Expression, index: number, route: Partial<EvaluateOptions>) => Generator<PromiseLike<unknown>, Expression | undefined, unknown> | undefined;
+    /**
+     * The asynchronous form of `at`, used under `evaluateAsync()` by the
+     * readers of one element (`First`, `At`, `Last`, …) and by the views that
+     * read an element by position (`Take`, `Reverse`, `Map`). A collection
+     * with this handler must also have an `at` handler. The engine
+     * calls it with a 1-based position that is a positive integer; a
+     * position from the end is converted with `count` first. The promise
+     * gives the element, or `undefined` when the position is outside the
+     * collection.
+     *
+     * A collection without this handler that has an `asyncIterator` is read
+     * with that iterator, from the first element up to the position, for
+     * each position that is read: a view that reads the collection by
+     * position (`Reverse`) walks it once for each element. The contract of
+     * `asyncIterator` (values, demand, context) applies to this handler too:
+     * the element is the one `at` gives.
+     */
+    atAsync?: (collection: Expression, index: number | string, options: EvaluateHandlerOptions) => Promise<Expression | undefined>;
     /**
      * Return the index of the first element that matches the predicate.
      *
@@ -18072,6 +18265,33 @@ export type OperatorDefinitionFlags = {
      * instead. To keep a value operand unevaluated and keep the checks of an
      * operator that is not lazy (signature, type, broadcast), give it the
      * `held` role.
+     *
+     * **A parameter of a `hold` function as the operand.** In an Epsil hold
+     * function (`hold function plot(...args) { Draw(args) }`, or a parameter
+     * marked `hold`), the parameter is bound to the argument as written. A
+     * lazy operator that the body calls with that parameter receives the
+     * parameter's symbol (`args`), not canonical. The handler reads the
+     * held argument with `operand.canonical.value`: `.canonical` binds the
+     * symbol in the scope of the body, and `.value` is the argument that it
+     * is bound to. These rules are a contract:
+     *
+     * - A rest parameter (`...args`) is bound to a `Tuple` of the arguments
+     *   as written, in order: `plot(histogram(rolls, 1), 5)` gives
+     *   `["Tuple", ["Histogram", "rolls", 1], 5]`, and a call with no
+     *   argument gives `["Tuple"]`. Another parameter is bound to its
+     *   argument: `["Add", "a", 1]` for `f(a + 1)`.
+     * - Each held argument keeps the scope of the caller: its `evaluate()`
+     *   reads the caller's names, so the handler evaluates the items that it
+     *   needs, when it needs them (`["Histogram", "rolls", 1]` evaluates to
+     *   the counts).
+     * - When the caller is a function, each name of a local of that function
+     *   is replaced by its value before the hold function runs: in
+     *   `function h(p) { plot(p + 1) }`, `h(10)` binds `args` to
+     *   `["Tuple", 11]`. A local is not visible to the hold function's
+     *   body, so the held argument cannot keep its name.
+     *
+     * Without `lazy: true`, the operator receives the evaluated value of the
+     * parameter: the counts of the histogram, not the expression.
      *
      */
     lazy: boolean;
@@ -23636,6 +23856,10 @@ export declare class EngineCacheStore {
  *   the custom definition's own lowering, so for the compiler a custom
  *   library is not a shadow.
  *
+ * `calculus: true` also accepts an extension made with `calculus: 'inherit'`
+ * (`markCalculusExtension()`): `D`, `Series` and `Integrate` read the name
+ * with it.
+ *
  * A definition installed by `ce.declare(name, patch, { extend: true })` from
  * the library definition is not a shadow when the patch, and every earlier
  * extension in its chain, kept the library's `evaluate`, `canonical`,
@@ -23675,6 +23899,7 @@ export declare function shadowsLibraryName(ce: {
     _isShadowedParameter(name: string): boolean;
 }, name: string, options?: {
     customLibrary?: boolean;
+    calculus?: boolean;
 }): boolean;
 /**
  * True when an operand `name(…)` that is not canonical yet (MathJSON, or a
@@ -23776,6 +24001,7 @@ export declare function isLibraryOperator(node: {
 }, name?: string, options?: {
     customLibrary?: boolean;
     lowering?: boolean;
+    calculus?: boolean;
 }): boolean;
 /**
  * True when `node.operator` is a name that the system scope defines as an
@@ -23793,6 +24019,7 @@ export declare function isLibraryOperator(node: {
  */
 export declare function shadowsLibraryOperator(node: Parameters<typeof isLibraryOperator>[0], options?: {
     customLibrary?: boolean;
+    calculus?: boolean;
 }): boolean;
 /**
  * True when a library rule that builds its result BY NAME in the current
@@ -23829,6 +24056,7 @@ export declare function shadowsLibraryOperator(node: Parameters<typeof isLibrary
  */
 export declare function libraryRuleBlocked(node: Parameters<typeof isLibraryOperator>[0], isApplicable: (def: never) => boolean, options?: {
     customLibrary?: boolean;
+    calculus?: boolean;
 }): boolean;
 /**
  * True when the call nodes `a` and `b` are calls of the same operator: they
@@ -23914,7 +24142,7 @@ export declare function hidesLibraryBindingInContext(ce: {
     readonly _evalContextStack: ReadonlyArray<{
         readonly lexicalScope: ScopeLike;
     }>;
-}, name: string, def: unknown, isApplicable?: (def: never) => boolean): boolean;
+}, name: string, def: unknown, isApplicable?: (def: never) => boolean, calculus?: boolean): boolean;
 /**
  * The current frame of the scopes of the serialized nodes, or `undefined`
  * outside a scoped node: the same object for the same nesting of scopes. A
@@ -23998,7 +24226,9 @@ type ScopeLike = {
  * definition `library` of the same name, and is not an extension or a copy
  * of it that keeps the library handlers (see {@link shadowsLibraryName}).
  */
-export declare function isShadowOf(current: unknown, library: unknown): boolean;
+export declare function isShadowOf(current: unknown, library: unknown, options?: {
+    calculus?: boolean;
+}): boolean;
 /**
  * The standard-library names that a binding of `scope` shadows: a
  * function parameter or a local of a block named `Sin`, `Ln`, …
@@ -24088,6 +24318,36 @@ export declare function shadowedLibraryNames(ce: {
  * user definition.
  */
 export declare function keepsLibraryOperator(operator: object, libraryOperator: object): boolean;
+/**
+ * True when `operator` has the same `lazy` flag and the same
+ * `_mapsEveryOperand` as the library operator definition
+ * `libraryOperator`, and the same `evaluateAsync` handler (the same
+ * function object, or both absent). `lazy` decides whether the arguments
+ * are evaluated before the handler sees them, `_mapsEveryOperand` whether
+ * the operator is applied element by element to a collection argument (by
+ * the interpreter and by the compiled code), and `evaluateAsync` computes
+ * the value under `evaluateAsync()`. A definition that changes one of these
+ * does not compute what the library operator computes. The two booleans
+ * are compared as booleans, the values the
+ * boxed definition reports (an absent flag is `false`).
+ */
+export declare function keepsLibraryFlags(operator: object, libraryOperator: object): boolean;
+/** Record that `extension` keeps the library `derivative` and `canonical` of
+ * `libraryOperator` ({@link CALCULUS_EXTENSIONS}). */
+export declare function markCalculusExtension(extension: object, libraryOperator: object): void;
+/** The library operator definition whose calculus `operator` keeps through
+ * `calculus: 'inherit'` (itself or an earlier extension in its chain). */
+export declare function keptCalculusLibrary(operator: object): object | undefined;
+/** True when `operator` is an extension of `libraryOperator` that keeps the
+ * library `derivative`, `canonical` and flags, whatever its `evaluate` and
+ * `compile`: `D`, `Series` and `Integrate` treat it as the library operator. */
+export declare function keepsLibraryCalculus(operator: object, libraryOperator: object): boolean;
+/** Record that `extension` was built from the library operator definition
+ * `libraryOperator` by a chain of extensions ({@link EXTENSION_CHAINS}). */
+export declare function markExtensionChain(extension: object, libraryOperator: object): void;
+/** The library operator definition that `operator` was built from by a chain
+ * of extensions, as recorded by {@link markExtensionChain}. */
+export declare function libraryOfExtension(operator: object): object | undefined;
 /** Record that `extension` extends the library operator definition
  * `libraryOperator` (see {@link shadowsLibraryName}). */
 export declare function markLibraryExtension(extension: object, libraryOperator: object): void;
@@ -25735,12 +25995,14 @@ export declare function innerRun(ce: ComputeEngine, source: Expression, run: rea
  *
  * Only `at` and `iterator` differ — every geometric facet (`count`,
  * `isFinite`, `isEmpty`, `isEnumerable`) counts windows, not characters, and is
- * identical either way. The base handlers build each window as a `List`, so the
- * wrapper unpacks that `List` and rejoins it; the double pass is negligible
- * beside the source walk that produced it. For the same reason the wrapper
- * calls `getParams` a second time (the base handler already called it once):
- * extracting the geometry is a couple of operand reads, while the base `at`
- * just walked `size` elements of the source to build the window.
+ * identical either way. Each window is built as a `List` (`windowCells`,
+ * `windowedAtSteps`), and over a string the `List` is unpacked and rejoined;
+ * the double pass is negligible beside the source walk that produced it.
+ *
+ * On the asynchronous route, a view whose source can apply an operator that
+ * has only an `evaluateAsync` handler gives its windows from the walk and
+ * the read by position of its source (`positionalViewWalks()`, which reads
+ * a size and a step that are literal integers only).
  */
 export declare function stringAwareWindowedCollectionOps(getParams: (collection: Expression) => WindowedParams | undefined): CollectionHandlers;
 /**
@@ -26089,7 +26351,7 @@ export declare function reduceCollection<T>(collection: Expression, fn: (acc: T,
  * function gives every element: `values[i]` is the double of element `i`,
  * `exact[i]` is 1 when the element is an exact integer and 0 when it is a
  * float. `undefined` when the caller must walk the collection itself. The
- * elements are those the walk of the `Map` gives (`mapIteratorImpl`): the
+ * elements are those the walk of the `Map` gives (`mapCells`): the
  * same source walk and the same runner, without the boxing of each element
  * (ROADMAP CE-432). The function declines:
  *
@@ -27532,6 +27794,9 @@ import type { Expression, OperandRole } from '../global-types.js';
 export declare const VALUE_ROLE: OperandRole;
 /** An operand that the operator runs as a statement (a branch, a body). */
 export declare const STATEMENT_ROLE: OperandRole;
+/** An operand that is canonicalized and not evaluated: the `evaluate` handler
+ * of an operator that is not lazy receives it as an expression. */
+export declare const HELD_ROLE: OperandRole;
 /** An operand of a lazy operator that is kept as written. */
 export declare const RAW_ROLE: OperandRole;
 /** An operand of a lazy operator that is kept as written, and where an
@@ -30279,6 +30544,7 @@ import type { EffectHandlerOverrides, EffectHandlers } from './types-effects.js'
 import type { PrecisionWindow } from './types-kernel-evaluation.js';
 import type { DeadlineFrame } from '../common/interruptible.js';
 import type { UnitEnvironment } from './binding-unit.js';
+import { withEpsilRun } from './epsil-run-fields.js';
 /** The registry of a new engine: every capability with a default has its
  * default handler. */
 export declare const DEFAULT_EFFECT_HANDLERS: EffectHandlers;
@@ -30369,7 +30635,7 @@ export declare function runWithEvaluationEffects<T, C>(engine: {
         withOperation<R>(env: UnitEnvironment, fn: () => R): R;
         asProgramStatement<R>(fn: () => R): R;
     };
-}, effects: EffectHandlers, fn: () => T, contextStack?: C[], precisionWindow?: PrecisionWindow): T;
+} & Parameters<typeof withEpsilRun>[0], effects: EffectHandlers, fn: () => T, contextStack?: C[], precisionWindow?: PrecisionWindow): T;
 /**
  * Wrap a generator so that every step of it runs as part of the evaluation
  * that captured `effects` and `contextStack` (see `runWithEvaluationEffects`
@@ -30390,7 +30656,7 @@ export declare function withEvaluationEffects<T, R, N, C>(engine: {
     _evalContextStack: C[];
     _requestedPrecision?: number | undefined;
     _withTransientPrecision?: <Q>(digits: number, fn: () => Q) => Q;
-}, effects: EffectHandlers, gen: Generator<T, R, N>, contextStack?: C[], precisionWindow?: PrecisionWindow): Generator<T, R, N>;
+} & Parameters<typeof withEpsilRun>[0], effects: EffectHandlers, gen: Generator<T, R, N>, contextStack?: C[], precisionWindow?: PrecisionWindow): Generator<T, R, N>;
 import type { BoxedDefinition, BoxedValueDefinition } from './types-definitions.js';
 import type { IComputeEngine as ComputeEngine } from './types-engine.js';
 import type { Expression, ExpressionInput } from './types-expression.js';
@@ -30573,7 +30839,10 @@ export type Hold = 'none' | 'all' | 'first' | 'rest' | 'last' | 'most';
  *   no left operand, read as `MinusPlus(0, …)` (`x = ∓1` and `-+x` are
  *   read as `MinusPlus(0, 1)` and `MinusPlus(0, x)`), or two signs in a row
  *   (`--x`, `x - -y`, `a + -b`, and `a -+ b`, which is read as
- *   `MinusPlus(a, b)`).
+ *   `MinusPlus(a, b)`). With the parse option `plusMinus: 'branches'`, a
+ *   prefix `±` or `∓` is read as the two values (`±1` is `PlusMinus(0, 1)`)
+ *   and is not reported; `a -+ b` is read as the two values of `a ∓ b` and
+ *   is still reported, because the two signs are often a typing error.
  *   `detail: { signs }`, the signs as written with no white space. The span
  *   covers the signs. `a +- b` with no white space is read as
  *   `Measurement(a, b)` and is not reported.
@@ -40070,14 +40339,17 @@ export interface FunctionClause {
      * routes freely replaceable. Consulted only when a later clause would
      * REPLACE this one — see `checkSameUnitClauseRedefinition`. */
     origin?: DeclarationOrigin;
-    /** `true` for the clause of a **hold** function (Epsil `hold f(e) = …`):
-     * the arguments are bound to the parameters as WRITTEN — canonical, bound
-     * in the caller's scope, unevaluated — and evaluate where the body reads
-     * them (call-by-name). This is the user-function spelling of an operator
-     * definition's `lazy` flag: the installed definition is `lazy`, and the
-     * selector applies the literal with `holdArguments`. A hold function is
-     * SINGLE-CLAUSE — a literal-parameter clause admits on evaluated values,
-     * which a hold definition never has — so it always lives in clause storage
+    /** `true` for the clause of a **hold** function (Epsil `hold f(e) = …`,
+     * or `f(hold e, n) = …` that holds only some parameters): the arguments
+     * of the held parameters are bound to the parameters as WRITTEN —
+     * canonical, bound in the caller's scope, unevaluated — and evaluate where
+     * the body reads them (call-by-name). When every parameter is held, this
+     * is the user-function spelling of an operator definition's `lazy` flag:
+     * the installed definition is `lazy`. Otherwise the definition is not
+     * lazy and gives the `held` role to the held operands (`heldPositions()`).
+     * The selector applies the literal with `holdArguments`. A hold function
+     * is SINGLE-CLAUSE — a literal-parameter clause admits on evaluated values,
+     * which a held argument never has — so it always lives in clause storage
      * (never the plain `_lambdaLiteral` representation) and refuses a second
      * clause, hold or not. */
     hold?: boolean;
@@ -40094,15 +40366,22 @@ export interface FunctionClause {
  * ‹literal›, {hold: True, bind: ["i"], commutative: True, description: "…"}]`),
  * decoded. Every field is optional; an absent bag is an ordinary definition.
  *
- * - `hold` — the arguments are bound to the parameters unevaluated
- *   (`FunctionClause.hold`).
+ * - `hold` — `true`: the arguments are bound to the parameters unevaluated
+ *   (`FunctionClause.hold`). A list of parameter NAMES (Epsil
+ *   `f(hold e, n) = …`): only the arguments of these parameters are; each
+ *   other argument is evaluated in the caller before the body runs, and is
+ *   checked against the type of its parameter when the call is
+ *   canonicalized and when it is evaluated, as in a function without
+ *   `hold`. A list that names every parameter is `true`.
  * - `bind` — the NAMES of the parameters that are BOUND VARIABLES: `hold
  *   mySum(body, bind i, n) = Sum(body, i, 1, n)`. Each such parameter must
  *   receive a symbol; at the call the parameter is SUBSTITUTED by that symbol
  *   in the body (so `Sum` re-canonicalizes with the caller's symbol as its
  *   index), and the installed definition is a BINDER (the `bound` role at
  *   each such position), so the call node declares the symbol in its own
- *   scope exactly as `Sum` does. Requires `hold`.
+ *   scope exactly as `Sum` does. Requires `hold`: `true`, or a list of at
+ *   least one name. A `bind` parameter is not evaluated, whether or not the
+ *   list names it.
  * - `commutative` / `associative` / `idempotent` / `involution` — the
  *   algebraic flags of an operator definition, applied by the engine when a
  *   CALL is canonicalized (operand sorting, flattening, `f(f(x))` folds). An
@@ -40114,7 +40393,7 @@ export interface FunctionClause {
  *   `description` (`About`, editor hovers).
  */
 export type ClauseAttributes = {
-    hold?: boolean;
+    hold?: boolean | readonly string[];
     bind?: readonly string[];
     commutative?: boolean;
     associative?: boolean;
@@ -41048,6 +41327,8 @@ import type { BigDecimal } from '../../big-decimal/index.js';
 import { _BoxedExpression } from './abstract-boxed-expression.js';
 import { type SharedEvaluationMemo } from './shared-evaluation-memo.js';
 import type { ComputedEffects } from '../../common/type/effects.js';
+import type { ApplyOptions } from '../function-utils.js';
+import { type ElementSteps } from './element-steps.js';
 /** The callee stamp of a call (`BoxedFunction._calleeStamp`). */
 type CalleeStamp = {
     half: {
@@ -42665,7 +42946,54 @@ export declare class BoxedFunction extends _BoxedExpression implements FunctionI
      * flag of the operator is tested first: it is a field read, and most nodes
      * are not such views. */
     each(): Generator<Expression>;
+    /**
+     * The asynchronous walk of this collection (`walkSteps` of its collection
+     * handlers, see `element-steps.ts`), or `undefined` when it is read with
+     * `each()` on the asynchronous route too. `route` holds the options with
+     * which a callback is applied (`awaitStatements`, the abort signal, the
+     * registry, the context stack and the precision window of the
+     * evaluation).
+     *
+     * Each step runs as a step of `each()` does: in the operation environment
+     * that `each()` opens, and in the activation of the view
+     * (`lazy-view-context.ts`). A callback that awaits resumes on the context
+     * stack of the evaluation with that activation on top. The walk neither
+     * reads nor fills the element memo of the synchronous walk: its elements
+     * can differ from those of the synchronous walk (`AsyncOnly(1)` against
+     * `6`). A view with the `elementMemo` flag keeps its last complete
+     * asynchronous walk in a memo of its own (`validAsyncElementMemo()`,
+     * `asyncElementMemoRecordingWalk()`).
+     *
+     * A collection of the host has no `walkSteps` handler: its walk is the
+     * walk of the iterator that its `asyncIterator` handler returns
+     * (`asyncIteratorSteps()`), or `undefined` when the handler returns
+     * `undefined`.
+     *
+     * @internal
+     */
+    _eachSteps(route: ApplyOptions): ElementSteps | undefined;
     private _eachInReadingContext;
+    /**
+     * The element at the 1-based position `index` on the asynchronous route
+     * (`atSteps` of the collection handlers, see `element-steps.ts`), as a
+     * computation that yields the promise of each callback, or `undefined`
+     * when the element is read with `at()` on that route too: no `atSteps`
+     * handler, or a position that is not a positive integer (a negative
+     * position is converted by `at()`). Each step runs as `at()` runs: in the
+     * operation environment and in the activation of the view. As `at()`,
+     * the element is not known (`undefined`) when a step met a collection
+     * whose elements are not known (`unlessWalkMissedElements()`); the count
+     * of such walks is read around each synchronous step only. The element
+     * memo of the synchronous walk is not read or filled (see `_eachSteps`);
+     * a position that the memo of the last complete asynchronous walk covers
+     * is read from it.
+     *
+     * A collection of the host has no `atSteps` handler: its element is read
+     * with its `atAsync` handler, when it has one.
+     *
+     * @internal
+     */
+    _atSteps(index: number, route: ApplyOptions): Generator<PromiseLike<unknown>, Expression | undefined, unknown> | undefined;
     /** A lazy collection is read in the activation it was made in
      * (`lazy-view-context.ts`); any other node is read where it is read. */
     at(index: number): Expression | undefined;
@@ -43466,6 +43794,25 @@ export type BroadcastSlotPlan = {
  */
 export declare function broadcastableParamSlots(source: BoxedOperatorDefinition | Type | undefined): BroadcastSlotPlan | undefined;
 /**
+ * The positions where an arm of the overload set `arms` declares
+ * `broadcastable<T>` but the set binds the argument whole
+ * (`overloadSetSlots()`), each with the first arm that declares it and the
+ * reason. A call that resolves to that arm would give a list whole to a
+ * handler that takes the elements one at a time, so
+ * `ce.declare(…, { extend: true })` refuses an `addSignature` that makes
+ * such a position. Empty when every declared position maps.
+ *
+ * The positions are read up to `through` at least: the last position read
+ * stands for every later one (the variadic parameters). Two sets compared
+ * position by position are read up to the same `through`.
+ * @internal
+ */
+export declare function unmappedBroadcastPositions(arms: ReadonlyArray<Type>, through?: number): Array<{
+    position: number;
+    arm: Type;
+    reason: 'whole' | 'cells' | 'result' | 'not-a-signature';
+}>;
+/**
  * The per-element application of a declared-`broadcastable<T>` map: the
  * expression to evaluate for one row.
  *
@@ -43566,6 +43913,104 @@ export declare function isViewOverHeldEagerSource(x: Expression, depth?: number,
  * operand evaluation.
  */
 export declare function operandOptions(options: Partial<EvaluateOptions> | undefined): Partial<EvaluateOptions> | undefined;
+/**
+ * The final result of an asynchronous evaluation that was asked with no
+ * `materialization` option (choice T1 (b) of
+ * `docs/plans/2026-10-31-ce111-4-async-lazy-iterator.md`, section 7). A
+ * lazy view that applies a callback when it is read, or a view over one
+ * (`readsCallbackView()`), with at most `MAX_SIZE_EAGER_COLLECTION`
+ * elements by its count bound (`countBound()`), is materialized: its
+ * elements are computed on the asynchronous route, and awaited. A view
+ * whose tree applies an operator that has only an `evaluateAsync` handler
+ * is materialized only when it gives an asynchronous walk
+ * (`finalResultSteps()`). A later
+ * synchronous read of the view (`toString()`, `.json`) cannot await, and
+ * would show the synchronous elements (`AsyncOnly(1)` where the awaited
+ * element is `6`). The same holds for such a view that is an element of a
+ * container literal result (`Tuple(Map(AsyncOnly, [1, 2]), 3)` is
+ * `([6, 7], 3)`), and for such a view that is an element of the list made
+ * here (a row of a `Tabulate` of rank 2).
+ *
+ * This applies to the final result only, not to an operand: the operand of
+ * `Take(Map(f, Range(1, 100)), 1)` is not materialized, and `f` is applied
+ * once. Each element is evaluated with the options of the evaluation, with
+ * no `materialization` option.
+ *
+ * It is run by the `evaluateAsync()` call that starts the evaluation:
+ * `BoxedFunction.evaluateAsync()`, and `BoxedSymbol.evaluateAsync()` for
+ * the value of a symbol.
+ */
+export declare function materializeFinalResultAsync(result: Expression, options: Partial<EvaluateOptions>): Promise<Expression>;
+/**
+ * Whether the view `x` computes its elements with each operator that has
+ * only an `evaluateAsync` handler awaited: `x` gives an asynchronous walk
+ * (`givesAsyncWalk()`), and so does each lazy operand of `x` that applies
+ * such an operator (`appliesAsyncOnlyOperator()`), down to that operator.
+ * The walk of a view reads a source with no walk of its own (a `Map`
+ * that gives a set) with its synchronous iterator: `Map(s ↦ s, …)` over
+ * such a source would list `"AsyncOnly(1)"`. A source that is a symbol is
+ * read with the walk of its value when that value is a lazy view
+ * (`eachSteps()`, `lazyCollectionValue()`); any other symbol source that
+ * applies such an operator (a symbol with collection handlers of its own)
+ * is read with its synchronous iterator.
+ */
+export declare function awaitsAsyncOnlyOperators(x: Expression): boolean;
+/**
+ * Whether the view of kind P `x` (`POSITIONAL_VIEWS`) gives an asynchronous
+ * walk, and its element at a position on that route: the test of its
+ * `walkSteps` and `atSteps` handlers (`library/collections.ts`), which
+ * `givesAsyncWalk()` reads too. The view must apply an operator that has
+ * only an `evaluateAsync` handler (`appliesAsyncOnlyOperator()`): any other
+ * view has the same elements on both routes.
+ *
+ * The walk of such a view reads the count, the emptiness and the
+ * finiteness of its sources, as its synchronous iterator does. When one of
+ * these facets applies such an operator (`facetsApplyAsyncOnlyOperator()`,
+ * a `Filter` source), it would apply it synchronously: then only a view
+ * that reads its sources in order, with no facet, gives a walk (a `Take` or
+ * a `Drop` of a count that is a literal, a `Join` that does not deduplicate
+ * or merge keys). A view whose source is listed first
+ * (`viewCanListSource()`, a `Reverse` of a source with no count) gives none,
+ * and neither does a `Join` that deduplicates or merges keys, or a view
+ * whose source has a count that is not a `number` (`Reverse` of more than
+ * 2^53 elements reads it with `atBigint`).
+ */
+export declare function positionalViewWalks(x: Expression): boolean;
+/**
+ * The asynchronous walk of `expr` with the options of an asynchronous
+ * evaluation `route` (`BoxedFunction._eachSteps()`), or its synchronous
+ * `each()` when it has none or `route` is `undefined`. A reader that walks a
+ * source as a step of its own walk reads it with this
+ * (`element-steps.ts`).
+ */
+export declare function eachSteps(expr: Expression, route: ApplyOptions | undefined): ElementSteps;
+/**
+ * `expr` when it is a function expression, or the value of the symbol
+ * `expr` when that value is a lazy collection that the symbol reads with
+ * `each()` and `at()` (`BoxedSymbol._lazyCollectionValue()`): a reader
+ * reads that value with its asynchronous walk (section 3 of
+ * `docs/plans/2026-10-31-ce111-4-async-lazy-iterator.md`). `undefined`
+ * otherwise.
+ */
+export declare function lazyCollectionValue(expr: Expression): Expression | undefined;
+/**
+ * The element of `expr` at the position `index`, as a step of a walk that
+ * reads it: `const x = yield* atSteps(expr, index, route)`. On the
+ * asynchronous route (`route` given), a view with an `atSteps` handler
+ * yields the promise of each callback (`BoxedFunction._atSteps()`); any
+ * other read is `expr.at(index)`.
+ */
+export declare function atSteps(expr: Expression, index: number, route: ApplyOptions | undefined): Generator<PromiseLike<unknown>, Expression | undefined, unknown>;
+/**
+ * Whether the emptiness or the count of the view `x` can apply a callback
+ * that applies an operator with only an `evaluateAsync` handler
+ * (`appliesAsyncOnlyOperator()`): `x`, or a source of `x`, is a view that
+ * applies its callback to answer these facets (`CALLBACK_FACET_VIEWS`).
+ * The callback of a `Map` and the generator of a `Tabulate` are not read by
+ * these facets: the count of `Map(AsyncOnly, [1, 2])` is the count of its
+ * source.
+ */
+export declare function facetsApplyAsyncOnlyOperator(x: Expression): boolean;
 export {};
 import type { EvaluateHandlerOptions, Expression } from '../global-types.js';
 /**
@@ -45672,9 +46117,8 @@ export interface InferredLiteralEffects {
 /**
  * Raised when a definition's EXPLICIT effect annotation is violated by the
  * inference over its body (`inferred ⊄ declared`). The definition is not
- * installed; the `Assign` / `Declare` operator routes turn this into an
- * `incompatible-type` error value, the same channel as the call-boundary
- * check.
+ * installed; the `Assign` / `Declare` operator routes turn this into an error
+ * value ({@link effectContractErrorValue}).
  */
 export declare class EffectContractError extends Error {
     readonly symbol: string;
@@ -45692,7 +46136,9 @@ export declare class EffectContractError extends Error {
      * author-stated contract: a bare-slot definition whose body proved a
      * world mutation. Escaping writes are opt-in — the `scope` effect must
      * be declared (`docs/EFFECTS-MODEL.md`, "Scope is opt-in"; ruled
-     * 2026-08-15). Changes only the rendering, not the channel. */
+     * 2026-08-15). Changes the rendering of the throw, and the error code
+     * of the value on the operator routes (`scope-not-declared`, see
+     * {@link effectContractErrorValue}). */
     readonly scopeDefault?: boolean | undefined;
     /** Identifies the class by STRING, not `instanceof`: a plugin bundle
      * re-bundles the engine, so a cross-bundle `instanceof` check fails (see the
@@ -45711,18 +46157,24 @@ export declare class EffectContractError extends Error {
      * author-stated contract: a bare-slot definition whose body proved a
      * world mutation. Escaping writes are opt-in — the `scope` effect must
      * be declared (`docs/EFFECTS-MODEL.md`, "Scope is opt-in"; ruled
-     * 2026-08-15). Changes only the rendering, not the channel. */
+     * 2026-08-15). Changes the rendering of the throw, and the error code
+     * of the value on the operator routes (`scope-not-declared`, see
+     * {@link effectContractErrorValue}). */
     scopeDefault?: boolean | undefined);
 }
 /** True when `e` is an {@link EffectContractError}, checked by name so the
  * test survives a host/plugin bundle boundary. */
 export declare function isEffectContractError(e: unknown): e is EffectContractError;
 /**
- * The `incompatible-type` error VALUE a violated definition-annotation
- * contract yields on the `Assign` / `Declare` operator routes — the same shape
+ * The error VALUE a violated definition-annotation contract yields on the
+ * `Assign` / `Declare` operator routes: `incompatible-type`, the same shape
  * and channel as the call-boundary type check
- * (`createTypeErrorExpression`). The JS `ce.assign` / `ce.declare` API keeps
- * the throw, matching every other registration-time conflict.
+ * (`createTypeErrorExpression`). A definition with no effect annotation whose
+ * body writes outside it (`scopeDefault`) yields
+ * `["ErrorCode", "'scope-not-declared'", "'f'"]` instead, with the name of
+ * the function as the payload. The JS `ce.assign` /
+ * `ce.declare` API keeps the throw, matching every other registration-time
+ * conflict.
  */
 export declare function effectContractErrorValue(ce: ComputeEngine, e: EffectContractError): Expression;
 /** The effect set spelled for a diagnostic; the empty set has no spelling. */
@@ -46270,13 +46722,46 @@ type CompileFn = (expr: Expression) => {
 /** @internal */
 export declare function _setCompile(fn: CompileFn): void;
 /**
+ * A domain of the free variables in which `stochasticEqual()` samples: each
+ * variable is non-negative, a variable in `integers` gets integer values, and
+ * a point is used only when `accept` is `true` for it.
+ */
+type SampleDomain = {
+    integers: ReadonlySet<string>;
+    accept: (vars: Record<string, number>) => boolean;
+};
+/**
  * Stochastic equality check: evaluate both expressions at random sample points
  * and compare results (both real and imaginary parts). Returns `true` if they
  * agree at all informative points, `false` if they disagree, or `undefined`
  * if no informative points were found or a disagreement could not be
  * confirmed at engine precision.
+ *
+ * With a `domain`, the sample points are the absolute values of the usual
+ * points, a point that `domain` does not accept is skipped, and `true` needs
+ * at least `MIN_DOMAIN_POINTS` informative points.
  */
-export declare function stochasticEqual(a: Expression, b: Expression): boolean | undefined;
+export declare function stochasticEqual(a: Expression, b: Expression, domain?: SampleDomain): boolean | undefined;
+/**
+ * `stochasticEqual()` in the domain of the free variables of `a` and `b`
+ * that their types and the assumptions `facts` give, when each variable is
+ * known to be non-negative (`x > 0`, `real<0..>`). Otherwise, and when a
+ * free variable is not a symbol of the trees, `undefined`.
+ *
+ * A point is used only when its value of each variable is in the type of
+ * each symbol of that name (see `sampledDifference()`), and when each fact
+ * that names a free variable evaluates to `True` at the point. A fact that
+ * names another variable (`x > y`, with `y` not free in `a` or `b`) is
+ * never `True` at a point, so it leaves no point.
+ *
+ * The domain is used only when it is non-negative, because the sample
+ * points are then the absolute values of the usual points: a domain with a
+ * small negative part (`x > -0.4`) would get no point there. The random
+ * points are in [0, 1000]: a domain that holds few of them (`real<0..2>`,
+ * `0 < x < 1`, `x > 2000`) accepts too few points for a `true`
+ * (`MIN_DOMAIN_POINTS`), and its pairs stay `undefined`.
+ */
+export declare function stochasticEqualInDomain(a: Expression, b: Expression, facts: Iterable<Expression>): boolean | undefined;
 /**
  * A point of the free variables of `a` and `b` at which the two expressions
  * have finite values that differ, or `undefined` when no sample point shows
@@ -46825,6 +47310,10 @@ export declare function readsOtherBindings(ce: Expression['engine'], fn: Express
  *   was answered with a value that is not final (`cachedValue()`,
  *   `cache.ts`). This count can also go down: the outermost computation of
  *   a cell takes back the answers that only it received.
+ * - `derivativeBudget`: a differentiation declined because of the budget of
+ *   nodes of a span (`ce.withDerivativeBudget`, `symbolic/derivative.ts`).
+ *   The same differentiation closes outside the span, or in a span with
+ *   more nodes left, and no key records the budget.
  *
  * A cache begins a guard before its computation and asks the guard at the
  * end whether it may store the value:
@@ -46853,7 +47342,7 @@ export declare function readsOtherBindings(ce: Expression['engine'], fn: Express
  * import it with no dependency cycle.
  */
 /** The name of each count that a store guard compares. */
-export type StoreGuardCount = 'host' | 'cycle' | 'sequenceStop' | 'reentrantSignature' | 'incompleteWalk' | 'iterationLimit' | 'lazyValueProvisional' | 'cellProvisional';
+export type StoreGuardCount = 'host' | 'cycle' | 'sequenceStop' | 'reentrantSignature' | 'incompleteWalk' | 'iterationLimit' | 'lazyValueProvisional' | 'cellProvisional' | 'derivativeBudget';
 /**
  * The counts of the events that stop a store, other than the iteration
  * limit. The module that owns an event changes its count here; any other
@@ -46867,6 +47356,7 @@ export declare const failClosedCounts: {
     incompleteWalk: number;
     lazyValueProvisional: number;
     cellProvisional: number;
+    derivativeBudget: number;
 };
 /** The counts when a computation began, compared at its end. */
 export declare class StoreGuard {
@@ -46878,6 +47368,7 @@ export declare class StoreGuard {
     private readonly iterationLimit;
     private readonly lazyValueProvisional;
     private readonly cellProvisional;
+    private readonly derivativeBudget;
     /** True when no count changed since the guard began. */
     allowsStore(): boolean;
     /** True when the count `kind` changed since the guard began. */
@@ -48590,6 +49081,11 @@ export declare function rootsAsEquations(ce: ComputeEngine, x: string, roots: Re
 export declare function temporaryUnknownName(expr: Expression, x: string, names?: ReadonlyArray<string>): string | undefined;
 export declare const UNIVARIATE_ROOTS: Rule[];
 /**
+ * Whether the host added root templates to `ce.solveRules`
+ * (`hostSolveRules()`).
+ */
+export declare function hasHostSolveRules(ce: ComputeEngine): boolean;
+/**
  * `expr` with each power whose base contains the unknown `x` and whose
  * exponent is an integer-valued float (`x^{2.0}`, `(x + 1)^{-3.0}`) written
  * with the exact integer exponent (`x^2`, `(x + 1)^{-3}`). Returns `null`
@@ -48616,8 +49112,11 @@ export declare function withExactIntegerExponents(expr: Expression, x: string, m
  * the integer roots only, and `Solve(2x = 1, x)` was `[]`, which states that
  * there is no solution. A type inferred from the uses of a symbol with no
  * value (`n` in `k(n)`) is kept.
+ *
+ * With `withFacts` false, the type does not hold the assumptions about `x`
+ * (`assume(x > 0)` does not give `real<0<..>`).
  */
-export declare function unknownType(ce: ComputeEngine, x: string): Expression['type'];
+export declare function unknownType(ce: ComputeEngine, x: string, withFacts?: boolean): Expression['type'];
 /**
  * A condition on the parameters of `root` that holds exactly where `root` is
  * real, or `undefined` when no such condition is found. The root must be
@@ -49249,15 +49748,19 @@ export declare function exponentialRootFamilies(ce: ComputeEngine, equation: Exp
     roots: Expression[];
 } | undefined;
 /**
- * Drop roots that a stored assumption definitely rules out.
+ * The roots of `roots` that satisfy the assumptions in effect on `unknown`,
+ * or `undefined` when this is not decided: there is then no answer.
  *
  * For each assumption in the current context whose ONLY free symbol is
  * `unknown` and whose operator is a filterable constraint (inequality,
- * disequality, or set membership), substitute each root and evaluate; a root is
- * dropped ONLY on a definite `False`. `True` and undecidable (anything that does
- * not reduce to `False`) keep the root — the same conservative Kleene posture as
- * `keepInDomain`/`validateRoots`, so an undecidable bound (e.g. a symbolic root
- * whose sign the engine cannot settle) never silently loses a valid solution.
+ * disequality, or set membership), each root is substituted and the
+ * assumption is evaluated. A root at which an assumption is `False` is
+ * removed. A root at which each assumption is `True` is kept. When an
+ * assumption is not decided at a root that no assumption removes, the result
+ * is `undefined`: the root is not kept, because it can be outside the
+ * assumption (`x > 0` and the root `-√a` of `x² = a`), and it is not removed,
+ * because it can be a solution (`x > 0` and the root `√a`). This is the
+ * posture of `polynomialRootsInDomain()` for a guarded root.
  *
  * Assumptions mentioning any other free symbol are skipped: substituting the
  * root would leave them symbolic (undecidable), so they can never decide a drop.
@@ -49266,7 +49769,51 @@ export declare function exponentialRootFamilies(ce: ComputeEngine, equation: Exp
  * assumptions are lexically scoped (`pushScope`/`popScope`), a popped assumption
  * is simply not seen here — no explicit teardown is needed.
  */
-export declare function filterRootsByAssumptions(ce: ComputeEngine, roots: ReadonlyArray<Expression>, unknown: string): ReadonlyArray<Expression>;
+export declare function filterRootsByAssumptions(ce: ComputeEngine, roots: ReadonlyArray<Expression>, unknown: string): ReadonlyArray<Expression> | undefined;
+/**
+ * The roots `roots` of `equation` in `unknown` that satisfy the assumptions
+ * in effect on `unknown` (`filterRootsByAssumptions()`), or `undefined` when
+ * there is no answer.
+ *
+ * When the unknown is in a trig function of the equation (`trigTerms()`),
+ * also in a factor of a product, a root can stand for its family of roots
+ * (`withoutPeriodicDuplicates()`). An assumption that removes a root does
+ * not remove the members of its family for which the assumption holds:
+ * `x > 0` removes the root `0` of `cos(x) = 1`, and its family holds `2π`.
+ * The result is then `undefined`, unless each family of `roots` still has a
+ * kept root: `x > 0` removes `-π/2` of `sin(x) = -1` and keeps `3π/2`, of
+ * the same family. The families are counted with
+ * `withoutPeriodicDuplicates()`, which keeps one root of each family: as
+ * the kept roots are a part of `roots`, an equal count means that no family
+ * is lost. When the equation is not periodic (`(x - 5)(cos(x) - 1) = 0`),
+ * `withoutPeriodicDuplicates()` keeps each root, and a removed root gives
+ * `undefined`.
+ */
+export declare function filterPeriodicRootsByAssumptions(ce: ComputeEngine, equation: Expression, unknown: string, roots: ReadonlyArray<Expression>): ReadonlyArray<Expression> | undefined;
+/**
+ * The roots of the polynomial equation `equation` for the unknown `x`
+ * declared `real`, the same roots as for `x ∈ RealNumbers`
+ * (`polynomialRootsInDomain()`): a root whose realness depends on a
+ * parameter is kept with the condition on the parameter that holds where
+ * the root is real. `x² + a·x + b = 0` gives `If(0 ≤ a² − 4b, (−a ± √(a² −
+ * 4b))/2)`, and `x² = a` gives `If(0 ≤ a, ±√a)`.
+ *
+ * The root finder removes such a root for an unknown declared real, because
+ * its type does not show that it is real (`filterRootsByType()`), and the
+ * list is then not an answer. Here the polynomial is solved for an unknown
+ * of type `number`, which gives all its roots, and each root is decided as
+ * over `RealNumbers`.
+ *
+ * The result is `undefined` when this does not apply or does not decide: the
+ * type of `x` is not exactly `real` (`integer`, `real<0..1>`, or a type
+ * narrowed by an assumption), `equation` is not a polynomial in `x`, the
+ * list of its roots is not complete (`partialRootListReason()`), or a root
+ * has no such condition (`polynomialRootsInDomain()`). It is also
+ * `undefined` when the host added root templates to `ce.solveRules`
+ * (`hasHostSolveRules()`): the second solve would run their conditions and
+ * replacements again, and a host callback runs once for each solve.
+ */
+export declare function guardedRealPolynomialRoots(ce: ComputeEngine, equation: Expression, x: string, condition: Expression | undefined, hasSideConditions: boolean): Expression[] | undefined;
 import type { Expression } from '../global-types.js';
 /**
  * Three-valued primality test: `true` prime, `false` provably not prime,
@@ -50128,6 +50675,7 @@ export declare function holdsDoubles(list: Expression): boolean;
 import { type DeadlineFrame } from '../../common/interruptible.js';
 import type { UnitEnvironment } from '../binding-unit.js';
 import type { PrecisionWindow } from '../types-kernel-evaluation.js';
+import { captureEpsilRun, type EpsilRunFields } from '../epsil-run-fields.js';
 /**
  * The precision window in force on `engine` when an asynchronous evaluation
  * starts without one in its options: the working precision when the engine
@@ -50183,6 +50731,18 @@ export type AsyncEvaluation = {
      * evaluations nested in it then write in the environment of the program
      * (rule 10). */
     programStatement?: boolean;
+    /**
+     * The state of the Epsil run in which the evaluation started
+     * (`epsil-run-fields.ts`), captured when it starts, or `undefined` when
+     * it started outside a run. Each synchronous part of the evaluation puts
+     * it in place (`runWithEvaluationEffects()`), and puts back the state
+     * outside when it ends: while the run waits for the evaluation, other
+     * work on the engine does not see the fields of the run. One object,
+     * shared by the evaluations nested in this one, so that a change that a
+     * part makes (the declaration-route marker of a statement) is seen by
+     * the next part.
+     */
+    epsilRun?: EpsilRunFields;
 };
 /**
  * The frame in force when the frame `inner` is put in place while the
@@ -50231,7 +50791,7 @@ export declare function beginAsyncEvaluation<T>(engine: {
     _evalContextStack: T[];
     _evaluationDepth: number;
     _deadlineFrame?: DeadlineFrame | undefined;
-}, stack: T[] | undefined): {
+} & Parameters<typeof captureEpsilRun>[0], stack: T[] | undefined): {
     stack: T[];
     evaluation: AsyncEvaluation;
 };
@@ -51626,8 +52186,13 @@ export declare function pointComponentRefuted(op: Expression, param: Type): bool
  * evaluated. The evaluation reads the list then. The answer is `false` for
  * a list whose refused shape no element shows (three elements at
  * `vector<integer^2>`): the types decide that case.
+ *
+ * `shapeType` is the type whose shape an arm must overlap, when `op` holds
+ * only some elements of the argument (`argumentListElementVerdict()`): three
+ * elements of a view of 200 elements are judged at
+ * `vector<real^200> | list<integer>` with the type of the view.
  */
-export declare function listElementRefuted(op: Expression, param: Type): boolean;
+export declare function listElementRefuted(op: Expression, param: Type, shapeType?: Type): boolean;
 /**
  * Whether `op` is a `List` that an arm of the parameter type `param` with an
  * element type holds by its elements: each element is valid, the element
@@ -51748,6 +52313,18 @@ admits?: (op: Expression, index: number) => boolean): Expression | undefined;
  */
 export declare function checkOperandType(ce: ComputeEngine, arg: Expression | undefined | null, type: Type): Expression;
 export declare function checkType(ce: ComputeEngine, arg: Expression | undefined | null, type: Type | undefined): Expression;
+/**
+ * `checkType()` for an argument of a call whose arguments the signature
+ * check of a function (`validateArguments`) does not see: a call of a
+ * protocol member. At a parameter with a function type, the argument is
+ * checked as `validateArguments` checks it: first its arity
+ * (`arrowSlotArityRejection`, worded with `operatorName`), then its
+ * compatibility with the parameter type (`arrowSlotAdmission`). So a
+ * function literal with no parameter type, `(t) => t + 1`, and a library
+ * function, `cos`, are admitted at `(real) -> real`, as at the same
+ * parameter of a function.
+ */
+export declare function checkArgumentType(ce: ComputeEngine, arg: Expression, type: Type, operatorName: string): Expression;
 /**
  * Does `param` expect a CHARACTER and refuse a string?
  *
@@ -51910,8 +52487,19 @@ export interface ValidateArgumentsInternals {
      * for a function that holds its arguments, whose argument is not
      * evaluated, so that a read would evaluate it. When a call is boxed, the
      * source of a view is not evaluated yet, so the view is not read. A trial
-     * of an overload arm receives the answer of the call it is a trial for. */
+     * of an overload arm receives the answer of the call it is a trial for.
+     * Longer views are read in part (`argumentListElementVerdict`). */
     lazyListElementCheck?: boolean;
+    /** Whether the check of `lazyListElementCheck` also reads a view that
+     * computes its elements (`Map`, `Filter`, `readsByComputing`) of at most
+     * `MAX_SIZE_EAGER_COLLECTION` source elements, and passes the `List` of
+     * its elements in place of the view (`argumentListElementVerdict`). The
+     * application of a function literal sets it (`makeLambda()`,
+     * `function-utils.ts`): `true` when it holds no argument, and a function
+     * of the position of the argument when it holds some: the read of a held
+     * argument would compute it, and the `List` would replace the expression
+     * that the body holds. */
+    readsComputedViews?: boolean | ((index: number) => boolean);
     /** The arguments are those of the application of a function literal to
      * all its arguments (`makeLambda()`, `function-utils.ts`), after the
      * application mapped any list argument (`applyLiteralMaps`). A free name
@@ -52383,6 +52971,19 @@ export declare function arrayJson(arr: Expression & ArrayInterface, hook?: Refer
 export {};
 import type { BoxedSubstitution, ExpressionInput, PatternMatchOptions, Expression } from '../global-types.js';
 /**
+ * The options of `match()` that only the engine sets.
+ *
+ * `calculus`: a pattern head that is a library name also admits a call of an
+ * extension made with `calculus: 'inherit'` (`headAdmits()`). The rule scan
+ * of `Integrate` sets it: its tables are keyed on the operator name, and such
+ * an extension is the operator they describe. A nested match (a rule
+ * condition, the boxing of a replacement) has options of its own and does not
+ * read it.
+ */
+export type InternalMatchOptions = PatternMatchOptions & {
+    calculus?: boolean;
+};
+/**
  * The function attempts to match a subject expression to a
  * [pattern](/compute-engine/guides/patterns-and-rules/).
  *
@@ -52441,7 +53042,7 @@ import type { BoxedSubstitution, ExpressionInput, PatternMatchOptions, Expressio
  * -->
  *
  */
-export declare function match(subject: Expression, pattern: string | ExpressionInput, options?: PatternMatchOptions): BoxedSubstitution | null;
+export declare function match(subject: Expression, pattern: string | ExpressionInput, options?: InternalMatchOptions): BoxedSubstitution | null;
 import type { Expression, BoxedDefinition, BoxedOperatorDefinition, BoxedValueDefinition } from '../global-types.js';
 import { type StoreGuard } from './store-guard.js';
 /**
@@ -52739,6 +53340,70 @@ export declare function elementMemoFillTo(expr: Expression, n: number, makeStrea
  * moved, more than `ELEMENT_MEMO_CAP` elements).
  */
 export declare function elementMemoCanKeep(expr: Expression): boolean;
+/** The elements of the complete asynchronous walk of `expr` that the memo
+ * keeps, when the entry is still valid (`validAsyncEntryOf()`), or
+ * `undefined`. The object stamps of the entry are handed to the enclosing
+ * collectors, as `validElementMemo()` does: call it in the step of the
+ * reader that is served, not when its walk is made (an outer view makes
+ * the walks of its sources before a collector of its own walk is open). */
+export declare function validAsyncElementMemo(expr: Expression): ReadonlyArray<Expression> | undefined;
+/** The number of elements of the valid asynchronous memo entry of `expr`
+ * (`validAsyncEntryOf()`), or `undefined`. It hands no object stamps to the
+ * enclosing collectors: a caller decides with it to serve a walk, and the
+ * walk calls `validAsyncElementMemo()` at its first step. */
+export declare function asyncElementMemoCount(expr: Expression): number | undefined;
+/** TEST-ONLY: set the number of elements above which the asynchronous memo
+ * keeps no walk, or restore `ELEMENT_MEMO_CAP` with `undefined`. */
+export declare function _setAsyncElementMemoCapForTest(cap: number | undefined): void;
+/**
+ * The asynchronous walk `walk` of `expr`, recorded: when it ends, its
+ * elements are kept in the asynchronous memo (`validAsyncElementMemo()`).
+ * Returns `walk` itself when the memo cannot follow every dependency of the
+ * instance (`snapshotDeps()`). The caller makes it when the instance has
+ * the `elementMemo` flag and no valid entry, in the context of the view (the
+ * dependencies are resolved there, as at the commit and at a serve), and
+ * runs each call of its `next()`, `throw()` and `return()` in that context,
+ * as it runs the steps of `walk`. `baseline` is the store guard that the caller began
+ * before it made `walk` (`elementMemoWalkBaseline()`).
+ *
+ * The synchronous memo records a walk with a collector of object reads and
+ * a store guard (`recordingStream()`), and treats a change made inside a
+ * pull as the walk's own. Neither works across an `await`: a collector or a
+ * guard open across a suspension sees the reads and the events of another
+ * evaluation, and a write by another evaluation looks like the walk's own.
+ * So the collector and the store guard are open around each synchronous
+ * step only (from a resumption of the walk to its next `yield`), and the
+ * walk samples, when it suspends, the semantic and the world versions, the
+ * write version of each dependency, `objectReadCount()` and the counts of
+ * the store guard (the count of uncached host calls among them). A walk in
+ * which any of these moved while it was suspended is not kept. The `any`
+ * version is not sampled: the application of a callback that awaits ends
+ * while the walk is suspended, and the pop of its scope advances it. The
+ * work that a callback does after its own first `await` runs while the
+ * walk is suspended, so a callback that writes a dependency, reads an
+ * object field or runs host code that states no purity there also prevents
+ * the store: no entry is always safe.
+ *
+ * An engine that has made a mutable object (`engineHasObjects()`) keeps no
+ * asynchronous walk. The suspended part of a callback can read a field of
+ * an object that the dependencies of the view do not reach (an object
+ * returned by host code that states its purity), or be served by a memo
+ * whose object stamps then go to no collector, and such a read is not
+ * always seen by the samples above: with `Who` a pure host function that
+ * returns the object `p`, `v = Map(u ↦ AsyncPure(u + Who(u).age), [1, 2])`
+ * and `w = Map(x ↦ x + AsyncPure(x), v)`, the walk of `w` was kept with no
+ * stamp of `p`, and served after a store to `p.age`.
+ *
+ * The other rules of a commit are those of `commitRecordedWalk()`: no
+ * element that holds a mutable object, at most `ELEMENT_MEMO_CAP` elements,
+ * no store inside a transient precision window or a type computation
+ * (`memoSuspended()`), the lexical scope of the reader unchanged between the
+ * steps, each dependency resolved at the end to the binding it resolved to
+ * when the walk was made (`sameResolutions()`), and the first complete walk
+ * of an impure instance is its draw set (`docs/RANDOMNESS-MODEL.md`, "One
+ * instance, one draw set").
+ */
+export declare function asyncElementMemoRecordingWalk(expr: Expression, walk: Iterator<Expression | PromiseLike<unknown>, undefined, unknown>, baseline?: ElementMemoWalkBaseline): Iterator<Expression | PromiseLike<unknown>, undefined, unknown>;
 /** TEST-ONLY: drop an instance's element memo, so a test of a layer BELOW
  * the memo (e.g. the map-auto-compile cache) can force a re-walk. */
 export declare function _clearElementMemoForTest(expr: Expression): void;
@@ -53563,9 +54228,11 @@ import { type DeclaredBinders } from './binding-sites.js';
 /**
  * The names bound BY THIS NODE (not by its descendants).
  *
- * Two sources: a scoped expression (`Block`, `Sum`, `Comprehension`, …) owns a
- * `localScope` whose bindings are its bound variables, and a `Function`
- * literal binds its parameter list.
+ * Three sources: a scoped expression (`Block`, `Sum`, `Comprehension`, …) owns
+ * a `localScope` whose bindings are its bound variables, a `Function` literal
+ * binds its parameter list, and a `MatchCase` binds the captures of its
+ * pattern (`matchCaseCaptureNames()`, `binding-sites.ts`) in its guard and
+ * its body.
  *
  * Lives in its own module because both the traversal in `utils.ts`
  * (`collectBinderNames`, for capture-avoiding substitution) and the equality
@@ -54112,6 +54779,83 @@ import type { IComputeEngine as ComputeEngine, Expression } from '../global-type
  * Fateman-power-7-scale coefficient growth).
  */
 export declare function multivariateGCD(ce: ComputeEngine, a: Expression, b: Expression, vars: string[]): Expression | null;
+import type { BoxedDefinition, Expression, IComputeEngine as ComputeEngine } from '../global-types.js';
+import type { Type } from '../../common/type/types.js';
+/** The narrowed type of a read of the binding `def`, when it is read in an arm
+ * that narrows it. */
+export declare function narrowedTypeOf(def: BoxedDefinition): Type | undefined;
+/** A narrowing for one arm: the binding and its type in the arm. */
+export type ArmNarrowing = {
+    def: BoxedDefinition;
+    type: Type;
+};
+/** Run `f` (the canonicalization of an arm) with the narrowing `n`. The arm
+ * is canonicalized with a canonical-read memo of its own
+ * (`withSeparateCanonicalReads()`): the memo is keyed by the lexical scope
+ * only, so a raw node shared between the arms, or between an arm and the
+ * code after the `If`, would otherwise take the narrowed form outside the
+ * arm. */
+export declare function withNarrowing<T>(n: ArmNarrowing | undefined, f: () => T): T;
+/**
+ * The narrowings that the canonical condition `cond` of an `If` gives its
+ * then arm and its else arm. Empty when `cond` is not a type test of a
+ * parameter that can be narrowed.
+ */
+export declare function typeTestNarrowings(ce: ComputeEngine, cond: Expression): {
+    then?: ArmNarrowing;
+    else?: ArmNarrowing;
+};
+/**
+ * The canonical forms of the operands `ops` of a short-circuit `And` (`arm`
+ * `then`) or `Or` (`arm` `else`), left to right (CE-2632). An operand is
+ * evaluated only when each operand before it was true (`And`) or false
+ * (`Or`), so it is canonicalized with the narrowing that a type test before
+ * it gives that arm: in `v is dictionary && shape(1, v)`, `v` is a
+ * `dictionary` in the call. A raw nested operand of the same operator is
+ * spliced first (`And(And(a, b), c)` is `And(a, b, c)`, as `flatten()` makes
+ * it), so that a test in it narrows the operands after it.
+ */
+export declare function canonicalOperandsAfterTests(ce: ComputeEngine, operands: ReadonlyArray<Expression>, arm: 'then' | 'else'): Expression[];
+/** The narrowing of the body of the case at index `index` of the canonical
+ * `Match` operands `ops`, if any. The
+ * body is canonicalized when the case runs, in the scope of the `Match`
+ * (`match-dispatch.ts`), where the name of the subject has the binding of the
+ * call frame, not the one of the canonical pass: the binding is found by
+ * name. */
+export declare function matchCaseNarrowing(ce: ComputeEngine, ops: ReadonlyArray<Expression>, index: number): ArmNarrowing | undefined;
+/**
+ * Record the narrowing of the body of each case of the canonical `Match`
+ * operands `ops` (CE-2632), when the subject is a symbol that a type test
+ * can narrow (`typeTestNarrowings()`).
+ *
+ * A case whose pattern is a single wildcard (`_` or `_x`) with the guard
+ * `MatchesType(x, T)` or `MatchesType(v, T)`, where `x` is its capture and
+ * `v` the subject (the Epsil cases `x: T => …` and `_ if v is T => …`),
+ * narrows `v` in its body as the then arm of `if v is T` does. When it does
+ * not match, the later cases see the narrowing of the else arm, as in a chain
+ * of `else if`. A case with another pattern or guard narrows nothing, and
+ * leaves the narrowing of the cases before it to its body and the later
+ * cases.
+ */
+export declare function noteMatchCaseNarrowings(ce: ComputeEngine, ops: ReadonlyArray<Expression>): void;
+/**
+ * The names that the raw expression `body` assigns, declares or binds as the
+ * index of a binder, at any depth, also in a nested function literal. A
+ * parameter with such a name is not narrowed (`typeTestNarrowings()`): its
+ * value in an arm can differ from the value that the test read.
+ */
+export declare function assignedNamesOf(body: Expression, into?: Set<string>): Set<string>;
+/**
+ * The locals of a block, with the raw statements `statements`, that a type
+ * test can narrow: each name of `names` that the statements declare once and
+ * never assign, at any depth, also in a nested function literal (the test is
+ * by spelling, so a local of the same name in a nested scope counts too).
+ * In a program (`program`), only a name of `constants`: a `let` at the top
+ * level of a program can be written by the host between the test and the
+ * read. A node shared by several statements is scanned once; a name that
+ * it declares counts as declared again at each later occurrence.
+ */
+export declare function narrowableLocals(statements: ReadonlyArray<Expression>, names: Iterable<string>, constants: ReadonlySet<string>, program: boolean): Set<string>;
 import { type TypeInferenceResult } from '../../common/type/instantiate.js';
 import type { FunctionSignature, Type, TypeParameter, TypeResolver } from '../../common/type/types.js';
 import type { Expression } from '../global-types.js';
@@ -55363,6 +56107,11 @@ export declare function isClosedFormCandidate(expr: Expression): boolean;
  * symbolic shields it (`withValueShield()`).
  */
 export declare function reduceClosedFormCall(expr: Expression): Expression | undefined;
+/**
+ * Whether `expr` is a call of a library operator of `TRANSFORMER_HEADS`
+ * (`Expand((x + 1)^2)`, `Simplify(…)`). The test does not evaluate anything.
+ */
+export declare function isTransformerCall(expr: Expression): boolean;
 /**
  * Reduce a held (already canonical) operand whose head is an
  * expression-transformer (see `TRANSFORMER_HEADS`) so that a structural
@@ -56726,9 +57475,14 @@ export declare function boxRules(ce: ComputeEngine, rs: Rule | ReadonlyArray<Rul
  * `isMergeable()`) is refused, because each occurrence of the draw is an
  * independent value. `simplify()` sets it. The public `match()` and
  * `replace()` do not: they stay structural.
+ *
+ * `calculus`: the match patterns admit a call of an extension made with
+ * `calculus: 'inherit'` where they name the library operator
+ * (`InternalMatchOptions`, `match.ts`). The antiderivative rule scan sets it.
  */
 export type InternalReplaceOptions = Partial<ReplaceOptions> & {
     refuseRepeatedDraws?: boolean;
+    calculus?: boolean;
 };
 /**
  * Apply a rule to an expression, assuming an incoming substitution
@@ -56776,13 +57530,13 @@ export declare function replace(expr: Expression, rules: Rule | (Rule | BoxedRul
  *
  * @param rules
  */
-export declare function matchAnyRulesWithSteps(expr: Expression, rules: BoxedRuleSet, sub: BoxedSubstitution, options?: Partial<ReplaceOptions>): RuleStep[];
+export declare function matchAnyRulesWithSteps(expr: Expression, rules: BoxedRuleSet, sub: BoxedSubstitution, options?: InternalReplaceOptions): RuleStep[];
 /**
  * For each rules in the rule set that match, return the `replace` of the rule
  *
  * @param rules
  */
-export declare function matchAnyRules(expr: Expression, rules: BoxedRuleSet, sub: BoxedSubstitution, options?: Partial<ReplaceOptions>): Expression[];
+export declare function matchAnyRules(expr: Expression, rules: BoxedRuleSet, sub: BoxedSubstitution, options?: InternalReplaceOptions): Expression[];
 import type { Expression } from '../global-types.js';
 /**
  * True when `x` is not a number literal and its type proves that its value is
@@ -57713,6 +58467,73 @@ export declare function indexReadTupleExtension(current: Type, param: Type): Typ
  * other conflict).
  */
 export declare function indexReadTupleAtCollectionSlot(current: Type, param: Type): Type | undefined;
+/**
+ * The element walk of a lazy collection, shared by the synchronous and the
+ * asynchronous routes (ROADMAP CE-111.4,
+ * `docs/plans/2026-10-31-ce111-4-async-lazy-iterator.md`).
+ *
+ * A walk is an iterator that yields either an element of the collection or
+ * a promise. A promise is the pending application of a callback of the view
+ * on the asynchronous route: the driver of the walk awaits it and hands the
+ * settled value back with the next `next(value)`, or throws its rejection
+ * into the walk with `throw(error)`. A walk on the synchronous route applies
+ * its callbacks with no options, so it never yields a promise, and it is an
+ * ordinary iterator of elements.
+ *
+ * No engine-global frame (a broadcast-cell window, the activation of a
+ * view, an evaluation context, an operation environment) stays open across
+ * a `yield` of a promise: the code that drives a walk opens each frame
+ * around one call of `next()` or `throw()`, and the walk suspends, so the
+ * call returns, when it yields.
+ */
+import type { Expression } from '../global-types.js';
+/** See the header of this module. */
+export type ElementSteps = Iterator<Expression | PromiseLike<unknown>, undefined, unknown>;
+/**
+ * The next element of `walk`, as a step of a walk that reads it:
+ * `const r = yield* pullElement(walk)`. Each promise that `walk` yields is
+ * yielded to the driver of the reader, and its settled value (or its error)
+ * is handed back to `walk`. `step` runs each call of `walk.next()` or
+ * `walk.throw()` (the reader measures or wraps the synchronous steps of its
+ * source with it).
+ */
+export declare function pullElement(walk: ElementSteps, step?: <T>(fn: () => T) => T): Generator<PromiseLike<unknown>, IteratorResult<Expression, undefined>, unknown>;
+/**
+ * A walk that gives the elements of `inner`, with each call of
+ * `inner.next()`, `inner.throw()` and `inner.return()` run by `step`, and
+ * each element passed through `finish` after its step. A promise that
+ * `inner` yields is yielded as it is, outside `step`.
+ */
+export declare function steppedWalk(inner: ElementSteps, step: <T>(fn: () => T) => T, finish?: (element: Expression) => Expression): Generator<Expression | PromiseLike<unknown>, undefined, unknown>;
+/**
+ * The result of `inner`, a computation that yields the promises of its
+ * callbacks (the cell of a view at one position), with each call of
+ * `inner.next()` and `inner.throw()` run by `step`. Each promise is
+ * yielded to the driver outside `step`, and its settled value (or its
+ * error) is handed back to `inner`. On the synchronous route `inner` yields
+ * nothing, and its first step is its result.
+ */
+export declare function steppedCall<R>(inner: Generator<PromiseLike<unknown>, R, unknown>, step: <T>(fn: () => T) => T): Generator<PromiseLike<unknown>, R, unknown>;
+/**
+ * The walk of `iterator`, the asynchronous iterator that the
+ * `asyncIterator` handler of a host collection returned
+ * (`types-definitions.ts`): each step yields the promise of one `next()`,
+ * whose settled result gives the element that the walk yields next. When
+ * the walk is closed before the iterator ended (a reader that stops early,
+ * an abort or an error thrown into the walk), it calls `return()` on the
+ * iterator, and does not await it (rule 6 of
+ * `docs/plans/2026-10-31-ce111-4-async-lazy-iterator.md`). A `next()` that
+ * throws or rejects ends the iterator: the error goes to the reader, and
+ * `return()` is not called, as `for await` does.
+ */
+export declare function asyncIteratorSteps(iterator: AsyncIterator<Expression, undefined>): Generator<Expression | PromiseLike<unknown>, undefined, unknown>;
+/**
+ * The element at a position, read with the `atAsync` handler of a host
+ * collection (`types-definitions.ts`), as a computation that yields the
+ * promise of the handler: `read` calls the handler. On the asynchronous
+ * route the driver awaits the promise and hands back its settled value.
+ */
+export declare function promisedElementSteps(read: () => PromiseLike<Expression | undefined>): Generator<PromiseLike<unknown>, Expression | undefined, unknown>;
 import type { Type } from '../../common/type/types.js';
 import type { Expression } from '../global-types.js';
 /**
@@ -58149,6 +58970,10 @@ import type { Expression } from '../global-types.js';
  *
  * Account for `Hold`, `ReleaseHold`, `Sequence`, `Symbol` and `Nothing`.
  *
+ * The operands of a lazy operator are returned as they are, except a forced
+ * operand of `IsSame` (`ReleaseHold(x)` or `Evaluate(x)`, see
+ * `hasForcedOperand()`), which is replaced by `f` of its canonical form.
+ *
  * If `f` returns `null`, the element is not added to the result
  *
  * The second argument of `f` is the position of the operand in `expr.ops`,
@@ -58172,8 +58997,12 @@ export declare function holdMap(expr: Expression, f: (x: Expression, index: numb
  * `CancellationError` whose `cause` is the reason of the signal. A
  * `Tuple` or another operator that is not lazy with many slow operands
  * then lets a timer run, and an abort that a timer makes is seen within a
- * slice. */
-export declare function holdMapAsync(expr: Expression, f: (x: Expression, index: number) => Promise<Expression | null>, signal?: AbortSignal): Promise<ReadonlyArray<Expression>>;
+ * slice.
+ *
+ * `inContext` runs a function in the evaluation context of the caller
+ * (`engine.withEvaluationContext()`). The walk recognizes and canonicalizes
+ * a forced operand of `IsSame` in it. */
+export declare function holdMapAsync(expr: Expression, f: (x: Expression, index: number) => Promise<Expression | null>, signal?: AbortSignal, inContext?: <T>(fn: () => T) => T): Promise<ReadonlyArray<Expression>>;
 /** Whether the operand at `position` of `expr.ops` is evaluated before the
  * handler: its role in `roles` is `value`. Every operand is a value when the
  * definition has no `operands` handler (`roles` is `undefined`), and an
@@ -59871,6 +60700,9 @@ export declare function noteUncachedHostEvaluation(engine: object): void;
 export declare function withHostHandlerCall<T>(engine: {
     readonly _persistentEvaluationVersion: number;
 }, f: () => T): T;
+/** Whether the collection handlers `handlers` have an asynchronous handler
+ * (`asyncIterator`, `atAsync` or `containsAsync`). */
+export declare function hasAsyncCollectionHandler(handlers: object | undefined): boolean;
 /** Record that the definition installed `installed` from the collection
  * handlers `source` that the host gave, wrapped by
  * `withHostCollectionHandlers()`. */
@@ -59895,6 +60727,13 @@ export declare function hostCollectionSource(installed: object | undefined): obj
  * `withHostHandlerCall()`, which counts it only when it changed state. The
  * iterator that the `iterator` handler returns is wrapped too: each call of
  * its `next`, `return` and `throw` is a call of host code.
+ *
+ * A call of `atAsync` or `containsAsync`, and of a method of the iterator
+ * that `asyncIterator` returns, is counted from its start to the end of the
+ * promise that it returns, as the call of the `evaluateAsync` handler of a
+ * host operator is (`boxed-function.ts`): host code that does not state its
+ * purity is counted at the start and when the promise settles, and other
+ * host code when the persistent evaluation version moved between the two.
  *
  * The handlers that describe the collection (`isCollection`, `isLazy`,
  * `isEnumerable`, `eltsgn`, `elttype`) compute no value of it and are not
@@ -61439,6 +62278,21 @@ export interface DeclaredBinders {
  */
 export declare function declaredBinders(expr: Expression, phase?: 'pre' | 'post'): DeclaredBinders | undefined;
 /**
+ * The names that the `MatchCase` node `expr` binds: the bare names of the
+ * named wildcards of its pattern (`collectCaptures()`, `pattern-utils.ts`),
+ * `k` for `_k`. An empty list for every other node, and for a call of a
+ * user function named `MatchCase` (`isLibraryOperator()`).
+ *
+ * A `MatchCase` keeps its operands as written and has no scope, so
+ * `boundVariableNames` (`binders.ts`) reads its names here. `Match` runs the
+ * guard and the body as function literals whose parameters are the
+ * captures (`buildCaseClosure()`, `match-dispatch.ts`), so an occurrence of
+ * `k` in them denotes the capture. A walk that did not see the binding
+ * replaced it: with `f = k ↦ Hold(Match(3, MatchCase(_k, k·x)))`, `f(5)`
+ * gave `Hold(Match(3, MatchCase(_k, 5x)))`.
+ */
+export declare function matchCaseCaptureNames(expr: Expression): readonly string[];
+/**
  * Is `name`, bound by `binders`, in scope in operand `operandIndex`? A name
  * `binders` does not list is not bound by this node at all (`false`); a
  * clause-local name is in scope from the operand it is visible from (its own
@@ -62762,6 +63616,22 @@ export type ErrorFrame = {
  */
 export declare function errorValue(expr: Expression | undefined | null, frame?: ErrorFrame): Expression | undefined;
 /**
+ * The first error of the function literal `literal`, with the breadcrumb that
+ * `errorValue()` builds, also when the error is under a selecting operator,
+ * or `undefined`.
+ *
+ * A definition reads it. The definition does not evaluate the body, so an
+ * error under an `If` does not wait for a selection: the engine refuses to
+ * install a body that holds an error (`Invalid function`). For example, the
+ * condition `n` of `function h() { while n { break } }`, with `n` a number,
+ * holds the `incompatible-type` error that the static check put in place,
+ * under the `If` of the loop.
+ *
+ * For the same reason, the walk descends into a collection literal
+ * (`[1, if n { 1 } else { 2 }]`), which `errorValue()` does not.
+ */
+export declare function literalErrorValue(literal: Expression, frame: ErrorFrame): Expression | undefined;
+/**
  * The `Error` node that `errorValue(expr)` reads, as it is in the tree of
  * `expr`, with no breadcrumb frame added, or `undefined` when `errorValue()`
  * gives `undefined`. A caller uses it to find the record of the evaluation
@@ -63801,6 +64671,37 @@ export declare function appliesAsyncOnlyOperator(x: Expression): boolean;
  * same way.
  */
 export declare function emptinessAppliesAsyncOnlyOperator(x: Expression): boolean;
+/**
+ * Whether `x` is an application of a collection operator of the host with
+ * an asynchronous handler that reads its elements: `asyncIterator` or
+ * `atAsync` (`types-definitions.ts`). The asynchronous route reads such a
+ * collection with these handlers.
+ */
+export declare function isAsyncHostCollection(x: Expression): boolean;
+/**
+ * Whether `x` is a collection of the host with an asynchronous handler
+ * (`isAsyncHostCollection()`), or a lazy view that reads one: an operand of
+ * the view, or of a lazy view that is an operand, is such a collection, or
+ * a symbol whose value is a lazy view that reads one. The view then gives
+ * an asynchronous walk, and its element at a position, so that the host
+ * handler is used (rule 3 of
+ * `docs/plans/2026-10-31-ce111-4-async-lazy-iterator.md`: a custom
+ * collection decides for itself). Unlike an operator that has only an
+ * `evaluateAsync` handler, such a collection has the same elements on the
+ * synchronous route, read with its `iterator` and `at`. An engine on which
+ * the host has declared no such collection answers `false` with one field
+ * read.
+ */
+export declare function readsAsyncHostCollection(x: Expression): boolean;
+/**
+ * Whether the view `x` gives an asynchronous walk when its operator has a
+ * `walkSteps` handler: it applies an operator that has only an
+ * `evaluateAsync` handler (`appliesAsyncOnlyOperator()`), or reads a
+ * collection of the host with an asynchronous handler
+ * (`readsAsyncHostCollection()`). Any other view has the same elements on
+ * both routes and is read with its synchronous iterator.
+ */
+export declare function walksAsynchronously(x: Expression): boolean;
 import type { Expression } from '../global-types.js';
 /**
  * `pred(x)`, read from what an assignment cannot change: the declared types
@@ -64616,9 +65517,11 @@ export declare function meetSigns(a: Sign | undefined, b: Sign | undefined): Sig
  * - at each call of a collection handler of such an operator, and of a
  *   symbol that the host declares with collection handlers, including each
  *   step of an iterator (`withHostCollectionHandlers()`,
- *   `shared-evaluation-memo.ts`). The handlers that describe the collection
- *   (`isCollection`, `isLazy`, `isEnumerable`, `eltsgn`, `elttype`) compute
- *   no value and are not counted;
+ *   `shared-evaluation-memo.ts`). A call of `atAsync` or `containsAsync`,
+ *   and of a method of the iterator of `asyncIterator`, moves it at its
+ *   start and again when its promise settles. The handlers that describe
+ *   the collection (`isCollection`, `isLazy`, `isEnumerable`, `eltsgn`,
+ *   `elttype`) compute no value and are not counted;
  * - at each call of a host callback of a protocol implementation
  *   (`ce.declareProtocolImplementation()` with `{ host: f }`: a function, a
  *   getter or a setter; `invokeImplementation`, `engine-protocols.ts`);
@@ -64629,7 +65532,9 @@ export declare function meetSigns(a: Sign | undefined, b: Sign | undefined): Sig
  * - at each call of a handler of a host operator that states its purity
  *   (`evaluate`, `evaluateAsync`, or a collection handler) during which the
  *   persistent evaluation version of the engine moved: the handler changed
- *   state (`withHostHandlerCall()`, `shared-evaluation-memo.ts`).
+ *   state (`withHostHandlerCall()`, `shared-evaluation-memo.ts`). For a
+ *   handler that returns a promise, the call lasts until the promise
+ *   settles.
  *
  * Every memo that keeps an evaluated result begins a store guard before a
  * computation (`beginStoreGuard()`, `store-guard.ts`), which samples this
@@ -65854,6 +66759,12 @@ export declare class BoxedSymbol extends _BoxedExpression implements SymbolInter
      * only, never on a symbol of the caller.
      * @internal */
     _keptName?: true;
+    /** For an occurrence of a parameter in an arm of a type test of it: the
+     * type that the test proves there, narrower than the declared type
+     * (`type-test-narrowing.ts`). The binding and its type do not change. Set
+     * on a fresh symbol only, when it is made.
+     * @internal */
+    _narrowedType?: BoxedType;
     private get _defHome();
     private set _defHome(value);
     private get _resolution();
@@ -66540,6 +67451,17 @@ export declare class BoxedSymbol extends _BoxedExpression implements SymbolInter
      * answers `["a","a"]` — the alias must not change the result.
      */
     get isEnumerableCollection(): boolean | undefined;
+    /**
+     * The value that `each()` and `at()` read, when it is a lazy collection
+     * and this symbol has no collection handlers of its own: the
+     * asynchronous walk of a reader reads that value with its own walk
+     * (`eachSteps()` and `atSteps()`, `boxed-function.ts`; section 3 of
+     * `docs/plans/2026-10-31-ce111-4-async-lazy-iterator.md`). `undefined`
+     * otherwise: the symbol is then read with `each()` and `at()`.
+     *
+     * @internal
+     */
+    _lazyCollectionValue(): Expression | undefined;
     each(): Generator<Expression>;
     private _each;
     at(index: number): Expression | undefined;
@@ -67212,6 +68134,45 @@ export declare function kindApplySiteResultType(engine: ComputeEngine, operator:
 export declare function namedKindResultTypeOverTypes(engine: ComputeEngine, operator: string, def: BoxedOperatorDefinition, operandTypes: ReadonlyArray<Type>): Type | undefined;
 import type { ComputeEngine as IComputeEngine, Expression, Scope } from './global-types.js';
 /**
+ * Contained runs: a run of a program that may read the scopes around it and
+ * may not write them (`ExecuteEpsilOptions.containWrites`).
+ *
+ * While a contained run is active on an engine, a write is allowed only in
+ * what the run owns: the scope of the run and the scopes under it, the
+ * activations (the locals of a call, a block or a loop) made during the run,
+ * and the arrays and objects constructed during the run. Every other write
+ * is refused with a `ContainedWriteError` before it changes anything:
+ *
+ * - an assignment, an `AddTo`, a function clause or a declaration of a name
+ *   whose binding, found from the current scope outward, is held by a scope
+ *   around the scope of the run (its parent, the parent of its parent, ...,
+ *   the system scope), or by an activation made before the run (the locals
+ *   that a closure made before the run keeps);
+ * - a declaration of a type, a protocol, a conformance or a value kind,
+ *   which writes a registry of the engine;
+ * - a store into a cell of an array or a field of an object that was
+ *   constructed before the run started.
+ *
+ * A `Program` makes the error value
+ * `["Error", ["ErrorCode", "write-outside-run", name]]` from it.
+ *
+ * See `docs/SCOPING-MODEL.md`, "Contained runs".
+ */
+/** A contained run in progress. */
+type Containment = {
+    /** The mark of the run on the activations made while it is in progress:
+     * an empty object, so that an activation that outlives the run keeps
+     * none of its scopes. */
+    token: object;
+    /** The scope of the run. */
+    scope: Scope;
+    /** The scopes around the scope of the run. */
+    sealed: ReadonlySet<Scope>;
+    /** The construction serial of the first array or object of the run: an
+     * array or an object with a smaller serial existed before the run. */
+    firstSerial: number;
+};
+/**
  * The refusal of a write outside a contained run. A caller identifies the
  * error by its `name` property, not with `instanceof` (see
  * `ConstantAssignmentError`).
@@ -67234,6 +68195,19 @@ export declare function containedWriteErrorValue(ce: IComputeEngine, e: unknown)
  * of the engine started after it and has not ended.
  */
 export declare function enterContainedRun(ce: IComputeEngine, scope: Scope, firstSerial: number): () => void;
+/** The contained runs in progress on an engine, as a value that
+ * `setContainmentState()` puts back (`epsil-run-fields.ts`). */
+export type ContainmentState = readonly Containment[];
+/** The contained runs in progress on `ce` now. */
+export declare function containmentState(ce: object): ContainmentState;
+/**
+ * Make `state` the contained runs in progress on `ce`: an asynchronous run
+ * that waits takes its seals off the engine, so that other work on the
+ * engine meanwhile is not refused, and puts them back when it resumes. The
+ * activations made while a run is off the engine are not marked as made in
+ * it (`beginActivationRun()`).
+ */
+export declare function setContainmentState(ce: object, state: ContainmentState): void;
 /** True when a contained run is active on `ce`. */
 export declare function isContainedRun(ce: IComputeEngine): boolean;
 /**
@@ -67277,6 +68251,7 @@ export declare function assertRegistryWriteContained(ce: IComputeEngine, name: s
  * run in progress started. `kind` names the value in the message.
  */
 export declare function assertStoreContained(ce: IComputeEngine, serial: number, kind: 'array' | 'object'): void;
+export {};
 import type { Expression, IComputeEngine as ComputeEngine, DataTypeMap, TensorData, TensorDataType, NestedArray, Tensor, TensorField } from '../global-types.js';
 /** @category Tensors */
 export declare abstract class AbstractTensor<DT extends keyof DataTypeMap> implements Tensor<DT> {
@@ -69437,8 +70412,15 @@ export declare function derivativeKeyUseCount(): number;
  * library that the caller gave to the constructor
  * (`engine._customLibraryOperators`), which is installed in the system scope
  * too?
+ *
+ * With `calculus: true`, an extension of that definition made with
+ * `calculus: 'inherit'` (`keepsLibraryCalculus()`) is accepted too: its
+ * `evaluate` agrees with the library on what `D`, `Series` and `Integrate`
+ * read.
  */
-export declare function isEngineAuthoredDefinition(opSym: Expression): boolean;
+export declare function isEngineAuthoredDefinition(opSym: Expression, options?: {
+    calculus?: boolean;
+}): boolean;
 /** One derivative rule application: differentiating `node` by rule `id`
  * produced `template` (with `D(child, v)` placeholders for the
  * sub-derivatives that the recursion resolves next). */
@@ -69559,9 +70541,16 @@ export declare function derivative(fn: Expression, order: number, bodyOverHole?:
  * @param expr - The expression to differentiate
  * @param v - The variable to differentiate with respect to
  * @param depth - Internal recursion depth counter (do not pass manually)
+ * @param request - True for a request of the derivative itself: the
+ * evaluation of `D` and of `Derivative`, which a compilation runs too for
+ * the closed form. Inside a `ce.withDerivativeBudget` span, such a
+ * differentiation is limited by the budget of the span and takes from it.
+ * It is read only by a call that starts a differentiation: a call made
+ * while another differentiation runs shares the state of that one, with
+ * its budget or with none.
  * @returns The derivative expression, or `undefined` if unable to differentiate
  */
-export declare function differentiate(expr: Expression, v: string, depth?: number, trace?: DerivativeTrace): Expression | undefined;
+export declare function differentiate(expr: Expression, v: string, depth?: number, trace?: DerivativeTrace, request?: boolean): Expression | undefined;
 /**
  * The body of the function literal `literal`, with the symbol named `holes[i]`
  * in place of its parameter `i`, when a function that the body calls reads a
@@ -70674,7 +71663,7 @@ import type { StatementSources } from '../common/debug-hook.js';
 import type { ConfigurationChangeListener } from '../common/configuration-change.js';
 import type { KernelPool } from './kernel-pool-types.js';
 import type { MathJsonExpression, MathJsonSymbol, MathJsonNumberObject } from '../math-json/types.js';
-import type { ValueDefinition, OperatorDefinition, AngularUnit, RoundingTies, AssignValue, AssumeResult, InferResult, ArrayCells, ArrayInterface, Expression, BoxedRule, BoxedRuleSet, BoxedSubstitution, CanonicalOptions, Metadata, Rule, RulePurpose, Scope, InspectableScope, ImportResolver, ImportSource, NarrowingSink, EvalContext, ExpressionInput, IComputeEngine, IntegrationProvider, ILatexSyntax, BoxedDefinition, SymbolDefinitionInput, DeclareOptions, OperatorDefinitionPatch, SequenceDefinition, SequenceStatus, SequenceInfo, OEISSequenceInfo, OEISOptions, InterpretResult, LibraryDefinition, OperatorInfo, SymbolInfo, DefinitionSearchResult, BoxedValueDefinition, ProtocolRecord, ProtocolMembersInput, ProtocolImplementationInput, InferenceWriteEvent, InferenceCauseContext, EvaluateOptions, ParameterRecord, EpsilStatementRunner, VerifyResult } from './global-types.js';
+import type { ValueDefinition, OperatorDefinition, AngularUnit, RoundingTies, AssignValue, AssumeResult, InferResult, ArrayCells, ArrayInterface, Expression, BoxedRule, BoxedRuleSet, BoxedSubstitution, CanonicalOptions, Metadata, Rule, RulePurpose, Scope, InspectableScope, ImportResolver, ImportSource, NarrowingSink, EvalContext, ExpressionInput, IComputeEngine, IntegrationProvider, ILatexSyntax, BoxedDefinition, BoxedOperatorDefinition, SymbolDefinitionInput, DeclareOptions, OperatorDefinitionPatch, SequenceDefinition, SequenceStatus, SequenceInfo, OEISSequenceInfo, OEISOptions, InterpretResult, LibraryDefinition, OperatorInfo, SymbolInfo, DefinitionSearchResult, BoxedValueDefinition, ProtocolRecord, ProtocolMembersInput, ProtocolImplementationInput, InferenceWriteEvent, InferenceCauseContext, EvaluateOptions, ParameterRecord, EpsilStatementRunner, VerifyResult } from './global-types.js';
 import type { LibraryCategory, ParseLatexOptions, SymbolResolution, SerializeLatexOptions } from './latex-syntax/types.js';
 import { type MapAutoCompileStats } from './map-auto-compile-stats.js';
 import { type CacheStatsControl } from '../common/cache-stats.js';
@@ -70837,6 +71826,8 @@ export declare class ComputeEngine implements IComputeEngine {
     _epsilUndecidedPredicateHook: ((operator: string, element: Expression, verdict: Expression) => void) | undefined;
     /** See `IComputeEngine._epsilStatementRunner`. @internal */
     _epsilStatementRunner: EpsilStatementRunner | undefined;
+    /** See `IComputeEngine._epsilStatementCheck`. @internal */
+    _epsilStatementCheck: ((statement: Expression, programIndex: number, value: Expression) => Expression | undefined) | undefined;
     /** Capture the registry's state and return a rollback thunk restoring it.
      *
      * For the Epsil STATIC PRE-PASS, which canonicalizes every top-level
@@ -71107,6 +72098,7 @@ export declare class ComputeEngine implements IComputeEngine {
      * @internal */
     _noteStateEvent(event: StateEvent): void;
     _hasAsyncOnlyOperator: boolean;
+    _hasAsyncHostCollection: boolean;
     /** When true, a scope being discarded tombstones its value definitions and
      * the symbol resolution sites report a use of a dead binding with both
      * stacks (`boxed-expression/binding-tombstone.ts`). Debugging aid, not a
@@ -71452,6 +72444,62 @@ export declare class ComputeEngine implements IComputeEngine {
         steps: number;
         label?: string;
     }, fn: () => T extends Promise<unknown> ? never : T): T;
+    /**
+     * Run `fn` with a budget of `limit.nodes` nodes for the symbolic
+     * differentiations it makes: the evaluation of `D` and `Derivative`, and
+     * the closed form that a compilation looks for. The differentiations that
+     * another computation makes for itself (an integral, a limit, a series, a
+     * residue, a fit) are not limited and take nothing from the budget.
+     *
+     * The search for the closed form of a derivative costs time in proportion
+     * to the nodes it builds, and a closed form is worth its search only when
+     * it is evaluated often enough. Only the host knows that number, so it
+     * sets the budget: low for an expression that is evaluated a few thousand
+     * times, high for one that is evaluated on every frame.
+     *
+     * Each differentiation takes from the budget the nodes of the results it
+     * builds, each node once, or the number of nodes of its largest result
+     * when that is more: for one derivative, usually the number of nodes of
+     * the closed form. A differentiation that needs more than the budget has
+     * left **declines**: `D(…)` stays unevaluated, as when the engine finds
+     * no closed form, and a compilation to JavaScript uses a numeric
+     * derivative. Nothing throws. The budget that made it decline then has 0
+     * left, and every later differentiation in its span declines at once. Read
+     * `derivativeBudgetSpent` to tell this decline from "no closed form", and
+     * `derivativeNodesLeft` to size a budget.
+     *
+     * ```ts
+     * const d = ce.withDerivativeBudget({ nodes: 2_000, label: 'row 12' }, () => {
+     *   const result = ce.expr(['D', f, 'x']).evaluate();
+     *   if (ce.derivativeBudgetSpent) report('derivative too large');
+     *   return result;
+     * });
+     * ```
+     *
+     * Spans nest: a differentiation is limited by the smallest remaining
+     * budget of the enclosing spans, and counts against each of them. The
+     * engine has a limit of its own of 25,000 nodes for one differentiation,
+     * which a larger budget does not raise. `nodes` must be a non-negative
+     * integer no larger than `Number.MAX_SAFE_INTEGER`.
+     *
+     * The count is the same on every machine for the same differentiation on
+     * the same engine state. It is not comparable across engine versions:
+     * size the budget again on a new version. A derivative that the engine
+     * already computed is served from its memo and counts no node. A decline
+     * that a budget caused is not kept in a memo: the same derivative closes
+     * outside the span.
+     *
+     * **⚠️ `fn` MUST be synchronous**, for the reason given at
+     * `withTimeLimit`.
+     */
+    withDerivativeBudget<T>(limit: {
+        nodes: number;
+        label?: string;
+    }, fn: () => T extends Promise<unknown> ? never : T): T;
+    /** See `IComputeEngine.derivativeBudgetSpent`. */
+    get derivativeBudgetSpent(): boolean;
+    /** See `IComputeEngine.derivativeNodesLeft`. */
+    get derivativeNodesLeft(): number | undefined;
     /** See `IComputeEngine.timeRemaining`. Unlike the internal
      * `_timeRemaining`, a spent step budget does not make it `0`: the two
      * conditions are read separately (`stepBudgetSpent`). */
@@ -71487,12 +72535,17 @@ export declare class ComputeEngine implements IComputeEngine {
      * elements in total (see `AllocationBudget`). The budget is charged with
      * the budget of the enclosing frame, if any.
      *
+     * With `derivativeNodes`, the differentiations of the span have that
+     * budget of nodes (see `DerivativeBudget`), inside the budget of the
+     * enclosing frame, if any.
+     *
      * @internal
      */
     _withBudget<T>(limit: {
         ms?: number;
         steps?: number;
         allocation?: number;
+        derivativeNodes?: number;
         label?: string;
         ruleSteps?: boolean;
         host?: true;
@@ -72019,7 +73072,7 @@ export declare class ComputeEngine implements IComputeEngine {
      *
      * @internal
      */
-    _declareSymbolOperator(name: string, def: OperatorDefinition, scope?: Scope): BoxedDefinition;
+    _declareSymbolOperator(name: string, def: OperatorDefinition, scope?: Scope, accept?: (operator: BoxedOperatorDefinition) => void): BoxedDefinition;
     /**
      * Push a new lexical scope (and its evaluation context) onto the stack.
      */
@@ -72149,6 +73202,12 @@ export declare class ComputeEngine implements IComputeEngine {
     _hasShadowedParameterFrame(): boolean;
     /** The declared type of an active shadowed parameter, if any. @internal */
     _shadowedParameterType(name: string): Type | undefined;
+    /** See `IComputeEngine._noteAssignedNames`. @internal */
+    _noteAssignedNames(names: ReadonlySet<string>): void;
+    /** See `IComputeEngine._noteNarrowableLocals`. @internal */
+    _noteNarrowableLocals(names: () => ReadonlySet<string>): void;
+    /** See `IComputeEngine._narrowableType`. @internal */
+    _narrowableType(name: string): Type | undefined;
     /** See `IComputeEngine._isEnclosingParameter`. The binding is found by
      * identity, so a `Block` frame that repeats the binding of an outer
      * parameter (`withOuterNames()`, `library/core.ts`) is skipped. */
@@ -72247,7 +73306,11 @@ export declare class ComputeEngine implements IComputeEngine {
      * - `signature` replaces the signature. `addSignature` adds an overload: the
      *   new signature is `old & addSignature`. The new signature must be a
      *   subtype of the old one, so that every call that was valid stays valid.
-     *   Otherwise the call throws and nothing is installed.
+     *   Otherwise the call throws and nothing is installed. An `addSignature`
+     *   also throws when an overload declares a position `broadcastable<T>`
+     *   and the new overload set takes a list whole there (another overload
+     *   takes a list at that position, two overloads declare different element
+     *   types there, or the overloads have different result types).
      * - Extending a name that is already declared in the target scope replaces
      *   that binding. Without `extend`, this throws as before.
      * - It is an error to extend a name that has no visible operator
@@ -74372,10 +75435,11 @@ export declare const TEXT: {
     'text.endswith': string;
     'text.compare': string;
     'text.num': string;
+    'text.intstr10': string;
+    'text.intstr': string;
     'text.concat': string;
     'text.empty': string;
     'text.string': string;
-    'text.join': string;
     'text.joinl': string;
     'text.joinl.sep': string;
     'text.elem': string;
@@ -74386,8 +75450,25 @@ export declare const TEXT: {
     'text.ordering': string;
     'text.ordering.cp': string;
 };
+/** The reads of a sum (`IRType.arms`; CE-2563): its value is the value of
+ *  its arm, so the test of a kind is `typeof`, and the value as an arm or
+ *  as the sum of the arms left is the value. */
+export declare const SUMS: {
+    'sum.is.number': string;
+    'sum.is.boolean': string;
+    'sum.is.string': string;
+    'sum.take.real': string;
+    'sum.take.integer': string;
+    'sum.take.boolean': string;
+    'sum.take.string': string;
+    'sum.rest': string;
+};
+/** A region of an empty body whose list is the array that the runtime
+ *  helper `f` returns for the operands, and whose count is its length. */
+export declare const helperList: (f: string) => RegionSpelling;
 /** The region rows of the string lane: `Characters(s)`, its grapheme
- *  clusters, each conditioned, and their count. */
+ *  clusters, each conditioned, and their count; `UnicodeScalars(s)` and
+ *  `StringSplit(s, sep)` (CE-233). */
 export declare const TEXT_REGIONS: Record<string, RegionSpelling>;
 /**
  * The verifier of the slice IR, run after the lowering and after each pass.
@@ -74487,7 +75568,7 @@ export declare function printGlsl(p: Program, rows: readonly OperatorRow[], synt
  */
 import type { Type } from '../../../common/type/types.js';
 import type { BoxedOperatorDefinition, BoxedValueDefinition, Expression } from '../../global-types.js';
-export type Lane = 'real' | 'integer' | 'boolean' | 'complex' | 'color' | 'string' | 'rows' | 'record' | 'nothing' | 'array';
+export type Lane = 'real' | 'integer' | 'boolean' | 'complex' | 'color' | 'string' | 'rows' | 'record' | 'nothing' | 'array' | 'sum';
 /** The space of a value of the lane `color` (`IRType.space`). */
 export type ColorSpace = 'rgb' | 'hsl' | 'hsv' | 'oklab' | 'oklch';
 /** The space of the colour that the operation `op` makes (`color.<space>`
@@ -74631,7 +75712,24 @@ export type IRType = {
      *  per value. Only the argument of a call reads it (`engineArgument()`
      *  of `lower.ts`). */
     readonly engine?: number;
+    /** A value of the lane `sum` (shape `[]`; CE-2563, `README.md`, "Sum
+     *  values"): the types of which its value is one, known only when the
+     *  code runs. Two or more, in the order of `sumOf()`, each a scalar that
+     *  JavaScript tells apart from the others in constant time (`sumArm()`).
+     *  The value is the value of its arm, unchanged. */
+    readonly arms?: readonly IRType[];
 };
+/** The kind of an arm of a sum (`IRType.arms`), by which the code tells it
+ *  apart from the others (`sum.is.<kind>`): one number arm (a real, or an
+ *  integer when no arm is a real), a boolean, a string. `undefined`: a
+ *  value of the type `t` is not an arm of a sum (a list, a record, a
+ *  complex number, a colour, `Nothing`). */
+export type SumKind = 'number' | 'boolean' | 'string';
+export declare function sumArm(t: FieldType): SumKind | undefined;
+/** The sum of the types `a` and `b`, each an arm (`sumArm()`) or a sum: one
+ *  arm per kind, an integer and a real being one real arm. `undefined` when
+ *  one of them is not, or when they are one arm (which `joinType()` joins). */
+export declare function sumOf(a: IRType, b: IRType): IRType | undefined;
 /** A typed literal. An integer beyond the safe integers is a `bigint`
  *  (`mode: 'bigint'` only); a safe one is always a number. `inexact`
  *  (`mode: 'interval'` only): the value is not the double, which is within
@@ -75099,6 +76197,10 @@ export declare class Builder {
     positional: number;
     /** The entry is a root function literal. */
     literal: boolean;
+    /** Called with each instruction before it is emitted: the lowering
+     *  refuses there an instruction that reads a value it must not read (a
+     *  sum, `sumGuard()` of `lower.ts`). */
+    check?: (i: Instr) => void;
     constructor(pure: (op: string) => boolean, effectful: (i: Instr) => boolean, notPure?: (i: Instr) => boolean, hostRead?: (i: Instr) => boolean);
     /** The number of effectful instructions emitted so far that are not a
      *  read of the host's text. A list operator that declines an effect in an
@@ -75707,16 +76809,20 @@ export declare function sameTrace(before: readonly (Omit<TraceEntry, 'region'> &
 import type { BoxedValueDefinition, Expression, FunctionInterface, IComputeEngine, Scope } from '../../global-types.js';
 import type { RecordType, TupleType, Type } from '../../../common/type/types.js';
 import type { CompileDiagnosticKind } from '../types.js';
-import type { Assigned, Builder, FieldType, IRType, Lane, Region, V } from './ir.js';
+import type { Assigned, Builder, FieldType, IRType, Lane, Region, SumKind, V } from './ir.js';
 import type { OperatorRow } from './operators.js';
 export type Fn = Expression & FunctionInterface;
 /** The diagnostic code of a decline whose reason has a code of its own
  *  (`CompileDiagnostic`, `../diagnostics.ts`), and its kind when it is not
  *  `'capability'`. A decline with none is `'outside-profile'`
- *  (`sliceError()`, `adapter.ts`). */
+ *  (`sliceError()`, `adapter.ts`). For a value whose type is not the type
+ *  that its place requires, `expected` and `actual` are the two types as
+ *  `typeToString()` writes them (`CompileDiagnostic`). */
 export type DeclineReason = {
     readonly code: string;
     readonly kind?: CompileDiagnosticKind;
+    readonly expected?: string;
+    readonly actual?: string;
 };
 /** A sub-expression whose static type is `error`. */
 export declare const STATIC_TYPE_ERROR: DeclineReason;
@@ -75727,19 +76833,26 @@ export declare const UNSETTLED_SHAPE: DeclineReason;
 export declare const UNSUPPORTED_MODE: DeclineReason;
 /** A complex value bound where a real one is declared. */
 export declare const LANE_MISMATCH: DeclineReason;
+/** The reason `base` (`LANE_MISMATCH` by default) with the type `expected`
+ *  of the place and the type `actual` of the value. */
+export declare function typeMismatch(expected: string, actual: string, base?: DeclineReason): DeclineReason;
+/** The reason of a decline with no code of its own (`'outside-profile'`),
+ *  for `typeMismatch()`. */
+export declare const OUTSIDE_PROFILE: DeclineReason;
 /** In the bigint mode, a node that is not on the integer lane. */
 export declare const BIGINT_LANE: DeclineReason;
 /** A value that can be `Nothing` where the code needs a value. */
 export declare const POSSIBLE_NOTHING: DeclineReason;
 /** A program that the slice does not compile: the text of the node, its
- *  head (when it is a function), the cause, and the code of the cause when
- *  it has one. */
+ *  head (when it is a function), the cause, the code of the cause when
+ *  it has one, and the node (`decline()`). */
 export declare class Decline extends Error {
     readonly node: string;
     readonly cause: string;
     readonly head?: string | undefined;
     readonly reason?: DeclineReason | undefined;
-    constructor(node: string, cause: string, head?: string | undefined, reason?: DeclineReason | undefined);
+    readonly expr?: Expression | undefined;
+    constructor(node: string, cause: string, head?: string | undefined, reason?: DeclineReason | undefined, expr?: Expression | undefined);
 }
 /** The decline of a real written to a list local written in place whose
  *  integer lane comes from its value (`listWrite()` of `lower.ts`), or of
@@ -75771,6 +76884,15 @@ export declare class UntypedInputs extends Decline {
  *  (`list<real> | real`) is not: it is a declaration of one shape per
  *  member (rule R6), not an unsettled shape. */
 export declare function hasUnsettledShape(t: Type): boolean;
+/** A union of scalar types of two or more of the kinds that a sum tells
+ *  apart (`sumArm()` of `ir.ts`; CE-2563): real numbers, booleans and
+ *  strings (`integer | boolean`, `real | string`). A value of such a type
+ *  is a sum on JavaScript, or a value of one of the kinds. */
+export declare function isScalarSum(t: Type): boolean;
+/** The sum (`IRType.arms`) of the values of the type `t` when it is such a
+ *  union (`isScalarSum()`): its number arm is an integer when every number
+ *  member of `t` is. Otherwise `undefined`. */
+export declare function scalarSumOf(t: Type): IRType | undefined;
 /** Whether the declared type `t` of a parameter settles no shape: an
  *  unsettled type (`hasUnsettledShape()`), or a union of such types and
  *  tuples with at least one of the first (`collection<any> | tuple`, the
@@ -75782,6 +76904,10 @@ export declare function settlesNoShape(t: Type): boolean;
 /** Whether `t` is `unknown` or `any`, after the transparent aliases that
  *  name it (`resolveTypeAlias()`). */
 export declare function isUntyped(t: Type): boolean;
+/** Whether `t` is `dictionary` or `dictionary<T>`, after the transparent
+ *  aliases that name it: a type that states no key, whose value is a
+ *  record of the IR by the type of that value (CE-2580). */
+export declare function isDictionaryType(t: Type): boolean;
 /** The definition `def` of the operator `name` has a `compile` handler
  *  other than the one of the standard library's definition of `name` (a
  *  host that sets `ce.lookupDefinition('At').operator.compile`). The key
@@ -75855,6 +76981,12 @@ export type Binding = {
         wide: boolean;
         marked: boolean;
     };
+    /** A local declared with a union of scalar types that a statement
+     *  writes (`let v: real | string = 0`; CE-2563): the sum of its type
+     *  (`scalarSumOf()`). Its value is a value of an arm, or of the sum after
+     *  a conditional that writes it in an arm. A loop that carries it
+     *  declines. */
+    sum?: IRType;
     /** A list local whose elements are known when the code is emitted
      *  (CE-1925): each write rebinds it to such a list, of any length and
      *  elements (`knownElements` of `lower.ts`). A loop that carries it
@@ -75922,6 +77054,15 @@ export type Lowering = {
      *  block. */
     readonly scopes: Scope[];
     value(e: Expression, want?: boolean): V | undefined;
+    /** `x`, admitted for the next `value(x)` when its value is a sum
+     *  (`IRType.arms`; CE-2563): the caller moves the value (a local, an
+     *  argument, the value of a function) or tests its type. Any other read
+     *  of a sum declines. */
+    moved(x: Expression): Expression;
+    /** `x`, admitted as `moved()` does when the node being lowered is: its
+     *  value is the value of that node (an arm, the last statement of a
+     *  block). */
+    passed(x: Expression): Expression;
     /** The value of `e`, which must be a scalar. */
     scalar(e: Expression): V;
     /** The value of `e`, which may be of the lane `rows` (`rowsParams`): a
@@ -75963,6 +77104,24 @@ export type Lowering = {
      *  A condition made of such tests (`And`, `Or`, `Not`) takes its arm,
      *  and the other arm is not lowered (`conditional()` of `lower.ts`). */
     readonly typeTests: Map<Expression, boolean>;
+    /** The static type of a node that made the sum `v` (`value()` of
+     *  `lower.ts`; a node that reads a value made before it is not one):
+     *  the type of the interpreter's value, which says more than the arms
+     *  (`integer | boolean` of an arm `integer`), and more than the type of a
+     *  local that holds it, which the engine widens (`boolean | number`). The
+     *  narrowest one recorded. A parameter that holds a sum has it in its
+     *  type (`IRType.proven`, `held()`). */
+    readonly sumProven: Map<V, Type>;
+    /** The tests `x is T` of a name `x` that holds a sum (`IRType.arms`;
+     *  CE-2563) which the code runs (`matchesType()` of `lower-match.ts`):
+     *  the name, its value, and the kinds of the arms for which the test
+     *  holds. In the arm of a conditional that such a test selects, the name
+     *  is its value as those arms (`conditional()` of `lower.ts`). */
+    readonly sumTests: Map<Expression, {
+        readonly name: string;
+        readonly v: V;
+        readonly kinds: readonly SumKind[];
+    }>;
     /** Whether the engine's value of a value of the code is the value that
      *  the code makes of it for a function of the host (`Listed`), for the
      *  values that the lowering knows (CE-1652, step 5): a value not here is
@@ -76076,7 +77235,7 @@ export type Lowering = {
      *  value of such a type has a row, so their number of rows is proved
      *  `>= 1` (`positive()`). */
     readonly matrixValues: Set<V>;
-    branch(node: Expression, cond: V, then: () => V | undefined, otherwise: () => V | undefined, want: boolean): V | undefined;
+    branch(node: Expression, cond: V, then: () => V | undefined, otherwise: () => V | undefined, want: boolean, makeSum?: boolean): V | undefined;
     withFrame<T>(loop: boolean, f: (frame: Frame) => T): T;
     /** The region row `op` over the region `f` makes from `params`; a
      *  function `op` names the row once `f` has made the region. */
@@ -76480,11 +77639,30 @@ export declare function listLowering(cx: Lowering): {
     parallelComprehension: (e: Fn) => V;
     join: (e: Fn) => V;
     rowsLiteral: (e: Fn, elements: V[]) => V | undefined;
+    rowsList: (e: Fn, rows: V[], element?: 'integer' | 'real') => V;
+    asRows: (e: Fn, v: V) => V | undefined;
     matrixRows: (e: Fn, v: V) => V | undefined;
     joinLists: (e: Fn) => V;
     isIterate: (x: Expression) => x is Fn;
     iterateTo: (e: Fn, it: Fn, i: V) => V;
 };
+/** `IntegerDigits(n)`, `IntegerDigits(n, base)`, `Divisors(n)` and
+ *  `PrimeFactors(n)` of reals (CE-233): the regions `int.digits` (the base
+ *  10 when it is absent), `int.divisors` and `int.primefactors`, whose list
+ *  result has its count as its length. The helper throws for an operand
+ *  that is not an integer, an error of the interpreter. Another lane, and
+ *  the length operand of `IntegerDigits`, decline. */
+export declare function integerList(e: Fn, cx: Lowering): V;
+/** `FromDigits(l)` and `FromDigits(l, base)` of a list of reals and a real
+ *  base, 10 when it is absent (CE-233): the operation `fromdigits`. Another
+ *  operand declines. */
+export declare function fromDigits(e: Fn, cx: Lowering): V;
+/** Decline `e`, a call of an operator of `INTEGER_DOMAINS`, when a literal
+ *  operand is out of its domain, or when every operand is a literal and
+ *  the interpreter's value is an error or the call unevaluated
+ *  (`PowerMod(2, -1, 4)`): a known-bad call does not
+ *  compile, as for the text operators (`checkTextDomains()`). */
+export declare function checkIntegerDomains(e: Fn): void;
 export {};
 /**
  * The value kind `enclosure` in the interval mode (README, "The interval
@@ -76596,7 +77774,7 @@ export declare const TEXT_LIST_READS: readonly string[];
  *  JavaScript strings, so the static type alone picks the order. */
 export declare function textOrder(types: readonly Type[]): 'points' | 'units' | undefined;
 /** The regions that make a list of strings besides a `list` instruction:
- *  `Characters` and the builds and filters of the list operators, whose
+ *  `Characters`, `StringSplit` and the builds and filters of the list operators, whose
  *  elements are reads of `TEXT_LIST_READS` or present strings (CE-1556). */
 export declare const TEXT_LIST_MAKERS: readonly string[];
 /** A row of a string result, or of a string operand when an operand of
@@ -76642,6 +77820,11 @@ export declare function patternReplace(e: Fn, cx: {
  *  `text.chars`, whose list result has the count of the clusters as its
  *  length. */
 export declare function characters(e: Fn, cx: Lowering): V;
+/** `UnicodeScalars(s)` and `StringSplit(s)`, `StringSplit(s, sep)` of
+ *  strings `s` and `sep` (CE-233): the regions `text.scalars`, `text.split`
+ *  and `text.split.sep`, whose list result has its count as its length. A
+ *  pattern separator (`RegExp`) declines. */
+export declare function textList(e: Fn, cx: Lowering): V;
 /** `ColorToString(c, f)` of a format `f` that is absent (`hex`) or a
  *  string literal of `COLOR_STRING_FORMATS`, read without case, and a
  *  colour `c` of which `channels()` gives the space, the three channels
@@ -77444,10 +78627,10 @@ export declare function colorLowering(cx: Lowering): ColorLowering;
 export declare const GLSL_COMPLEX_SPECIAL_HELPERS: Readonly<Record<string, string>>;
 /**
  * The lowering of `N`, `MatchesType`, `Match`, and `Element` of a number
- * set (README, "Match, x is T and N"; CE-1652, step 1; CE-1738). No
- * run-time test of a type is emitted: a type test is decided from the
- * static type of its subject, and a `Tuple` pattern from the shape of the
- * subject.
+ * set (README, "Match, x is T and N"; CE-1652, step 1; CE-1738). A type
+ * test is decided from the static type of its subject, and a `Tuple`
+ * pattern from the shape of the subject. One test of a type is emitted:
+ * `x is T` of a name that holds a sum (README, "Sum values"; CE-2563).
  */
 import type { Expression } from '../../global-types.js';
 import { type Fn, type Lowering } from './lower-context.js';
@@ -77817,7 +79000,7 @@ import type { Expression } from '../../global-types.js';
 import type { CompilationResult } from '../types.js';
 import { type IrOptions } from './adapter.js';
 export declare function compileWithIrProfileGlsl(expr: Expression, options: IrOptions | undefined): CompilationResult<'glsl'>;
-import type { MathJsonSymbol } from '../../math-json/types.js';
+import type { MathJsonExpression, MathJsonSymbol } from '../../math-json/types.js';
 import type { BoolInterval, Interval, IntervalResult } from '../interval/types.js';
 import type { Expression } from '../types-expression.js';
 /**
@@ -77938,6 +79121,20 @@ export type CompileDiagnosticKind = 'capability' | 'correctness';
  *   target (`Integrate`), and for an `'outside-profile'` decline, the head
  *   of the first node outside the profile. A host counts declines by head
  *   with it, without parsing `value`.
+ * - `expected` and `actual` — for a decline of a value whose type is not
+ *   the type that its place requires (a store in an array cell or a list
+ *   element, an argument of a typed parameter, a write to a typed local;
+ *   the code is `'lane-mismatch'` or `'outside-profile'`), the required
+ *   type and the type of the value, each written as `message` writes it: a
+ *   type string (`'color'`, `'string'`, `'array<color>'`), or for a
+ *   record, its name and the types of its fields
+ *   (`'V(kind: string, fill: nothing)'`). A host writes its own message
+ *   from them ("expected a `color` but got a `string`") without parsing
+ *   `message`.
+ * - `expression` — for a decline of the lowering, the MathJSON of the node
+ *   that declined, so that a host can write it in its own syntax (`value`
+ *   writes it as `toString()` does). Not set when the node is too large to
+ *   write out, or holds a mutable array or an object.
  */
 export type CompileDiagnostic = {
     code: string;
@@ -77947,6 +79144,9 @@ export type CompileDiagnostic = {
     binding?: string;
     value?: string;
     operator?: string;
+    expected?: string;
+    actual?: string;
+    expression?: MathJsonExpression;
 };
 /**
  * What a compiled `interval-js` runner returns: an `IntervalResult` for a
@@ -79873,8 +81073,11 @@ export declare const SYS_HELPERS: {
     tord: (l: readonly string[], points: boolean) => number[];
     tnum: (x: number) => string;
     tconcat: (a: string, b: string) => string;
-    tjoin: (s: string, sep: string) => string;
     tchars: (s: string) => string[];
+    tsplit: (s: string) => string[];
+    tsplitsep: (s: string, sep: string) => string[];
+    tscalars: (s: string) => number[];
+    tintstr: (n: number, base: number) => string;
     tjoinl: (l: readonly string[], sep: string) => string;
     tel: (l: readonly string[], k: number) => string | undefined;
     tat: (l: readonly string[], i: number) => string | undefined;
@@ -79886,6 +81089,9 @@ export declare const SYS_HELPERS: {
     colormap(palette: number, t: number): CompiledColor;
     colorToString(space: ColorChannelSpace, c0: number, c1: number, c2: number, alpha: number, format: string): string;
     rangeCount: typeof rangeCount;
+    idigits: typeof integerDigits;
+    idivisors: (n: number) => number[];
+    iprimefactors: (n: number) => number[];
     cdivedge: (ar: number, ai: number, br: number, bi: number) => ComplexResult;
     digamma: (x: number) => number;
     trigamma: (x: number) => number;
@@ -80268,7 +81474,18 @@ export declare const REAL_FUNCTIONS: Readonly<{
     totient: (n: number) => number;
     primepi: (x: number) => number;
     nthprime: (n: number) => number;
+    sigma0: (n: number) => number;
+    isodd: (n: number) => boolean;
+    iseven: (n: number) => boolean;
+    digitsum: (n: number, base: number) => number;
+    digitsum10: (n: number) => number;
+    powermod: (a: number, b: number, m: number) => number;
 }>;
+/** The digits of the integer `|n|` in `base`, most significant first, as
+ *  `IntegerDigits(n, base)` (CE-233): `[0]` for 0. A base that is not an
+ *  integer of at least 2, and an `n` that is not an integer, throw: the
+ *  interpreter leaves the call unevaluated. */
+declare function integerDigits(n: number, base: number): number[];
 /**
  * The interpreter's `Remainder(x, y)`: `x - y·n` for the integer `n`
  * nearest to `x / y`, a tie rounded toward +∞. Exact for every pair of
@@ -80669,6 +81886,12 @@ export declare const IR_FUNCTIONS: Readonly<{
     totient: (n: number) => number;
     primepi: (x: number) => number;
     nthprime: (n: number) => number;
+    sigma0: (n: number) => number;
+    isodd: (n: number) => boolean;
+    iseven: (n: number) => boolean;
+    digitsum: (n: number, base: number) => number;
+    digitsum10: (n: number) => number;
+    powermod: (a: number, b: number, m: number) => number;
     cplx: (x: number) => Cx;
     cadd: (a: Cx, b: Cx) => Cx;
     csub: (a: Cx, b: Cx) => Cx;
@@ -81556,11 +82779,23 @@ export declare const TEXT_HELPERS: {
     tnum: (x: number) => string;
     /** `String(a, b)`: the two texts joined. */
     tconcat: (a: string, b: string) => string;
-    /** `StringJoin(s, sep)` of a string `s`: its characters, `sep` between. */
-    tjoin: (s: string, sep: string) => string;
     /** `Characters(s)`, `GraphemeClusters(s)`: the clusters of `s`, each
      *  conditioned as a `BoxedCharacter` (CE-1548). */
     tchars: (s: string) => string[];
+    /** `StringSplit(s)` (CE-233): the parts of `s` between runs of Unicode
+     *  White_Space, the empty ones dropped. */
+    tsplit: (s: string) => string[];
+    /** `StringSplit(s, sep)`: the parts of `s` between the occurrences of
+     *  `sep`, the empty ones kept; the clusters of `s` when `sep` is empty. */
+    tsplitsep: (s: string, sep: string) => string[];
+    /** `UnicodeScalars(s)`: the code points of `s`, which is conditioned (no
+     *  lone surrogate). */
+    tscalars: (s: string) => number[];
+    /** `IntegerString(n, base)` of a safe integer `n` and a base from 2 to
+     *  36: the digits of `n` in `base`, with its sign. Another operand is an
+     *  error value of the interpreter, or (beyond the safe integer range) the
+     *  text of a double that need not be the integer it stands for. */
+    tintstr: (n: number, base: number) => string;
     /** `StringJoin(l, sep)` of a list of strings: each element conditioned
      *  as the engine boxes it, then joined. An input list is read here only,
      *  so its elements are conditioned here and not at the entry. */
@@ -84055,6 +85290,57 @@ export declare function finiteCommutatorLength(s: FiniteGroupSession, x: number,
  * already represented in the lattice index.
  */
 export declare function finiteSubgroupConjugacyClasses(s: FiniteGroupSession, g?: FiniteSubgroup): readonly (readonly FiniteSubgroup[])[];
+import type { ComputeEngine as IComputeEngine } from './global-types.js';
+import { type ContainmentState } from './contained-writes.js';
+/**
+ * The fields of the engine that an Epsil run sets for its duration: the
+ * batch, the library spelling, the hooks of the statement loop, the debug
+ * hooks, the declaration-route marker and the import resolver. Each one is
+ * read by engine code that the run reaches (see its documentation in
+ * `types-engine.ts`).
+ */
+declare const RUN_FIELDS: readonly ["_epsilBatchId", "_epsilLibraryName", "_epsilStatementResultHook", "_epsilUndecidedPredicateHook", "_epsilStatementTimeLimitMs", "_epsilStatementRunner", "_epsilStatementCheck", "_epsilDebugHooks", "_epsilDebugRun", "_epsilDeclarationRoute", "importResolver"];
+type RunFieldName = (typeof RUN_FIELDS)[number];
+/**
+ * The state of an Epsil run on an engine: the values of its fields
+ * (`RUN_FIELDS`) and the contained runs in progress (`containWrites`).
+ *
+ * An asynchronous run (`executeEpsilAsync()`, `applyEpsilAsync()`) waits
+ * for the evaluation of its statements, and other work can run on the
+ * engine meanwhile. So the state of the run is on the engine only during
+ * the synchronous parts of the run: the parts of its driver, and the slices
+ * of the asynchronous evaluations that it started, which carry it
+ * (`AsyncEvaluation.epsilRun`, `runWithEvaluationEffects()`). During a
+ * wait, the engine holds the state outside the run.
+ */
+export type EpsilRunFields = Pick<IComputeEngine, RunFieldName> & {
+    containment: ContainmentState;
+};
+type Engine = Pick<IComputeEngine, RunFieldName>;
+/** The run state on `ce` now. */
+export declare function readEpsilRun(ce: Engine): EpsilRunFields;
+/** Put the run state `fields` on `ce`. */
+export declare function writeEpsilRun(ce: Engine, fields: EpsilRunFields): void;
+/**
+ * The run state on `ce` when a run is in progress, for an asynchronous
+ * evaluation that starts now (`beginAsyncEvaluation()`), or `undefined`
+ * outside a run: an evaluation that the host starts outside a run carries
+ * no state, and its slices leave the fields of the engine as they are.
+ *
+ * A run is in progress when a batch is (`executeEpsil()`), or when debug
+ * hooks are installed (`applyEpsilAsync()` runs no batch).
+ */
+export declare function captureEpsilRun(ce: Engine): EpsilRunFields | undefined;
+/**
+ * Run `fn` with the run state `run` on `ce`, and put back the state that
+ * was there when it returns or throws. The changes that `fn` makes to the
+ * fields are kept in `run`, so that the next slice of the run sees them (a
+ * statement of a `Program` sets the declaration-route marker in one slice
+ * and restores it in a later one). With `run` `undefined`, or already in
+ * place, this is `fn()`.
+ */
+export declare function withEpsilRun<T>(ce: Engine, run: EpsilRunFields | undefined, fn: () => T): T;
+export {};
 import type { IComputeEngine, Expression } from './global-types.js';
 /**
  * The functions whose result jumps at a point, so that the float of an
@@ -84628,7 +85914,11 @@ export type InferResult = {
  * - `signature` replaces the signature.
  * - `addSignature` adds an overload: the new signature is the intersection
  *   `old & addSignature`. A call that matches both arms resolves to the old
- *   arm first.
+ *   arm first. The extension throws when an arm declares a position
+ *   `broadcastable<T>` and the new overload set takes a list whole there
+ *   (another arm takes a list at that position, two arms declare different
+ *   element types there, or the arms have different result types): a call
+ *   that resolves to that arm would give the list whole to the handler.
  *
  * In both cases the new signature must be a subtype of the old one, so that
  * every call that was valid stays valid. For example `(value, value*) -> set`
@@ -84645,7 +85935,8 @@ export type InferResult = {
  * An extension that replaces one of these handlers is treated as a user
  * definition with the same name, as a plain `ce.declare()` is. The `compile`
  * field of the patch (`'inherit'` or a handler) lets such an extension keep
- * the library lowering for compilation.
+ * the library lowering for compilation, and `calculus: 'inherit'` lets it keep
+ * the library calculus (`D`, `Series`, `Integrate`).
  *
  * @category Definitions
  */
@@ -84664,9 +85955,25 @@ export type OperatorDefinitionPatch = Omit<OperatorDefinition, 'compile'> & {
      * A patch that replaces `evaluate` and states no `compile` declines to
      * compile the operator. Only the compiler reads this field: `D` and the
      * canonical folds treat a definition with another `evaluate` as a user
-     * definition.
+     * definition, unless `calculus: 'inherit'` is given.
      */
     compile?: 'inherit' | OperatorCompileHandler;
+    /**
+     * `'inherit'`: the new `evaluate` agrees with the library on what `D`,
+     * `Series` and `Integrate` read (the `derivative` and `canonical` of the
+     * library and the rule tables keyed on the operator name), so these treat
+     * the operator as the library one: `D(Sin(x), x)` stays `cos(x)`.
+     *
+     * Without it, an extension that replaces `evaluate` is a user definition
+     * for `D`, `Series` and `Integrate`.
+     *
+     * Throws, and installs nothing, when the definition would not keep the
+     * library `derivative`, `canonical`, `lazy`, `evaluateAsync` or
+     * element-wise mapping (replaced by the patch or by an earlier extension;
+     * the library's own `derivative`, spread from its definition, is fine), and
+     * on an operator that extends no library definition.
+     */
+    calculus?: 'inherit';
 };
 export interface IComputeEngine {
     /** The LatexSyntax instance used for LaTeX parsing/serialization.
@@ -85129,6 +86436,17 @@ export interface IComputeEngine {
      * given at `_epsilStatementResultHook`. `undefined` outside such a run.
      * @internal */
     _epsilStatementRunner: EpsilStatementRunner | undefined;
+    /** The check of the `elementLimit` option of `executeEpsil()` or
+     * `executeEpsilAsync()`, set for the duration of the evaluation of its
+     * `Program`. `evaluateStatements` and `evaluateStatementsAsync` call it
+     * after each top-level statement whose value is not an error, with the
+     * statement, its index in the `Program` and its value. It returns the
+     * error value of the statement when a value is over the limit: the
+     * statement gets it, and the statements after it do not run. A field of
+     * the engine, for the reason given at `_epsilStatementResultHook`.
+     * `undefined` outside such a run.
+     * @internal */
+    _epsilStatementCheck: ((statement: Expression, programIndex: number, value: Expression) => Expression | undefined) | undefined;
     /** Absolute time (`Date.now()` epoch ms) beyond which evaluation should
      * not proceed, or `undefined` when no time limit is active. A derived view
      * of `_deadlineFrame` (which adds attribution); prefer passing
@@ -85545,6 +86863,12 @@ export interface IComputeEngine {
      * that walk (`awaitAsyncOnlyDescendants`, `boxed-function.ts`).
      * @internal */
     _hasAsyncOnlyOperator: boolean;
+    /** Set once the host has declared a collection with an asynchronous
+     * handler (`asyncIterator`, `atAsync` or `containsAsync`). Until then the
+     * asynchronous route does not look for such a collection in the tree of
+     * a view (`readsAsyncHostCollection()`, `async-only-descendants.ts`).
+     * @internal */
+    _hasAsyncHostCollection: boolean;
     /** Per-engine state for construction-local boxing repairs.
      * @internal */
     readonly _boxingState: EngineBoxingState<Scope>;
@@ -85702,6 +87026,65 @@ export interface IComputeEngine {
         label?: string;
     }, fn: () => T extends Promise<unknown> ? never : T): T;
     /**
+     * Run `fn` with a budget of `limit.nodes` nodes for the symbolic
+     * differentiations it makes (the evaluation of `D` and `Derivative`, and
+     * the closed form that a compilation looks for). The search for a closed
+     * form costs time in proportion to the nodes it builds; the host sets how
+     * much of it an expression is worth. The differentiations that another
+     * computation makes for itself (an integral, a limit, a series, a
+     * residue, a fit) are not limited and take nothing from the budget.
+     *
+     * A differentiation takes from the budget the nodes of the results it
+     * builds, each node once, or the number of nodes of its largest result
+     * when that is more. One that needs more than the budget has left
+     * declines: `D(…)` stays unevaluated, as when there is no closed form,
+     * and nothing throws. Read {@link derivativeBudgetSpent} to tell the two
+     * cases apart. Spans nest: a differentiation is limited by the smallest
+     * remaining budget and counts against each. A budget above the engine's
+     * own limit of 25,000 nodes for one differentiation does not raise that
+     * limit.
+     *
+     * A node is an opaque unit: the count is the same on every machine for
+     * one differentiation on one engine state, and it is not comparable
+     * across engine versions. A decline that a budget caused is not kept in a
+     * memo, so the same derivative closes outside the span.
+     *
+     * **⚠️ `fn` MUST be synchronous**, as for `withTimeLimit`.
+     */
+    withDerivativeBudget<T>(limit: {
+        nodes: number;
+        label?: string;
+    }, fn: () => T extends Promise<unknown> ? never : T): T;
+    /**
+     * True inside a `withDerivativeBudget` span (or a span nested in one)
+     * when a differentiation declined because of the budget of the current
+     * span or of an enclosing one; false otherwise, and always false outside
+     * any span.
+     *
+     * An unevaluated `D(…)` in a result then means "too large for the
+     * budget", not "no closed form". A host that stores results in a cache
+     * reads this before a write.
+     */
+    readonly derivativeBudgetSpent: boolean;
+    /**
+     * The number of nodes left in the budget of the innermost
+     * `withDerivativeBudget` span, or `undefined` when no such span is
+     * active. It is never negative: a differentiation that declines because
+     * of this budget leaves 0 in it, and with 0 left every later
+     * differentiation of the span declines. A differentiation is limited by
+     * the smallest number left in the budgets of the enclosing spans, so it
+     * can decline because of an enclosing span while this number is above 0;
+     * {@link derivativeBudgetSpent} is then true.
+     *
+     * Read inside the callback, `nodes - ce.derivativeNodesLeft` is what the
+     * differentiations of the span took. A budget of that number closes the
+     * same differentiations on the same engine state, which is how a host
+     * sizes its budget. It is not the size of the evaluated result: the
+     * evaluation of a derivative that calls user functions writes out their
+     * bodies after the differentiation, so the result can have more nodes.
+     */
+    readonly derivativeNodesLeft: number | undefined;
+    /**
      * The number of milliseconds left before the earliest deadline of the
      * active `withTimeLimit` spans (an enclosing span preempts a later inner
      * limit), and `0` or less once that deadline has passed. `Infinity` when
@@ -85768,6 +87151,9 @@ export interface IComputeEngine {
         ms?: number;
         steps?: number;
         allocation?: number;
+        /** The budget of nodes of the differentiations of the span
+         * (`DerivativeBudget` in `common/interruptible.ts`). */
+        derivativeNodes?: number;
         label?: string;
         ruleSteps?: boolean;
         /** Set by `withStepBudget` only: see `StepBudget.host`. */
@@ -86452,8 +87838,11 @@ export interface IComputeEngine {
     _declareSymbolValue(name: MathJsonSymbol, def: Partial<ValueDefinition>, scope?: Scope): BoxedDefinition;
     /**
      * For internal use. Use `ce.declare()` instead.
+     *
+     * `accept` is called with the new operator definition before the
+     * declaration commits; when it throws, the previous binding is put back.
      * @internal */
-    _declareSymbolOperator(name: string, def: OperatorDefinition, scope?: Scope): BoxedDefinition;
+    _declareSymbolOperator(name: string, def: OperatorDefinition, scope?: Scope, accept?: (operator: BoxedOperatorDefinition) => void): BoxedDefinition;
     /**
      * The symbol denoting `scope`'s OWN binding for `name` — how a binder's
      * variable (a `Function` parameter, a `Sum` index, `D`'s variable) is built.
@@ -86584,6 +87973,22 @@ export interface IComputeEngine {
     _activeSymbolOracle: ((symbol: MathJsonSymbol) => SymbolResolution | undefined) | undefined;
     /** The declared type of an active shadowed parameter, if any. @internal */
     _shadowedParameterType(name: string): Type | undefined;
+    /** Record, on the frame of the function literal pushed last, the names
+     * that its body assigns or binds again (`assignedNamesOf()`,
+     * `type-test-narrowing.ts`). @internal */
+    _noteAssignedNames(names: ReadonlySet<string>): void;
+    /** Record, on the frame of the `Block` pushed last, its locals that a type
+     * test can narrow (`narrowableLocals()`, `type-test-narrowing.ts`): a
+     * function that computes them, called by the first type test of a local of
+     * the block. @internal */
+    _noteNarrowableLocals(names: () => ReadonlySet<string>): void;
+    /** The type of `name` when a type test can narrow it
+     * (`typeTestNarrowings()`): the declared type of a parameter of the
+     * function literal being boxed that the body never assigns or binds again,
+     * or the type of the binding of a narrowable local of a `Block`
+     * (`_noteNarrowableLocals()`). `undefined` otherwise.
+     * @internal */
+    _narrowableType(name: string): Type | undefined;
     /** True when `def` is the binding of a parameter of a function literal
      * that is being boxed. @internal */
     _isEnclosingParameter(def: BoxedValueDefinition): boolean;
@@ -87471,6 +88876,7 @@ export declare class _Parser implements Parser {
     popSymbolTable(): void;
     addSymbol(id: string, type: BoxedType | TypeString): void;
     private _reversedIntervalDepth;
+    private _reversedIntervalBodyLevel;
     private _splitLetterRun;
     /** The index after the last authored `\mathrm{Nothing}` that a primary
      * kept, or -1. A group that ends after this index and gives `Nothing`
@@ -87745,8 +89151,40 @@ export declare class _Parser implements Parser {
      * `log_2` candidate would miss the `log` claim).
      */
     isFunctionTriggerName(name: string): boolean;
+    /**
+     * How `word` is declared, for the entries that yield to a declaration
+     * (`CommonEntry.yieldsToDeclaration`): as a `'function'`, or as a `'value'`
+     * of another type. `undefined` when no declaration takes the word.
+     *
+     * Only an explicit declaration takes a word: `ce.declare()`, `ce.assign()`,
+     * a name bound by the expression being parsed, or a fact of the
+     * `resolveSymbol` handler. A name whose type the engine inferred from an
+     * earlier use does not count, so reading an expression does not change how
+     * a later one is read. A macro is a value: the parser does not read a
+     * macro as a function.
+     */
+    private triggerWordDeclaration;
+    /**
+     * Whether the entries that yield to a declaration
+     * (`CommonEntry.yieldsToDeclaration`) yield the trigger word `word`, which
+     * ends before the token at `next`.
+     *
+     * A declared function takes the word in every position:
+     * `\operatorname{gcd}(x, y)` is a call of the declared `gcd`. A declared
+     * value takes the word except directly before an opening parenthesis, in
+     * any spelling (`(`, `\lparen`, `\left(`, `\bigl(`): with `mean` declared
+     * as a number, `\mathrm{mean}+1` is `mean + 1`, and `\operatorname{mean}(x)`
+     * is still `Mean(x)`, which is the LaTeX the serializer writes for `Mean`.
+     * A subscript or a superscript between the word and the parenthesis gives
+     * the word to the value: with `log` declared as a number,
+     * `\operatorname{log}_2(x)` is not a logarithm. The command (`\gcd`,
+     * `\max`, `\log_2`) is not a trigger word and is not affected.
+     */
+    private triggerWordYields;
     /** @internal See {@link Parser._hasDictionaryName}. */
     _hasDictionaryName(name: string): boolean;
+    /** @internal See {@link Parser._atFunctionCall}. */
+    _atFunctionCall(): boolean;
     /**
      * Shared emission point for a symbol *reference*: records an
      * `undeclared-symbol` diagnostic iff `id` does not resolve (see
@@ -87833,10 +89271,11 @@ export declare class _Parser implements Parser {
      *
      * `[empty, '\\sqrt', '\\sqrt{', '\\sqrt{2', '\\sqrt{2}']`
      *
-     * A white-space token directly before a `_` adds nothing to the strings,
-     * and no entry ends at it: LaTeX ignores that space, so `\mathbb{R} _{>0}`
-     * matches the trigger `\mathbb{R}_{>0}` as `\mathbb{R}_{>0}` does. The
-     * count of an entry includes the skipped space.
+     * A white-space token around a script, as `triggerTokens()` says, adds
+     * nothing to the strings, and no entry ends at it: LaTeX ignores that
+     * space, so `\mathbb{R} _{> 0}` matches the trigger `\mathbb{R}_{>0}` as
+     * `\mathbb{R}_{>0}` does. The count of an entry includes the skipped
+     * space.
      *
      */
     lookAhead(): [count: number, tokens: string][];
@@ -88192,6 +89631,12 @@ export declare class _Parser implements Parser {
      * that holds an authored `\mathrm{Nothing}` is an argument.
      */
     parseBraceArguments(): ReadonlyArray<MathJsonExpression> | null;
+    /**
+     * Parse the body of an enclosure. In the body of a reversed interval,
+     * record its depth and its level in `_boundaries`, which
+     * `_atInfixInReversedInterval()` reads.
+     */
+    private parseEnclosureBody;
     /**
      * An enclosure is an opening matchfix operator, an optional expression,
      * optionally followed multiple times by a separator and another expression,
@@ -88653,6 +90098,24 @@ export declare class _Parser implements Parser {
      * context (postfix operator lacking an argument, for example)
      */
     parseSyntaxError(): MathJsonExpression;
+    /**
+     * Scripts on the left of a base: `_p^qx` is `Prescript(x, p, q)`, and
+     * `{}^{14}_{6}C` is `Prescript(C, 6, 14)` (the `{}` before them is white
+     * space, see `skipSpace()`). A missing script is `Nothing`. There is at
+     * most one subscript and one superscript, in either order. The base is the
+     * next primary with its own scripts and postfix operators: `_p^qx_r^s` is
+     * `Prescript(Power(x_r, s), p, q)`.
+     *
+     * The scripts start the input or a group, or follow an opening bracket, a
+     * separator or an empty group `{}` (`prescriptMayStartAt()`). After an
+     * operator, a script is a script of the operator, as in TeX
+     * (`M\otimes_R N`), and `a+{}_nC_k` is the spelling of a prescript there.
+     * After an operand, a script is a script of that operand
+     * (`parseSupsub()`). When no base follows the scripts (`_1`, `(_1)`,
+     * `_1 + x`), or a script repeats, nothing is read, and the `_` keeps its
+     * reading as the symbol `_`.
+     */
+    private parsePrescript;
     /**
      * <primary> :=
      *  (<number> | <symbol> | <environment> | <matchfix-expr>)
@@ -89695,6 +91158,39 @@ export type ParseLatexOptions = NumberFormat & {
      */
     bareLogBase?: 10 | 'e';
     /**
+     * How `p \pm q` and `p \mp q` are read (also spelled `±`, `\plusmn`, `∓`,
+     * and, in the lenient grammar, `+-` and `-+`).
+     *
+     * - `"measurement"`: `p \pm q` is `["Measurement", p, q]`, a value with an
+     *   uncertainty (`3 \pm 0.1`), and `p \mp q` is `["MinusPlus", p, q]`.
+     * - `"branches"`: `p \pm q` is `["PlusMinus", p, q]`, the two values
+     *   `p - q` and `p + q`, as in the quadratic formula:
+     *   `x=\frac{-b\pm\sqrt{b^2-4c}}{2}` is
+     *   `["Equal", "x", ["Divide", ["PlusMinus", ["Negate", "b"], ["Sqrt", …]], 2]]`.
+     *   `p \mp q` is `["Negate", ["PlusMinus", ["Negate", p], q]]`, the values
+     *   `p + q` and `p - q`.
+     *   The right operand ends where the right operand of `-` ends, and a term
+     *   added or subtracted after it goes to the left operand: `a \pm b + c`
+     *   is `["PlusMinus", ["Add", "a", "c"], "b"]`, the values of `a ± b + c`.
+     *   A sign with no left operand has a left operand of 0: `\pm 2` is
+     *   `["PlusMinus", 0, 2]`, and the lenient grammar does not report it as
+     *   `ambiguous-sign`.
+     *
+     * A `PlusMinus` evaluates to the tuple `(p - q, p + q)`, and the `∓` form
+     * to `(p + q, p - q)`. An operation on two such tuples pairs their
+     * elements, so the upper signs of `±` and `∓` in one formula go together:
+     * `\cos(a \pm b) - (\cos a \cos b \mp \sin a \sin b)` is `(0, 0)`. A
+     * product, a quotient or a power of a tuple is a tuple too, but a sum is
+     * not: `2 \cdot \pm 3 + 1`, `(a \pm b) + c` and `a \pm b \pm c` have no
+     * value (an `incompatible-type` error) when the operands are numbers.
+     *
+     * `PlusMinus` is written `p\pm q`, so a host that stores the written LaTeX
+     * passes `"branches"` again when it parses that LaTeX.
+     *
+     * **Default:** `"measurement"`
+     */
+    plusMinus?: 'measurement' | 'branches';
+    /**
      * The tolerance used when validating inferred range steps from sampled
      * elements (e.g. `[0, 0.1, 0.2, \ldots, 1]`). Two consecutive differences
      * are considered equal when they differ by less than this value.
@@ -89880,6 +91376,10 @@ export interface Parser {
      * argument (`\operatorname{log}_2(x)` is `Log(x, 2)`) — so subscript
      * absorption must not fold `name_sub` into a plain symbol and preempt the
      * function reading.
+     *
+     * A declared name is not claimed by an entry that reads it as another
+     * name: after `ce.declare('log', 'function')`, `\operatorname{log}` is the
+     * declared `log`, and it takes a subscript as any other name does.
      */
     isFunctionTriggerName(name: string): boolean;
     /**
@@ -89890,6 +91390,24 @@ export interface Parser {
      * (`\operatorname{var}` is `Variance`).
      */
     _hasDictionaryName?(name: string): boolean;
+    /**
+     * @internal
+     * Whether a dictionary entry reads a call at the current index. Only a
+     * name followed by an opening parenthesis, after an optional subscript,
+     * can be a call: an entry that reads an implicit argument (`\mathrm{tr}`)
+     * does not count without one. The first `kind: 'function'` entry that
+     * accepts the name decides, else the first `kind: 'expression'` entry:
+     * the reading is a call when it is an
+     * expression with an operator (`\operatorname{Li}_{n}(z)` is
+     * `PolyLog(n, z)`), or when a function entry gives a name and arguments
+     * follow (`\operatorname{erf}(z)`). A name with no arguments
+     * (`\mathrm{tr}`) and an entry that gives a symbol (`\mathrm{e}` is
+     * `ExponentialE`) are not calls. Only an entry whose trigger matches more
+     * than one token counts: a trigger of one token (`\mathrm`, which reads
+     * units) and an entry with no trigger match any name. The entries are
+     * tried speculatively: the index and the diagnostics are restored.
+     */
+    _atFunctionCall?(): boolean;
     pushSymbolTable(): void;
     popSymbolTable(): void;
     addSymbol(id: MathJsonSymbol, type: BoxedType | TypeString): void;
@@ -91063,6 +92581,16 @@ export declare function layoutOf(tokens: readonly string[]): Layout;
  */
 export declare function reportLineAmbiguities(tokens: readonly string[], expr: MathJsonExpression | null, emit: EmitAmbiguity, skippedTail?: string, isFunctionName?: (word: string) => boolean): void;
 /**
+ * True when the `_` or `^` at index `i` can start scripts on the left of a
+ * base (`parsePrescript()` in `parse.ts`): at the start of the input or of a
+ * group, after an opening bracket (`(`, `[`, `\{`, `\langle`, `\lvert`), a
+ * separator (`,`, `;`, `&`, `\\`), or an empty group `{}`. After an
+ * operator, a script is a script of the
+ * operator, as in TeX: `M\otimes_R N` and `a\equiv_n b` are not a
+ * `Prescript` of the right operand. Write `a+{}_nC_k` for one there.
+ */
+export declare function prescriptMayStartAt(tokens: readonly string[], i: number): boolean;
+/**
  * True when `lhs` juxtaposed with `rhs` is a parenthesized single name
  * followed by a parenthesized group with a comma, as in `(x)(1,2)` or
  * `(t)(cos t, sin t)`: the product of a scalar and a point, where a person
@@ -91223,6 +92751,16 @@ export type CommonEntry = {
      */
     latexTrigger?: LatexString;
     symbolTrigger?: string;
+    /**
+     * True for a function or expression entry that reads its `symbolTrigger`
+     * as another name (`gcd` is `GCD`, `sin` is `Sin`). The name that an entry
+     * reads is its `parse` when that is a name, else its `name`; an entry with
+     * a parse handler and no `name` reads another name. Such an entry yields
+     * to a declaration of the word (see `Parser.triggerWordYields()`). An entry
+     * that reads the word as itself (`GCD`, `Heaviside`, the entry of a host
+     * for a function that it declares) does not.
+     */
+    yieldsToDeclaration?: boolean;
 };
 export type IndexedSymbolEntry = CommonEntry & {
     kind: 'symbol';
@@ -92299,7 +93837,7 @@ export {};
 import type { DeclarationOrigin, EffectSet, Type, TypeParamsOption, TypeString } from '../common/type/types.js';
 import { BoxedType } from '../common/type/boxed-type.js';
 import type { MathJsonSymbol } from '../math-json/types.js';
-import type { ValueDefinition, OperatorDefinition, AssignValue, Expression, BoxedDefinition, DefinitionSearchResult, SymbolDefinitionInput, IComputeEngine, Scope, DeclareOptions, OperatorDefinitionPatch } from './global-types.js';
+import type { ValueDefinition, OperatorDefinition, AssignValue, Expression, BoxedDefinition, BoxedOperatorDefinition, DefinitionSearchResult, SymbolDefinitionInput, IComputeEngine, Scope, DeclareOptions, OperatorDefinitionPatch } from './global-types.js';
 export declare function lookupDefinition(ce: IComputeEngine, id: MathJsonSymbol): undefined | BoxedDefinition;
 /**
  * Reverse library search: map a plain-text concept query to a ranked list of
@@ -92310,7 +93848,11 @@ export declare function searchDefinitions(ce: IComputeEngine, query: string | st
 }): DefinitionSearchResult[];
 export declare function suggestOperatorName(ce: IComputeEngine, name: string): string | undefined;
 export declare function declareSymbolValue(ce: IComputeEngine, name: MathJsonSymbol, def: Partial<ValueDefinition>, scope?: Scope): BoxedDefinition;
-export declare function declareSymbolOperator(ce: IComputeEngine, name: string, def: OperatorDefinition, scope?: Scope): BoxedDefinition;
+export declare function declareSymbolOperator(ce: IComputeEngine, name: string, def: OperatorDefinition, scope?: Scope, 
+/** Called with the new operator definition once it is built, before the
+ * declaration commits (the value kind, the scope note, the state event).
+ * When it throws, the binding is put back as for a refused definition. */
+accept?: (operator: BoxedOperatorDefinition) => void): BoxedDefinition;
 export declare function getSymbolValue(ce: IComputeEngine, id: MathJsonSymbol): Expression | undefined;
 export declare function setSymbolValue(ce: IComputeEngine, id: MathJsonSymbol, value: Expression | boolean | number | undefined): void;
 export declare function declareType(ce: IComputeEngine, name: string, type: BoxedType | Type | TypeString, { alias, fromStatement, mint, typeParams, description, origin, }?: {
@@ -93009,7 +94551,7 @@ export declare function noteScopeDeclaration(scope: object): void;
 export declare function scopeChainDeclarationCount(scope: {
     parent: unknown;
 } | null | undefined): number;
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 import { ComputeEngine as ComputeEngineImpl } from './compute-engine/index.js';
 import type { IComputeEngine } from './compute-engine/types.js';
 /** The constructor (and statics) of {@link ComputeEngine}. */
@@ -93050,7 +94592,8 @@ export type { StepLabel } from './compute-engine/boxed-expression/explain-labels
 export { decodedPayload } from './compute-engine/boxed-expression/decoded-payload.js';
 import { isExpression, isNumber, isSymbol, isFunction, isString, isCharacter, isTensor, isDictionary, isObject, isMutableArray, isCollection, isIndexedCollection, numericValue, sym } from './compute-engine/boxed-expression/type-guards.js';
 export { isExpression, isNumber, isSymbol, isFunction, isString, isCharacter, isTensor, isDictionary, isObject, isMutableArray, isCollection, isIndexedCollection, numericValue, sym, } from './compute-engine/boxed-expression/type-guards.js';
-export { mapsEveryOperand } from './compute-engine/boxed-expression/definition-guards.js';
+import { mapsEveryOperand } from './compute-engine/boxed-expression/definition-guards.js';
+export { mapsEveryOperand };
 export type { BoxedNumber } from './compute-engine/boxed-expression/boxed-number.js';
 export type { BoxedSymbol } from './compute-engine/boxed-expression/boxed-symbol.js';
 export type { BoxedFunction } from './compute-engine/boxed-expression/boxed-function.js';
@@ -93107,12 +94650,13 @@ export interface ComputeEngineGlobal {
     canCompile: typeof canCompile;
     functionLiteralKey: typeof functionLiteralKey;
     createDocumentEnvironment: typeof createDocumentEnvironment;
+    mapsEveryOperand: typeof mapsEveryOperand;
 }
 export { createDocumentEnvironment };
 export type { DeclareDocumentInput, DocumentEnvironment, DocumentImports, } from './compute-engine/document-preparation/document-environment.js';
 export type { DocumentRowTypeContract, DocumentSourceRow, DocumentSyntax, PreparedDocumentDefinition, PreparedDocumentRevision, PreparedDocumentValuePass, } from './compute-engine/document-preparation/prepare-document.js';
 export type { DocumentTypeEvidence, DocumentTypePolicy, } from './compute-engine/document-preparation/type-policy.js';
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 import { ComputeEngine as ComputeEngineImpl } from './compute-engine/index.js';
 import type { IComputeEngine } from './compute-engine/types.js';
 /** The constructor (and statics) of {@link ComputeEngine}. */
@@ -94142,6 +95686,50 @@ export declare function prefixOperatorForSymbol(symbol: string): OperatorDef | u
 export declare function postfixOperatorForSymbol(symbol: string): OperatorDef | undefined;
 /** The canonical operator definition for a MathJSON operator name (serializer). */
 export declare function operatorDefByName(name: string): OperatorDef | undefined;
+import type { ComputeEngine } from '../compute-engine.js';
+import type { ImportResolver } from '../compute-engine/global-types.js';
+import type { MathJsonExpression } from '../math-json/types.js';
+/** The type of a declaration that writes none. */
+export type EpsilInlayHint = {
+    /** The offset after the declared name, where a type annotation goes
+     * (`let a▮ = 5`): an editor that inserts `: <type>` there writes the
+     * annotation. */
+    offset: number;
+    /** The end of the declaration statement (`let a = 5▮`), for an editor that
+     * shows the type at the end of the statement. */
+    end: number;
+    /** The name declared. */
+    name: string;
+    /** The type, in the syntax of a type annotation (`integer`,
+     * `list<real>`). */
+    type: string;
+};
+/**
+ * The types of the `let` and `const` declarations of `source` that write
+ * no type, in the order of the source.
+ *
+ * The type of a declaration is the type that `epsilCompletions()` gives the
+ * name: the type of a literal value, widened as the engine widens the value
+ * of a variable (`let a = 5` is `integer`, `let s = "ab"` is `string`); the
+ * type of a value made by the constructor of a nominal type of the source
+ * (`let c = Circle(1)`); and the declared result type of a function that
+ * the engine defines (`let r = sqrt(2)`, `let n = length(xs)`), except where
+ * a function that maps over a list may return a list. A declaration whose
+ * value is of another form, and one whose type is `any`, `unknown`,
+ * `expression`, `value` or `error`, has no hint. A `let` that declares a
+ * type (`let a: real = 5`), a declaration with no value (`let a`) and a
+ * function have no hint.
+ *
+ * The source is parsed and not evaluated. The options are those of
+ * `epsilCompletions()`.
+ */
+export declare function epsilInlayHints(ce: ComputeEngine, source: string, options?: {
+    typeNames?: readonly string[];
+    protocolNames?: readonly string[];
+    sumVariants?: Readonly<Record<string, string>>;
+    parseLatex?: (latex: string) => MathJsonExpression;
+    resolveImport?: ImportResolver;
+}): EpsilInlayHint[];
 import type { MathJsonExpression } from '../math-json/types.js';
 import type { ParsingDiagnostic } from './diagnostics.js';
 import type { BindingGroup } from './occurrences.js';
@@ -94437,6 +96025,10 @@ export declare class Lexer {
      * not skip over a `)` that appears inside a nested string literal within the
      * interpolation. The Phase 2 sub-parse tolerates this; a nested-string-aware
      * scan can be added then if needed.
+     *
+     * In a single-line string (`inLine`), a hole that reaches the end of its
+     * line without its `)` ends before the last `"` of the line, which then
+     * closes the string: `"n = \(n"` misses one `)`, not a `)` and a `"`.
      */
     private scanInterpolationSpan;
     /**
@@ -94735,9 +96327,9 @@ export interface ExecuteEpsilOptions {
      * runtime error. A name that the run declares (`let x = 1`) is a binding
      * of the scope of the run: it shadows a name of an outer scope, and the
      * run writes it. An array or an object that the run makes is writable.
-     * As for every run of `executeEpsilAsync()`, run no other evaluation on
-     * the engine until the run ends: a write of the host while the run waits
-     * is refused too.
+     * The seals are on the engine only while a part of the run executes: on
+     * `executeEpsilAsync()`, a write that other work makes while the run waits
+     * is not refused.
      *
      * Only the `interpret` mode keeps the writes: the option with the
      * `compile` or `compile-only` mode throws an `Error`, because compiled
@@ -94753,6 +96345,12 @@ export interface ExecuteEpsilOptions {
      * The count is the total of what the run makes, not the size of what is
      * still in memory: a list that is made and then dropped counts too, so
      * `xs = append(xs, i)` repeated `n` times counts about `n²/2` elements.
+     * A `join` that is evaluated (`ys = join(xs, xs)`) counts the elements of
+     * its operands, also when it keeps them in a lazy view and copies none,
+     * so `xs = join(xs, xs)` repeated `n` times counts about `2ⁿ⁺¹` elements;
+     * a finite lazy operand (`join(1..1000000, [0])`) counts in full.
+     * A `join` that a reduction reads one element at a time
+     * (`sum(join(xs, xs))`) makes no list, and its elements do not count.
      * The engine makes collections of its own as it evaluates (a sum, a
      * product), and they count too.
      *
@@ -94764,12 +96362,39 @@ export interface ExecuteEpsilOptions {
      * the run ends; `arrayFrom` and `stringRepeat` check the limit before
      * they allocate. On `executeEpsilAsync()`, the collections that another
      * evaluation on the engine makes while the run waits count too, and such
-     * an evaluation can be refused with the same error. The
-     * collections that the code of a
-     * compiled statement makes (the `compile` and `compile-only` modes) are
-     * not counted. A limit of an enclosing run still applies. `NaN`, a
-     * negative value or a value that is not an integer throws an `Error`. */
+     * an evaluation can be refused with the same error. A limit of an
+     * enclosing run still applies. `NaN`, a negative value or a value that is
+     * not an integer throws an `Error`.
+     *
+     * Only the `interpret` mode counts: the option with the `compile` or
+     * `compile-only` mode throws an `Error`, because compiled code does not
+     * count the collections that it makes. A limit of `Infinity` sets no limit
+     * and is accepted in each mode. */
     allocationLimit?: number;
+    /** The number of elements that a value of a top-level statement may
+     * have. After each top-level statement, the run counts the elements of
+     * the value of each top-level name that the statement declares or
+     * assigns (and of each name that a function of the program assigns),
+     * or, for a statement that writes no name, of the value of the
+     * statement. An operand of a list or a tuple is one element, and the
+     * operands of a list or a tuple in it count too: `[(1, 2), (3, 4)]` has
+     * 6 elements. Another collection counts its number of elements (a range,
+     * a set, a dictionary, a string, an array, a lazy collection), and one
+     * with no finite number of elements is over every limit. In the
+     * `compile` and `compile-only` modes, a value that compiled code made is
+     * counted on its JavaScript array, with no conversion.
+     *
+     * Over the limit, the statement has the error value `["Error", message,
+     * "element-limit"]` (reported as a `runtime-error` diagnostic when the
+     * statement is not the last), and the statements after it do not run.
+     * The names that the statement wrote keep their values. So `let L =
+     * [1, 2, 3, 4, 5, 6]` followed by `L = [1]` stops at the first statement
+     * with a limit of 5. A statement whose value is already an error is not
+     * checked. The limit is checked between statements only: it does not
+     * stop a statement that makes a large list, and the size of what a run
+     * makes in total is `allocationLimit`. `NaN`, a negative value or a value
+     * that is not an integer throws an `Error`; `Infinity` sets no limit. */
+    elementLimit?: number;
 }
 export interface ExecuteEpsilAsyncOptions extends ExecuteEpsilOptions {
     /** An abort of this signal stops the program: the promise of
@@ -94978,22 +96603,24 @@ export declare function executeEpsil(ce: ComputeEngine, source: string, options?
  * this function returns its promise: the deadline frame is read when the
  * call starts and put back in place for each part of the run.
  *
- * Between two statements, the run waits for the statement's evaluation. The
- * engine fields that the run sets (the batch id, the nested-statement hook,
- * the declaration-route marker) stay in place while it waits, because the
- * asynchronous parts of the statement read them after their own waits (a
- * nested statement of a block reports its error through the hook). The
- * deadline frame is the exception: the frame of the host's span is put back
- * only for the parts of the run, since other work on the engine during the
- * wait must not see a span that has closed (the evaluation of the statement
- * keeps the frame it read when it started).
+ * Between two statements, the run waits for the statement's evaluation,
+ * and other work can run on the engine meanwhile: an evaluation, a
+ * declaration, a second program. The state of the run (the batch, the
+ * hooks of its statements, the debug hooks, the import resolver, the seals
+ * of `containWrites`, the deadline frame) is on the engine only during the
+ * parts of the run: while it waits, the engine holds the state outside the
+ * run, and the evaluation of the statement puts the state of the run back
+ * in place for each of its own parts (`AsyncEvaluation.epsilRun`,
+ * `compute-engine/epsil-run-fields.ts`). So a declaration made by other
+ * work is not a statement of this program, an error of that work is not
+ * reported in its diagnostics, and a statement of that work does not call
+ * its debug hooks.
  *
- * So, until the promise settles, run no other evaluation or declaration on
- * this engine, and no second program: that work would see the fields of
- * this run (a declaration would be stamped as a statement of this program,
- * the error of a nested statement would be reported in its diagnostics),
- * and it would share the engine's current scope, in which the program runs
- * as on the synchronous route.
+ * Two things are shared with that work. The program runs in the engine's
+ * current scope, as on the synchronous route: a name that it defines is
+ * seen by that work as soon as it is defined. And the allocation budget of
+ * the run (`allocationLimit`) also counts the collections that work makes
+ * when it has no allocation budget of its own (`_asyncAllocationFrames`).
  */
 export declare function executeEpsilAsync(ce: ComputeEngine, source: string, options?: ExecuteEpsilAsyncOptions): Promise<ExecuteEpsilResult>;
 export interface ApplyEpsilAsyncOptions {
@@ -95045,9 +96672,9 @@ export interface ApplyEpsilAsyncOptions {
  * The promise rejects when the `signal` is aborted (a `CancellationError`),
  * and when a debug hook throws (its error).
  *
- * Until the promise settles, run no other evaluation on this engine: a
- * statement of that evaluation calls the debug hooks too
- * (`EpsilDebugHooks`).
+ * Other work can run on the engine while the application waits, as during
+ * a wait of `executeEpsilAsync()`: a statement of that work does not call
+ * the debug hooks.
  */
 export declare function applyEpsilAsync(ce: ComputeEngine, fn: Expression, args: ReadonlyArray<Expression>, options?: ApplyEpsilAsyncOptions): Promise<ExecuteEpsilResult>;
 /**
@@ -95066,7 +96693,7 @@ export declare function errorFrameChain(error: MathJsonExpression, written?: rea
 /**
  * Diagnostic codes shared by the Epsil lexer, parser, and presentation layer.
  */
-export type DiagnosticCode = 'asymmetric-operator-whitespace' | 'reserved-word' | 'binary-number-expected' | 'closing-bracket-expected' | 'decimal-number-expected' | 'dictionary-key-value-expected' | 'dictionary-entry-expected' | 'dictionary-arrow-expected' | 'brace-set-literal' | 'duplicate-dictionary-key' | 'eof-expected' | 'empty-verbatim-symbol' | 'end-of-comment-expected' | 'exponent-expected' | 'expression-expected' | 'expression-nesting-limit' | 'hexadecimal-number-expected' | 'invalid-symbol-name' | 'type-annotation-error' | 'type-variables-unsupported' | 'empty-type-parameter-clause' | 'duplicate-type-parameter' | 'duplicate-type-parameter-clause' | 'generic-clause-unsupported' | 'hold-literal-parameter' | 'bind-requires-hold' | 'unexpected-definition-attribute' | 'duplicate-definition-attribute' | 'type-declaration-not-top-level' | 'type-redefinition' | 'object-type-not-inline' | 'protocol-redefinition' | 'function-redefinition' | 'absence-marker-binding' | 'module-binding' | 'variable-redeclaration' | 'protocol-declaration-not-top-level' | 'protocol-name-expected' | 'protocol-member-keyword-missing' | 'protocol-member-signature-expected' | 'protocol-extends-member-conflict' | 'protocol-implementation-pending' | 'protocol-in-type-position' | 'misplaced-import' | 'misplaced-export' | 'import-not-first' | 'import-all-without-from' | 'invalid-import-specifier' | 'empty-import-list' | 'empty-export-list' | 'unsupported-export' | 'host-pragma-disabled' | 'error-directive' | 'format-directive-ignored' | 'format-failed' | 'runtime-error' | 'depends-on-failed' | 'static-type-error' | 'evaluation-canceled' | 'unknown-function' | 'unknown-module' | 'not-a-library-name' | 'print-not-available' | 'type-not-callable' | 'protocol-property-not-callable' | 'assign-in-condition' | 'chained-assignment' | 'assignment-to-library-function' | 'assignment-to-list-element' | 'add-to-target' | 'parallel-clause-not-first' | 'parallel-outer-write' | 'parallel-accumulator-read' | 'parallel-effect' | 'parallel-exit' | 'parallel-comprehension-write' | 'destructuring-bare-equal' | 'control-outside-loop' | 'undecided-predicate' | 'parameter-shadows-constant' | 'zero-index' | 'floor-division-comment' | 'latex-parsing-unavailable' | 'conditional-else-expected' | 'conditional-if-line-start' | 'match-case-arrow-expected' | 'match-case-separator' | 'match-alternative-binding' | 'match-multiple-rest' | 'match-irrefutable-case' | 'match-not-exhaustive' | 'equation-not-assignment' | 'unused-variable' | 'overwritten-before-read' | 'add-of-strings' | 'nominal-tuple-comparison' | 'list-changed-in-place' | 'add-to-one-element-list' | 'if-let-equal-expected' | 'if-let-irrefutable' | 'while-let-equal-expected' | 'while-let-irrefutable' | 'type-pattern-unsupported' | 'range-pattern-bounds' | 'range-pattern-step' | 'range-pattern-empty' | 'range-empty' | 'invalid-escape-sequence' | 'invalid-unicode-codepoint-string' | 'invalid-unicode-codepoint-value' | 'literal-expected' | 'multiline-string-expected' | 'multiline-whitespace-expected' | 'opening-bracket-expected' | 'primary-expected' | 'string-literal-opening-delimiter-expected' | 'string-literal-closing-delimiter-expected' | 'mapsto-arrow-expected' | 'mapsto-arrow-legacy' | 'parameter-name-mismatch' | 'pattern-binding-expected' | 'pattern-element-annotation' | 'default-value-invalid' | 'symbol-expected' | 'unbalanced-verbatim-symbol' | 'other-language-syntax' | 'unexpected-symbol';
+export type DiagnosticCode = 'asymmetric-operator-whitespace' | 'reserved-word' | 'binary-number-expected' | 'closing-bracket-expected' | 'decimal-number-expected' | 'dictionary-key-value-expected' | 'dictionary-entry-expected' | 'dictionary-arrow-expected' | 'brace-set-literal' | 'duplicate-dictionary-key' | 'eof-expected' | 'empty-verbatim-symbol' | 'end-of-comment-expected' | 'exponent-expected' | 'expression-expected' | 'expression-nesting-limit' | 'hexadecimal-number-expected' | 'invalid-symbol-name' | 'type-annotation-error' | 'type-variables-unsupported' | 'empty-type-parameter-clause' | 'duplicate-type-parameter' | 'duplicate-type-parameter-clause' | 'generic-clause-unsupported' | 'hold-literal-parameter' | 'bind-requires-hold' | 'unexpected-definition-attribute' | 'duplicate-definition-attribute' | 'type-declaration-not-top-level' | 'type-redefinition' | 'object-type-not-inline' | 'protocol-redefinition' | 'function-redefinition' | 'absence-marker-binding' | 'module-binding' | 'variable-redeclaration' | 'protocol-declaration-not-top-level' | 'protocol-name-expected' | 'protocol-member-keyword-missing' | 'protocol-member-signature-expected' | 'protocol-extends-member-conflict' | 'protocol-implementation-pending' | 'protocol-in-type-position' | 'misplaced-import' | 'misplaced-export' | 'import-not-first' | 'import-all-without-from' | 'invalid-import-specifier' | 'empty-import-list' | 'empty-export-list' | 'unsupported-export' | 'host-pragma-disabled' | 'error-directive' | 'format-directive-ignored' | 'format-failed' | 'runtime-error' | 'depends-on-failed' | 'static-type-error' | 'evaluation-canceled' | 'unknown-function' | 'unknown-module' | 'not-a-library-name' | 'print-not-available' | 'type-not-callable' | 'protocol-property-not-callable' | 'chained-assignment' | 'assignment-to-library-function' | 'assignment-to-list-element' | 'add-to-target' | 'parallel-clause-not-first' | 'parallel-outer-write' | 'parallel-accumulator-read' | 'parallel-effect' | 'parallel-exit' | 'parallel-comprehension-write' | 'destructuring-bare-equal' | 'control-outside-loop' | 'undecided-predicate' | 'parameter-shadows-constant' | 'zero-index' | 'floor-division-comment' | 'latex-parsing-unavailable' | 'conditional-else-expected' | 'conditional-if-line-start' | 'match-case-arrow-expected' | 'match-case-separator' | 'match-alternative-binding' | 'match-multiple-rest' | 'match-irrefutable-case' | 'match-not-exhaustive' | 'equation-not-assignment' | 'unused-variable' | 'overwritten-before-read' | 'add-of-strings' | 'nominal-tuple-comparison' | 'list-changed-in-place' | 'add-to-one-element-list' | 'if-let-equal-expected' | 'if-let-irrefutable' | 'while-let-equal-expected' | 'while-let-irrefutable' | 'type-pattern-unsupported' | 'range-pattern-bounds' | 'range-pattern-step' | 'range-pattern-empty' | 'range-empty' | 'invalid-escape-sequence' | 'invalid-unicode-codepoint-string' | 'invalid-unicode-codepoint-value' | 'literal-expected' | 'multiline-string-expected' | 'multiline-whitespace-expected' | 'opening-bracket-expected' | 'primary-expected' | 'string-literal-opening-delimiter-expected' | 'string-literal-closing-delimiter-expected' | 'mapsto-arrow-expected' | 'mapsto-arrow-legacy' | 'parameter-name-mismatch' | 'pattern-binding-expected' | 'pattern-too-short' | 'pattern-element-annotation' | 'default-value-invalid' | 'symbol-expected' | 'unbalanced-verbatim-symbol' | 'other-language-syntax' | 'unexpected-symbol';
 export type DiagnosticMessage = DiagnosticCode | [DiagnosticCode, ...any];
 /**
  * The parser will attempt to continue parsing even when an error is
@@ -95128,6 +96755,19 @@ export type ParsingDiagnostic = {
      * `message`.
      */
     code?: string;
+    /**
+     * The operands of the engine error that follow its code, as text, for a
+     * diagnostic that has a `code`: the name of the variable for
+     * `variable-redeclaration` (`['a1']` for `let a1 = 1; let (a1, c1) = (3,
+     * 4)`), `read-before-declaration`, `assignment-to-undeclared-variable`,
+     * `constant-assignment` and `read-only-import`, the expected and the actual
+     * type for `incompatible-type`. A host reads them to write its own message
+     * without reading the source at `range` or the description in the message. A
+     * diagnostic whose engine error has no operand after its code does not have
+     * the field, nor do `invalid-clause-definition` and `add-of-strings` (a sum
+     * of strings stands for several engine errors).
+     */
+    args?: string[];
     range: [start: number, end: number, position?: number];
     fixits?: Fixit[];
     notes?: DiagnosticNote[];
@@ -95169,6 +96809,7 @@ import type { ParsingDiagnostic } from './diagnostics.js';
  * function body can read a name declared after it.
  */
 export declare function checkableStatements(ast: MathJsonExpression, source: string, diagnostics: readonly ParsingDiagnostic[]): MathJsonExpression | null;
+export declare const LIBRARY_NAME_COUNTS: ReadonlyMap<string, number>;
 import type { MathJsonExpression } from '../math-json/types.js';
 import type { EffectSet } from '../common/type/types.js';
 import type { ComputeEngine } from '../compute-engine.js';
@@ -96529,14 +98170,15 @@ export declare class Parser {
      * type-parameter clause quantifies (G7 — the clause scopes over the head
      * only). `null` everywhere else. */
     private typeParamNames;
-    /** The `bind`-marked parameters of the parameter list most recently
-     * parsed (`parseParameterList`). Reset at every parameter list, so the
-     * consumer must take them (`takeBindParams`) IMMEDIATELY after its own
-     * parameter list — before parsing a body, whose nested definitions parse
-     * parameter lists of their own. */
-    private pendingBindParams;
-    /** Take (and clear) the `bind` markers of the parameter list just parsed. */
-    private takeBindParams;
+    /** The `bind`-marked and the `hold`-marked parameters of the parameter
+     * list most recently parsed (`parseParameterList`). Reset at every
+     * parameter list, so the consumer must take them (`takeParamMarkers`)
+     * IMMEDIATELY after its own parameter list — before parsing a body, whose
+     * nested definitions parse parameter lists of their own. */
+    private pendingParamMarkers;
+    /** Take (and clear) the `bind` and `hold` markers of the parameter list
+     * just parsed. */
+    private takeParamMarkers;
     /** Clause names resolved during one type subparse. The type parser provides
      * an exact answer where a text scan would have to guess about nested types,
      * shadowing, and names such as `T` versus `Tx`. */
@@ -96639,7 +98281,11 @@ export declare class Parser {
     private closingStringDelimiterFixit;
     /** Collect any lexical diagnostics carried by a token. A lexical
      * `closing-bracket-expected` is an unclosed `\(` hole of a string: the
-     * fixits of the parser do not apply to it, and the token then gets none. */
+     * fixits of the parser do not apply to it, and the string then gets none.
+     * The diagnostic of the hole names its `\(`; when the string is closed
+     * (`"n = \(n"`) and the brackets inside the hole are balanced, its fixit
+     * inserts the `)` at the end of the hole (one `)` would not close
+     * `"\(f(x"`). */
     private harvest;
     private wrap;
     /**
@@ -97297,6 +98943,8 @@ export declare class Parser {
      * `Dictionary` (the same carrier `DeclareType` uses for `alias`):
      *
      * - `hold: True` — the `hold` prefix;
+     * - `hold: ["e", …]` — without the prefix, the `hold`-marked parameters
+     *   (a list of strings); with the prefix, a marker is redundant;
      * - `bind: ["i", …]` — the `bind`-marked parameters (a list of strings);
      * - `commutative`/`associative`/`idempotent`/`involution: True` — the
      *   algebraic words of the specifier slot;
@@ -97307,9 +98955,10 @@ export declare class Parser {
      * two-operand shape.
      *
      * Consistency is diagnosed here and the offending piece dropped, so the
-     * definition parses on: a hold definition with a literal parameter
-     * (`hold-literal-parameter` — the literal would select the clause by an
-     * argument's VALUE, which a hold function never has); `bind` without `hold`
+     * definition parses on: a hold definition, or a definition with a `hold`
+     * parameter, with a literal parameter (`hold-literal-parameter` — the
+     * literal would select the clause by an argument's VALUE, and a hold
+     * function is single-clause); `bind` without `hold`
      * (`bind-requires-hold`); an algebraic word on a `hold` definition
      * (`unexpected-definition-attribute` — a hold function's calls are neither
      * reordered nor flattened). The engine re-checks all of these on the
@@ -97957,24 +99606,6 @@ export declare class Parser {
      */
     private checkAssignTarget;
     /**
-     * `if flag := true { … }` assigns and then uses the assigned value as the
-     * test. Positional `=` closed the IMPLICIT form of this trap — a bare `=` in
-     * a condition is now `Equal` — but `:=` is unconditional, so the explicit
-     * spelling still reaches here.
-     *
-     * A WARNING, not an error: `:=` is the deliberate assignment spelling, and
-     * refusing it in a position where the author typed it on purpose would
-     * repeat the mistake positional `=` was adopted to fix. Epsil has no
-     * `if init; cond` form, so the assigned value really is the test — which is
-     * what makes it worth remarking on.
-     *
-     * Scoped to the two positions that consume a value AS a boolean (an
-     * `if`/`while` condition, including the `a if c else b` ternary). A call
-     * argument or a collection element — `f(a := 1)`, `[a := 1]` — is odd but
-     * unambiguous, and the type system already handles it.
-     */
-    private checkConditionAssign;
-    /**
      * Whether a node's source begins with a bare-symbol token — the check that
      * keeps `isBindingTarget` honest about the *authored* syntax rather than the
      * reduced node.
@@ -98172,8 +99803,9 @@ export declare class Parser {
     private parseMemberCall;
     /** The parenthesized qualified field name `( Protocol . name )`, positioned
      * just after the `(` (P6). Anything that is not exactly SYMBOL `.` SYMBOL
-     * `)` takes the same `symbol-expected` recovery an ordinary bad field name
-     * does. */
+     * `)` takes the recovery of an ordinary bad field name, with the code of
+     * the token that is missing: `symbol-expected` for a name,
+     * `literal-expected` for the `.`, `closing-bracket-expected` for the `)`. */
     private parseQualifiedField;
     /** An index clause `[ i ]` applied to `base` → `["At", base, i]` (1-based). */
     private parseIndex;
@@ -98438,7 +100070,7 @@ import type { Token } from './tokens.js';
 /** One completion item. */
 export type EpsilCompletionItem = {
     label: string;
-    kind: 'fixit' | 'variable' | 'function' | 'type' | 'library-function' | 'library-constant' | 'keyword' | 'value';
+    kind: 'fixit' | 'variable' | 'function' | 'type' | 'library-function' | 'library-constant' | 'keyword' | 'value' | 'latex-command';
     /** The text inserted over the `range` of the completions, when it differs
      * from `label`. A fix-it has `edits` instead. */
     insertText?: string;
@@ -98503,6 +100135,13 @@ export type EpsilCompletionItem = {
      * `identityMatrix` at `[[0, 2], [8, 9]]`). Absent for a prefix match:
      * the first `range[1] - range[0]` characters of `label` matched. */
     matchRanges?: readonly [start: number, end: number][];
+    /** For a library name found by what it does (`adj` gives
+     * `conjugateTranspose`, whose description says "adjoint"): the keyword
+     * of its definition, or the word of the first paragraph of its
+     * description, that starts with the typed word. An editor that filters
+     * the items by their label itself filters this item by `matchedTerm`
+     * instead. */
+    matchedTerm?: string;
 };
 /** The completions at an offset of an Epsil source. */
 export type EpsilCompletions = {
@@ -98521,10 +100160,19 @@ export type EpsilCompletions = {
      * (`idM` gives `identityMatrix`, `invH` gives `inverseHaversine`: each
      * character continues a hump or starts a later one). A label that holds
      * the characters of the word in order, with a run that starts inside a
-     * hump, does not match (`fte` does not give `filter`). Within each of the
-     * two, the items are sorted by
+     * hump, does not match (`fte` does not give `filter`). Then, for a word
+     * of three characters or more, the library names found by what they do
+     * (`matchedTerm`): first those with a keyword that starts with the word
+     * (`antid` gives `integrate`), then those with a word of the first
+     * paragraph of the description that does (`adjoint` gives
+     * `conjugateTranspose` and `adjugateMatrix`). A word of the description
+     * that is in more than 20 of the library's descriptions (`return`,
+     * `matrix`) is not a search term, and a typed word that starts such a
+     * word (`ret`, `the`) searches the keywords only. Within each group, the items are sorted by
      * `rank`, then the names that may fit before those that cannot (`fit`),
-     * then locals before globals, then label. */
+     * then locals before globals, then the library names that Tycho's
+     * notebooks use most (`print`, `map`, `length`) before the others, then
+     * label. */
     items: EpsilCompletionItem[];
 };
 /** A type declared by the source, with what `likelyValues` needs. */
@@ -99167,6 +100815,8 @@ export { checkEpsil } from './epsil/check-epsil.js';
 export { epsilDiagnosticMessage } from './epsil/diagnostic-message.js';
 export { epsilCompletions } from './epsil/completion.js';
 export type { EpsilCompletionItem, EpsilCompletions, } from './epsil/completion.js';
+export { epsilInlayHints } from './epsil/inlay-hints.js';
+export type { EpsilInlayHint } from './epsil/inlay-hints.js';
 export { epsilSignatureHelp } from './epsil/signature-help.js';
 export type { EpsilSignature, EpsilSignatureHelp, EpsilSignatureParameter, } from './epsil/signature-help.js';
 export { epsilDefinition, epsilHover } from './epsil/hover.js';
@@ -99178,17 +100828,17 @@ export { canonicalLibraryName, epsilLibraryNames, epsilNameOf, } from './epsil/l
 export type { ApplyEpsilAsyncOptions, ExecuteEpsilOptions, ExecuteEpsilAsyncOptions, ExecuteEpsilResult, EpsilTopValue, EpsilTopFunction, EpsilStatementReport, } from './epsil/execute-epsil.js';
 export type { EpsilDebugHooks, EpsilDebugStatement, } from './compute-engine/types-debug.js';
 export type { CancellationCause } from './common/interruptible.js';
-export declare const version = "0.213.0";
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
+export declare const version = "{{SDK_VERSION}}";
 export { loadGroupTheory } from './compute-engine/library/group-theory.js';
 export type { GroupTheoryLoadOptions, GroupTheoryLoadReport, } from './compute-engine/library/group-theory.js';
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 export { loadIdentities, FUNGRIM_CORE, } from './compute-engine/fungrim/loader.js';
 export type { IdentitiesLoadOptions, IdentitiesLoadReport, IdentitiesRuleData, IdentitiesGuardUndecidedHandler, FungrimLoadOptions, FungrimLoadReport, FungrimRuleData, FungrimGuardUndecidedHandler, FungrimManifest, FungrimShellDeclaration, FungrimRuleClass, FungrimRuleTarget, FungrimMathJson, CompiledFungrimRule, GuardSpec, } from './compute-engine/fungrim/types.js';
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 export { loadIntegrationRules } from './compute-engine/rubi/loader.js';
 export type { IntegrationRulesLoadOptions, IntegrationRulesLoadReport, } from './compute-engine/rubi/loader.js';
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 export type { Interval, IntervalResult, BoolInterval, } from './compute-engine/interval/types.js';
 export { ok, point, containsExtremum, unionResults, mergeDomainClip, isPoint, containsZero, isPositive, isNegative, isNonNegative, isNonPositive, width, midpoint, getValue, unwrap, unwrapOrPropagate, enclose, stripEnclosure, finiteOperand, } from './compute-engine/interval/util.js';
 export { add, sub, mul, div, negate, _mul, } from './compute-engine/interval/arithmetic.js';
@@ -99199,7 +100849,7 @@ export { IntervalArithmetic, INTERVAL_RUNTIME_VERSION, } from './compute-engine/
 export { INTERVAL_KIND, encodeIntervalResult, broadcastIntervals, type IntervalKindCode, } from './compute-engine/compilation/broadcast.js';
 export type { BroadcastInputs, BroadcastOptions, } from './compute-engine/compilation/types.js';
 export { createIntervalRuntime, type IntervalRuntime, type StoredIntervalJavaScript, } from './compute-engine/compilation/interval-runtime.js';
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 /**
  * Entry point for `@cortex-js/compute-engine/latex-syntax`.
  *
@@ -99214,7 +100864,7 @@ export { LATEX_DICTIONARY, CORE_DICTIONARY, SYMBOLS_DICTIONARY, ALGEBRA_DICTIONA
 export type { LatexDictionaryEntry, LatexDictionary, SerializeLatexOptions, ParseLatexOptions, ApplicationContext, SymbolResolution, LatexString, Parser, Serializer, } from './compute-engine/latex-syntax/types.js';
 export type { ParseDiagnostic } from './compute-engine/types-kernel-serialization.js';
 export type { MathJsonExpression } from './math-json/types.js';
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 /**
  * The following properties can be added to any MathJSON expression
  * to provide additional information about the expression.
@@ -99462,8 +101112,8 @@ export declare const EMOJIS: RegExp;
 export declare function validateSymbol(s: unknown): 'valid' | 'not-a-string' | 'empty-string' | 'expected-nfc' | 'unexpected-mixed-emoji' | 'unexpected-bidi-marker' | 'unexpected-script' | 'invalid-first-char' | 'invalid-char';
 export type { MathJsonExpression, MathJsonAttributes, MathJsonNumberObject, MathJsonSymbolObject, MathJsonStringObject, MathJsonFunctionObject, MathJsonDictionaryObject, MathJsonSymbol, } from './math-json/types.js';
 export { isSymbolObject, isStringObject, isFunctionObject, stringValue, operator, operand, symbol, mapArgs, dictionaryFromExpression, } from './math-json/utils.js';
-export declare const version = "0.213.0";
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
+export declare const version = "{{SDK_VERSION}}";
 export { factorRationalPolynomial } from './compute-engine/polynomial/factor-rational.js';
 export type { RationalFactorOptions, RationalFactorization, RationalPolynomialFactor, } from './compute-engine/polynomial/factor-rational.js';
 export type { RationalCoefficient } from './compute-engine/polynomial/exact-field.js';
@@ -99489,7 +101139,7 @@ export { gcd as bigintGcd, lcm as bigintLcm, canonicalInteger as bigintCanonical
 export { gcd as bignumGcd, lcm as bignumLcm, factorial2 as bignumFactorial2, isInMachineRange, } from './compute-engine/numerics/numeric-bignum.js';
 export { gamma, gammaln, erfInv, erfc, erf, bigGammaln, bigGamma, bigDigamma, bigTrigamma, bigPolygamma, bigBeta, bigZeta, bigLambertW, digamma, trigamma, polygamma, beta, zeta, lambertW, besselJ, besselY, besselI, besselK, airyAi, airyBi, fresnelS, fresnelC, sinc, } from './compute-engine/numerics/special-functions.js';
 export { gamma as complexGamma, gammaln as complexGammaln, } from './compute-engine/numerics/numeric-complex.js';
-export declare const version = "0.213.0";
+export declare const version = "{{SDK_VERSION}}";
 export { createJavaScriptRuntime, RUNTIME_VERSION as runtimeVersion, } from './compute-engine/compilation/javascript-runtime.js';
 export { SYS_HELPERS as sysHelpers } from './compute-engine/compilation/javascript-runtime.js';
 export type { JavaScriptRuntime, JavaScriptRuntimeOptions, RuntimeFrameInput, StoredJavaScript, } from './compute-engine/compilation/javascript-runtime.js';

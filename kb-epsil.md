@@ -1665,6 +1665,20 @@ Every **other** symbol in the expression is **free**: its value always applies
 under evaluation. So with `a := 3` as well, `\frac{d}{dx}(a\,x^2)` is `6x` —
 the free `a` resolves, the bound `x` does not.
 
+An integral with no limits and no written variable is the exception. Its
+variables are the symbols of the integrand that have **no** value, so a symbol
+with an assigned value is not one of them. Write the variable to integrate in
+such a symbol:
+
+```js
+ce.assign('x', 5);
+ce.box(['Integrate', ['Power', 'x', 2]]).evaluate().print();
+// ➔ int(x^2)  (no variable: x has a value)
+
+ce.box(['Integrate', ['Power', 'x', 2], 'x']).evaluate().print();
+// ➔ 1/3 * x^3
+```
+
 `D`, `Integrate`, `Limit` and `Series` work on a formula, and their variable is
 a variable of that formula. When a free symbol holds a formula in that
 variable, they work on its value, and the variable's name in the value denotes
@@ -2421,8 +2435,10 @@ A point is in the type of each free variable: after `ce.declare('n', 'integer')`
 integer. When an assumption names a free variable, no point is used and the
 result is `'identical'` or `'undecided'`.
 
-**The identity is on the domain of the free variables**: the assumptions about
-them and their types. The proof simplifies each side with these facts, so a
+**When each free variable is known to be non-negative, the identity is on its
+domain**: the assumptions about the variables and their types. Two expressions
+that differ at a sample point are sampled again at non-negative points that are
+in the type of each variable and at which each assumption is `True`. So a
 question with a domain, such as "with \\( x > 0 \\), simplify
 \\( \\sqrt\{x^2\} \\)", can check the answer of a reader.
 
@@ -2432,14 +2448,19 @@ ce.assume(ce.parse('x > 0'));
 console.log(ce.parse('\\sqrt{x^2}').isIdenticallyEqual(ce.parse('x')));  // true
 console.log(ce.parse('|x|').checkIdentity(ce.parse('x')).result);        // "identical"
 console.log(ce.parse('\\sqrt{x^2}').isIdenticallyEqual(ce.parse('-x'))); // undefined
+console.log(ce.parse('\\ln((x-1)^3)').isIdenticallyEqual(ce.parse('3\\ln(x-1)'))); // undefined
 ```
 
-A type such as `real<0..>` gives the same result. The domain is used only when
-each free variable is known to be non-negative, because some rules of
-`simplify()` are wrong at a negative number: with \\( x \\ne 0 \\),
-\\( x > -1/2 \\) or \\( x > y \\), the result stays `undefined`. A form that
-`simplify()` does not reduce stays undecided too: with \\( x > 0 \\),
-\\( \\sqrt\{x^2\}+1 \\) against \\( x+1 \\) is `undefined`.
+The last two pairs differ in the domain: \\( \\ln((x-1)^3) \\) and
+\\( 3\\ln(x-1) \\) differ at \\( x = 1/2 \\). A type such as `real<0..>` gives
+the same results. Another domain is not used: with \\( x \\ne 0 \\),
+\\( x > -1/2 \\) or \\( x > y \\), \\( \\sqrt\{x^2\} \\) against \\( x \\) stays
+`undefined`. A `true` needs agreement at 20 or more points of the domain, and
+the random points are in \\( [0, 1000] \\): a domain that holds few of them,
+such as `real<0..2>`, \\( 0 < x < 1 \\) or \\( x > 2000 \\), gives `undefined`
+too. As for the sampling on the whole line, a `true` is a very strong
+indication, not a proof: a difference on a small part of the domain can be
+missed.
 
 
 ### Smart Comparison: `is()`
@@ -3506,13 +3527,43 @@ The count is the total of what the run makes, not the size of what is still in
 memory: a collection that the program makes and then drops counts too, so
 `xs = append(xs, i)` repeated `n` times counts about `n²/2` elements. A lazy
 collection counts only the elements that are made: `sum(join(xs, xs))` reads
-the elements one at a time and makes no list. A collection is counted when it
+the elements one at a time and makes no list. But a `join` that is evaluated,
+as in `ys = join(xs, xs)`, counts the elements of its operands, also when it
+keeps them in a lazy view and copies none: such views can share their
+operands, so `xs = join(xs, xs)` repeated `n` times counts about `2ⁿ⁺¹`
+elements. A collection is counted when it
 is made, so one operation can make one collection past the limit before the
 run ends; `arrayFrom` and `stringRepeat` check the limit before they allocate.
 On `executeEpsilAsync()`, the collections that another evaluation on the engine
 makes while the run waits count too.
-The collections that the code of a compiled statement makes (the `compile` and `compile-only` modes) are not
-counted.
+
+Only the `interpret` mode counts: compiled code does not count the collections
+that it makes, so `allocationLimit` with the `compile` or `compile-only` mode
+throws an `Error`. A limit of `Infinity` sets no limit and is accepted in each
+mode.
+
+The option `elementLimit` bounds the size of each value that the program
+keeps, not the total that it makes. After each top-level statement, the run
+counts the elements of the value of each top-level name that the statement
+declares or assigns, or the value of the statement when it writes no name. An
+operand of a list or a tuple is one element, and the operands of a nested list
+or tuple count too: `[(1, 2), (3, 4)]` has 6 elements. Another collection
+counts its number of elements. Over the limit, the statement gets the error
+value `["Error", message, "element-limit"]` and no later statement runs, so a
+program cannot make a large list and then make it small again:
+
+```js
+const result = executeEpsil(ce, 'let L = [1, 2, 3, 4, 5, 6]\nL = [1]\nL', {
+  mode: 'compile',
+  elementLimit: 5,
+});
+result.value.op2.string;
+// ➔ "element-limit"
+```
+
+The check is in each mode. In the `compile` and `compile-only` modes, it counts
+the JavaScript arrays that compiled code made, with no conversion. It runs
+between statements: it does not stop a statement while it makes a large list.
 
 ## Asynchronous Evaluation
 
@@ -7182,6 +7233,15 @@ other overload can take a list there whole. With
 `'(number, any*) -> boolean'`, `any*` takes a list whole, so the mapping ends
 and `IsPrime([5, 7])` is an `incompatible-type` error.
 
+An extension is refused when an overload declares a position
+`broadcastable<T>` and the extended operator would take a list whole there:
+another overload takes a list at that position, two overloads declare
+different element types there, or the overloads have different result types.
+A call that resolves to that overload would otherwise give the list whole to
+the handler. With `H` declared `(list<number>) -> number`,
+`ce.declare('H', { addSignature: '(broadcastable<number>, string) -> number' }, { extend: true })`
+throws, and the old definition stays.
+
 A copy declared under another name keeps that name. After
 `const { name, ...sin } = ce.lookupDefinition('Sin').operator; ce.declare('MySin', sin)`,
 `ce.box(['MySin', 'x']).evaluate()` is `MySin(x)`, and `MySin(π)` is `0`.
@@ -7355,6 +7415,19 @@ ce.box(['DefineFunction', 'f',
 console.log(ce.box(['f', ['Add', 'a', 1]]).evaluate().toString());
 // ➔ Add            (without the attribute: Integer — f receives 4)
 ```
+
+**A `lazy` operator of the host reads the held arguments.** When the body of
+a hold function passes one of its parameters to an operator declared with
+`lazy: true`, the handler receives the parameter's symbol. It reads the held
+argument with `operand.canonical.value`. A rest parameter holds a `Tuple` of
+the arguments as written: with the Epsil function
+`hold function plot(...args) { Draw(args) }`, the call
+`plot(histogram(rolls, 1), 5)` gives `Draw` the tuple
+`["Tuple", ["Histogram", "rolls", 1], 5]`. Each item evaluates with the
+caller's names; a local of a calling function is replaced by its value. An
+operator that is not `lazy` receives the evaluated tuple instead, with the
+counts of the histogram. The `lazy` flag of `OperatorDefinition` in the API
+reference states this contract.
 
 The same attributes dictionary carries the other definition attributes:
 
@@ -7740,6 +7813,30 @@ without prescribing a computation, so they evaluate to themselves.
 | `\varangle ABC`   | `["Angle", "A", "B", "C"]` |
 | `\triangle ABC`   | `["Triangle", "A", "B", "C"]` |
 | `\widehat{AB}`    | `["Arc", "A", "B"]` |
+| `\vec{AB}`        | `["OverVector", "A", "B"]` |
+| `\overrightarrow{AB}` | `["OverRightArrow", "A", "B"]` |
+
+A run of symbols under `\vec`, `\overrightarrow`, `\overleftarrow` or
+`\overleftrightarrow` gives one operand for each point. Only symbols spread:
+`\vec{2x}` is `["OverVector", ["Multiply", 2, "x"]]`.
+
+### Scripts on the Left of a Base
+
+Scripts before a base parse to the inert head `Prescript(base, sub, sup)`,
+with `Nothing` for a missing script. The base keeps its own scripts.
+
+| LaTeX | MathJSON |
+| :--- | :--- |
+| `{}^{14}_{6}C` | `["Prescript", "C", 6, 14]` |
+| `{}_nC_k`      | `["Prescript", "C_k", "n", "Nothing"]` |
+| `_p^qx_r^s`    | `["Prescript", ["Power", "x_r", "s"], "p", "q"]` |
+
+The scripts start the input or a group, or follow an opening bracket, a
+separator (`,`, `;`, `&`, `\\`) or an empty group `{}`. After an operator, a script belongs to the
+operator, as in TeX (`M \otimes_R N`), so write `a+{}_nC_k`. After an
+operand, `{}_n` is a subscript of that operand: `a{}_nx` is
+`["Multiply", "a_n", "x"]`. Write `a\cdot{}_nx` for the product of `a` and
+`Prescript(x, n, Nothing)`.
 
 ### Notation Changes
 
@@ -7849,6 +7946,36 @@ ellipsis). To turn elliptical notation into a formal `Sum` or `Product`, use the
 [`Interpret`](/compute-engine/reference/arithmetic/#interpret) operator. A
 sequence written with braces, `\{a_n\}_{n=1}^{\infty}`, parses to the inert
 [`IndexedSequence`](/compute-engine/reference/collections/#indexedsequence) head.
+
+### Extremum over a Set or a Range
+
+A subscript under `\max`, `\min`, `\sup` or `\inf` gives the values the
+extremum is taken over. The body is a function of the index, applied to each
+element with `Map`:
+
+| LaTeX | Set |
+| :--- | :--- |
+| `\max_{x \in S} f` | `S` |
+| `\max_{x \in S, x > 1} f` | `["Filter", "S", ["Function", ["Greater", "x", 1], "x"]]` |
+| `\max_{i=1}^{n} f`, `\max_{i=1..n} f` | `["Range", 1, "n", 1]` |
+| `\max_{1 \le i \le n} f` | `["Range", 1, "n", 1]`, for the index names `i`, `j`, `k`, `m` and `n` only |
+
+```javascript
+ce.parse("\\max_{1 \\le i \\le 3} i").json;
+// ➔ ["Max", ["Map", ["Function", "i", "i"], ["Range", 1, 3, 1]]]
+
+ce.parse("\\max_{1 \\le i \\le 3} i").evaluate().json;
+// ➔ 3
+```
+
+An inequality is a range of integers only when the index is named `i`, `j`,
+`k`, `m` or `n`. With another name it is an `expected-set-membership` error,
+because `\sup_{0 \le x \le 1} x(1-x)` is usually over the real interval, and
+the integers 0 and 1 would give a wrong value. The name alone decides:
+`\sup_{0 \le n \le 1} n(1-n)` is over the integers 0 and 1, and evaluates to
+`0`, not to the supremum `1/4` over the real interval. An inequality with one
+bound, such as `\min_{i \le n} a_i`, is an error too: write `\min_{i=1}^{n}
+a_i`.
 
 ### Notation Recoveries
 
@@ -8460,6 +8587,7 @@ parsing as for serialization.
 | `diagnostics` | When `true` and `strict` is `false`, the result has a `parseDiagnostics` array. Each entry reports a reading choice that has a second common reading, with a code that starts with `ambiguous-`, the source span (`start`, `end`) and a `detail` object. The reading does not change. Codes include `ambiguous-digit-groups` (`2 3` is read as `23`), `ambiguous-letter-run` (`eps` is read as `e·p·s`), `ambiguous-denominator` (`1/2x` is read as `1/(2x)`), `ambiguous-exponent-end` (`x^2y` is read as `x^2·y`), `ambiguous-implicit-subscript` (`x2` is read as `x_2`), `ambiguous-function-argument` (`sin x y` is read as `sin(x·y)`), `ambiguous-constant-name` (`e = 1.6e-19`), `ambiguous-log-base` (`log(x, 2)`) and `ambiguous-sign` (`x = ±1`). For example, `ce.parse('y = 2 3', { strict: false, diagnostics: true }).parseDiagnostics` is `[{ code: "ambiguous-digit-groups", start: 4, end: 7, detail: { digits: "23" } }]`. In strict mode the array is empty. **Default:** `false` |
 | `onAmbiguity` | `"report"` keeps the reading and reports the diagnostic when `diagnostics` is `true`. `"error"` replaces the smallest expression that holds the source span of each `ambiguous-*` diagnostic by an `Error` node whose code is the diagnostic code and whose argument is the source text: `ce.parse('y = 2 3', { strict: false, onAmbiguity: 'error' }).json` is `["Equal", "y", ["Error", "'ambiguous-digit-groups'", ["LatexString", "'2 3'"]]]`. It works without `diagnostics: true`. In strict mode the option has no effect. **Default:** `"report"` |
 | `bareLogBase` | The base of a `\log` with no subscript: `10` reads `\log x` as `["Log", "x"]`, the common logarithm; `"e"` reads it as `["Ln", "x"]`, as `\ln x`. A subscript gives the base in both cases (`\log_2 x`). `ce.parse('\\log x', { bareLogBase: "e" }).json` is `["Ln", "x"]`. A host that parses the LaTeX it stores again passes the same value to the serialize option `bareLogBase`: with `"e"`, `ce.box(["Log", "x"]).toLatex({ bareLogBase: "e" })` is `\log_{10}(x)`, which reads back as `["Log", "x"]`, and `["Ln", "x"]` is written `\ln(x)`. **Default:** `10` |
+| `plusMinus` | How `p \pm q` and `p \mp q` are read (also `±`, `\plusmn`, `∓`). `"measurement"` reads `3 \pm 0.1` as `["Measurement", 3, 0.1]`, a value with an uncertainty. `"branches"` reads `p \pm q` as `["PlusMinus", p, q]`, the two values `p - q` and `p + q`: `3 \pm 2` evaluates to the tuple `(1, 5)`, and `x=\frac{-b\pm\sqrt{b^2-4c}}{2}` with `b = -6` and `c = 5` evaluates to `x == (1, 5)`. With `"branches"`, `p \mp q` gives the values `p + q` and `p - q`, so the upper signs of `±` and `∓` in one formula go together. **Default:** `"measurement"`. |
 
 ```js
 ce.parse('x + 0.5', { parseNumbers: "rational" }).print();
@@ -11704,8 +11832,8 @@ one, never variable syntax.
 
 ### Bounds
 
-A variable can declare an **upper bound** with `T: <type>`. Only argument
-types that are a subtype of the bound are accepted, and the variable still
+A variable can declare an **upper bound** with `T: <type>`. An argument
+whose type is a subtype of the bound is accepted, and the variable still
 binds the argument's type *verbatim* — so a bounded identity preserves the
 argument's kind and its dimensions:
 
@@ -11724,6 +11852,32 @@ ce.box(["rev", ["Set", 1, 2]]).isValid; // ➔ false
 ce.box(["rev", ["Set", 1, 2]]).toString();
 // ➔ rev(Error(ErrorCode("incompatible-type", "indexed_collection",
 //      "set<integer>")))
+```
+
+An argument whose type only overlaps the bound (it can hold a value of the
+bound, and other values) is accepted, as at a parameter of the ground type:
+the call is held, and the value is checked against the bound when the call
+is evaluated. An argument whose type has no value in common with the bound is
+an error when the expression is boxed:
+
+```js
+ce.declare("half", {
+  signature: "(x: T) -> T where T: number",
+  evaluate: ([x]) => x.div(2),
+});
+ce.declare("v", "value");
+const call = ce.box(["half", "v"]);
+call.isValid; // ➔ true
+
+ce.assign("v", 6);
+call.evaluate().toString(); // ➔ 3
+
+ce.assign("v", { str: "six" });
+call.evaluate().toString();
+// ➔ Error(ErrorCode("incompatible-type", "number", "string"), "six")
+
+ce.box(["half", { str: "six" }]).toString();
+// ➔ half(Error(ErrorCode("incompatible-type", "number", "string"), "six"))
 ```
 
 An unbounded variable has no bound: `where T` is shorthand for
@@ -14297,6 +14451,15 @@ console.log(ce.parse("5.1 \\pm 0.2").json);
 // ➔ ["Measurement", 5.1, 0.2]
 ```
 
+To read `\pm` as two values instead, as in the quadratic formula, parse with
+the option `plusMinus: "branches"`. Then `p \pm q` is `["PlusMinus", p, q]`,
+which evaluates to the tuple `(p - q, p + q)`:
+
+```live
+console.log(ce.parse("3 \\pm 2", { plusMinus: "branches" }).evaluate().toString());
+// ➔ (1, 5)
+```
+
 The uncertainty **propagates through arithmetic** using standard independent,
 first-order (quadrature) error propagation:
 
@@ -16762,14 +16925,16 @@ A string compiles to `javascript` as a JavaScript string: an input declared
 `ToUpperCase`, `ToLowerCase`, `CaseFold`, `Trim`, `TrimStart`, `TrimEnd`,
 `StringRepeat`, `PadStart`, `PadEnd`, `StringReplace` (also with a literal
 `RegExp`), `StartsWith`, `EndsWith`, `StringCompare`, `String` of strings
-and of some numbers (see below), `StringJoin` of a string, and `Equal`, `NotEqual` and `KroneckerDelta` of two
-strings. The compiled value is the interpreter's: the
+and of some numbers (see below), `IntegerString`, and `Equal`, `NotEqual`
+and `KroneckerDelta` of two strings. The compiled value is the interpreter's: the
 operators count characters (grapheme clusters), and a string input is read
 as the engine reads one (NFC, a lone surrogate replaced with U+FFFD).
 
 A list of strings compiles as an input declared `list<string>`, a list
-literal, `Characters(s)` (also `GraphemeClusters(s)`) or the result of a list
-operator: `Characters(s)` gives an array of strings, `StringJoin(L)` and
+literal, `Characters(s)` (also `GraphemeClusters(s)`), `StringSplit(s)`,
+`StringSplit(s, sep)` (a `RegExp` separator does not compile) or the result
+of a list operator: `Characters(s)` gives an array of strings,
+`UnicodeScalars(s)` an array of code points, `StringJoin(L)` and
 `StringJoin(L, sep)` join a list, `Length(Characters(s))` is the number of
 characters, and `Map`, `Filter`, `Count`, `Any`, `All`, `Reverse`, `Take`,
 `Drop`, `Rest`, `Most` and the rotations read its elements. Each element is
@@ -16789,6 +16954,8 @@ ce.declare('L', 'list<string>');
 ce.declare('i', 'integer');
 compile(ce.box(['Characters', 's'])).run({ s: 'he\u0301llo' });
 // ➔ ["h", "é", "l", "l", "o"]
+compile(ce.box(['StringSplit', 's', { str: ',' }])).run({ s: 'a,b,,c' });
+// ➔ ["a", "b", "", "c"]
 compile(ce.box(['StringJoin', 'L', { str: '-' }])).run({ L: ['a', 'b', 'c'] });
 // ➔ "a-b-c"
 compile(
@@ -16857,7 +17024,24 @@ compile(ce.box(['PadStart', 's', 'n', { str: '0' }])).run({ s: '7', n: -1 });
 ```
 
 The integer operations `Mod` and `GCD` compile, and compute with doubles: an
-operand beyond the safe integer range (±2^53) is not checked.
+operand beyond the safe integer range (±2^53) is not checked. `IntegerDigits`,
+`FromDigits`, `DigitSum`, `Divisors`, `PrimeFactors`, `Sigma0`, `IsOdd`,
+`IsEven` and `PowerMod` compile to `javascript`. Those that read the digits
+or the factors of an operand throw a `RangeError` for an operand beyond the
+safe integer range, where the double may stand for another integer:
+
+```javascript
+ce.declare('n', 'integer');
+compile(ce.box(['IntegerDigits', 'n'])).run({ n: 1234 });
+// ➔ [1, 2, 3, 4]
+compile(ce.box(['Divisors', 'n'])).run({ n: 12 });
+// ➔ [1, 2, 3, 4, 6, 12]
+compile(ce.box(['PowerMod', 2, 'n', 1000])).run({ n: 10 });
+// ➔ 24
+compile(ce.box(['IntegerDigits', 'n'])).run({ n: 2 ** 60 });
+// ➔ throws RangeError: `IntegerDigits`: 1152921504606847000 is beyond the
+//   safe integer range of compiled code
+```
 
 ### Colors
 
@@ -24348,6 +24532,51 @@ current scope reads. The set of an engine with no macro is empty.
 
 <MemberCard>
 
+##### ComputeEngine.derivativeBudgetSpent {#derivativebudgetspent-1}
+
+```ts
+readonly derivativeBudgetSpent: boolean;
+```
+
+True inside a `withDerivativeBudget` span (or a span nested in one)
+when a differentiation declined because of the budget of the current
+span or of an enclosing one; false otherwise, and always false outside
+any span.
+
+An unevaluated `D(…)` in a result then means "too large for the
+budget", not "no closed form". A host that stores results in a cache
+reads this before a write.
+
+</MemberCard>
+
+<MemberCard>
+
+##### ComputeEngine.derivativeNodesLeft {#derivativenodesleft-1}
+
+```ts
+readonly derivativeNodesLeft: number | undefined;
+```
+
+The number of nodes left in the budget of the innermost
+`withDerivativeBudget` span, or `undefined` when no such span is
+active. It is never negative: a differentiation that declines because
+of this budget leaves 0 in it, and with 0 left every later
+differentiation of the span declines. A differentiation is limited by
+the smallest number left in the budgets of the enclosing spans, so it
+can decline because of an enclosing span while this number is above 0;
+[derivativeBudgetSpent](#derivativebudgetspent-1) is then true.
+
+Read inside the callback, `nodes - ce.derivativeNodesLeft` is what the
+differentiations of the span took. A budget of that number closes the
+same differentiations on the same engine state, which is how a host
+sizes its budget. It is not the size of the evaluated result: the
+evaluation of a derivative that calls user functions writes out their
+bodies after the differentiation, so the result can have more nodes.
+
+</MemberCard>
+
+<MemberCard>
+
 ##### ComputeEngine.timeRemaining {#timeremaining-1}
 
 ```ts
@@ -24952,6 +25181,57 @@ and the span's `label` as its `attribution`.
 ####### limit
 
 ####### steps
+
+`number`
+
+####### label?
+
+`string`
+
+####### fn
+
+() => `T` *extends* `Promise`\<`unknown`\> ? `never` : `T`
+
+</MemberCard>
+
+<MemberCard>
+
+##### ComputeEngine.withDerivativeBudget() {#withderivativebudget-1}
+
+```ts
+withDerivativeBudget<T>(limit, fn): T
+```
+
+Run `fn` with a budget of `limit.nodes` nodes for the symbolic
+differentiations it makes (the evaluation of `D` and `Derivative`, and
+the closed form that a compilation looks for). The search for a closed
+form costs time in proportion to the nodes it builds; the host sets how
+much of it an expression is worth. The differentiations that another
+computation makes for itself (an integral, a limit, a series, a
+residue, a fit) are not limited and take nothing from the budget.
+
+A differentiation takes from the budget the nodes of the results it
+builds, each node once, or the number of nodes of its largest result
+when that is more. One that needs more than the budget has left
+declines: `D(…)` stays unevaluated, as when there is no closed form,
+and nothing throws. Read [derivativeBudgetSpent](#derivativebudgetspent-1) to tell the two
+cases apart. Spans nest: a differentiation is limited by the smallest
+remaining budget and counts against each. A budget above the engine's
+own limit of 25,000 nodes for one differentiation does not raise that
+limit.
+
+A node is an opaque unit: the count is the same on every machine for
+one differentiation on one engine state, and it is not comparable
+across engine versions. A decline that a budget caused is not kept in a
+memo, so the same derivative closes outside the span.
+
+**⚠️ `fn` MUST be synchronous**, as for `withTimeLimit`.
+
+• T
+
+####### limit
+
+####### nodes
 
 `number`
 
@@ -26191,6 +26471,7 @@ declare(arg1, arg2?, arg3?): IComputeEngine
   \| [`ValueType`](#valuetype)
   \| [`TypeVariable`](#typevariable)
   \| [`TypeReference`](#typereference)
+  \| [`BoxedOperatorDefinition`](#boxedoperatordefinition)
   \| `Partial`\<`OnlyFirst`\<[`ValueDefinition`](#valuedefinition), [`BaseDefinition`](#basedefinition) & \{
   `holdUntil`: `"never"` \| `"evaluate"` \| `"N"`;
   `type`:   \| `string`
@@ -26367,7 +26648,6 @@ declare(arg1, arg2?, arg3?): IComputeEngine
      \| `undefined`)[]
      \| `undefined`;
  \}\>\>
-  \| [`BoxedOperatorDefinition`](#boxedoperatordefinition)
   \| [`OperatorDefinitionPatch`](#operatordefinitionpatch)
 
 ####### arg3?
@@ -38100,6 +38380,51 @@ current scope reads. The set of an engine with no macro is empty.
 
 <MemberCard>
 
+##### IComputeEngine.derivativeBudgetSpent {#derivativebudgetspent}
+
+```ts
+readonly derivativeBudgetSpent: boolean;
+```
+
+True inside a `withDerivativeBudget` span (or a span nested in one)
+when a differentiation declined because of the budget of the current
+span or of an enclosing one; false otherwise, and always false outside
+any span.
+
+An unevaluated `D(…)` in a result then means "too large for the
+budget", not "no closed form". A host that stores results in a cache
+reads this before a write.
+
+</MemberCard>
+
+<MemberCard>
+
+##### IComputeEngine.derivativeNodesLeft {#derivativenodesleft}
+
+```ts
+readonly derivativeNodesLeft: number | undefined;
+```
+
+The number of nodes left in the budget of the innermost
+`withDerivativeBudget` span, or `undefined` when no such span is
+active. It is never negative: a differentiation that declines because
+of this budget leaves 0 in it, and with 0 left every later
+differentiation of the span declines. A differentiation is limited by
+the smallest number left in the budgets of the enclosing spans, so it
+can decline because of an enclosing span while this number is above 0;
+[derivativeBudgetSpent](#derivativebudgetspent-1) is then true.
+
+Read inside the callback, `nodes - ce.derivativeNodesLeft` is what the
+differentiations of the span took. A budget of that number closes the
+same differentiations on the same engine state, which is how a host
+sizes its budget. It is not the size of the evaluated result: the
+evaluation of a derivative that calls user functions writes out their
+bodies after the differentiation, so the result can have more nodes.
+
+</MemberCard>
+
+<MemberCard>
+
 ##### IComputeEngine.timeRemaining {#timeremaining}
 
 ```ts
@@ -38704,6 +39029,57 @@ and the span's `label` as its `attribution`.
 ####### limit
 
 ####### steps
+
+`number`
+
+####### label?
+
+`string`
+
+####### fn
+
+() => `T` *extends* `Promise`\<`unknown`\> ? `never` : `T`
+
+</MemberCard>
+
+<MemberCard>
+
+##### IComputeEngine.withDerivativeBudget() {#withderivativebudget}
+
+```ts
+withDerivativeBudget<T>(limit, fn): T
+```
+
+Run `fn` with a budget of `limit.nodes` nodes for the symbolic
+differentiations it makes (the evaluation of `D` and `Derivative`, and
+the closed form that a compilation looks for). The search for a closed
+form costs time in proportion to the nodes it builds; the host sets how
+much of it an expression is worth. The differentiations that another
+computation makes for itself (an integral, a limit, a series, a
+residue, a fit) are not limited and take nothing from the budget.
+
+A differentiation takes from the budget the nodes of the results it
+builds, each node once, or the number of nodes of its largest result
+when that is more. One that needs more than the budget has left
+declines: `D(…)` stays unevaluated, as when there is no closed form,
+and nothing throws. Read [derivativeBudgetSpent](#derivativebudgetspent-1) to tell the two
+cases apart. Spans nest: a differentiation is limited by the smallest
+remaining budget and counts against each. A budget above the engine's
+own limit of 25,000 nodes for one differentiation does not raise that
+limit.
+
+A node is an opaque unit: the count is the same on every machine for
+one differentiation on one engine state, and it is not comparable
+across engine versions. A decline that a budget caused is not kept in a
+memo, so the same derivative closes outside the span.
+
+**⚠️ `fn` MUST be synchronous**, as for `withTimeLimit`.
+
+• T
+
+####### limit
+
+####### nodes
 
 `number`
 
@@ -39943,6 +40319,7 @@ declare(arg1, arg2?, arg3?): IComputeEngine
   \| [`ValueType`](#valuetype)
   \| [`TypeVariable`](#typevariable)
   \| [`TypeReference`](#typereference)
+  \| [`BoxedOperatorDefinition`](#boxedoperatordefinition)
   \| `Partial`\<`OnlyFirst`\<[`ValueDefinition`](#valuedefinition), [`BaseDefinition`](#basedefinition) & \{
   `holdUntil`: `"never"` \| `"evaluate"` \| `"N"`;
   `type`:   \| `string`
@@ -40119,7 +40496,6 @@ declare(arg1, arg2?, arg3?): IComputeEngine
      \| `undefined`)[]
      \| `undefined`;
  \}\>\>
-  \| [`BoxedOperatorDefinition`](#boxedoperatordefinition)
   \| [`OperatorDefinitionPatch`](#operatordefinitionpatch)
 
 ####### arg3?
@@ -49011,6 +49387,34 @@ canceled; // ➔ true
 `fn` must be synchronous. For asynchronous code, use
 `expr.evaluateAsync({ signal })` with an `AbortSignal`.
 
+## Reading the Arguments of an Epsil Hold Function
+
+An operator that the host declares receives evaluated operands. Declare it
+`lazy: true` to read what an Epsil `hold function` received as written. The
+handler gets the parameter's symbol; `operand.canonical.value` is the held
+argument. A rest parameter (`...args`) holds a `Tuple` of the arguments, and
+each item evaluates with the caller's names:
+
+```js
+ce.declare('HeldArguments', {
+  signature: '(any) -> list',
+  lazy: true,
+  evaluate: ([args]) => {
+    const items = args.canonical.value.ops;
+    return ce.function('List', [...items, ...items.map((x) => x.evaluate())]);
+  },
+});
+const run = executeEpsil(ce, `
+  hold function show(...args) { HeldArguments(args) }
+  let b = 3
+  show(b + 1, 5)
+`);
+run.value; // ➔ [b + 1,5,4,5]
+```
+
+The `lazy` flag of `OperatorDefinition` in the API reference states the
+contract.
+
 ## Common Traps
 
 | Trap | Instead |
@@ -52118,7 +52522,7 @@ Surface forms that look like Wolfram but behave differently.
 | `StringLength` | `length(s)` — a string is a collection of its characters | |
 | `toUpperCase`, `toLowerCase` | Same names, same meaning | *(nothing to change)* |
 | `stringReplace[s, t -> r]` | `stringReplace` takes positional arguments, not rules | `stringReplace(s, t, r)` |
-| `StringJoin["ab", "cd"]` | **Silently different.** `stringJoin` takes ONE collection plus an optional separator, and a string is a collection of its characters — so this reads as "join `"ab"`'s characters with the separator `"cd"`" and gives `"acdb"` | `join("ab", "cd")`, or `"\(a)\(b)"` |
+| `StringJoin["ab", "cd"]` | A type error: `stringJoin` takes ONE list plus an optional separator, and `"ab"` is not a list | `join("ab", "cd")`, or `"\(a)\(b)"` |
 | `StringRiffle[parts, sep]` | Unknown name: the call stays **symbolic and inert**. The collection-plus-separator form is `stringJoin`'s second argument | `stringJoin(parts, sep)` |
 | `StringPosition`, `StringContainsQ`, `StringStartsQ`, `StringEndsQ` | Unknown names: **inert**. The Epsil family is generic over indexed collections and character-wise on strings, and `rangeOf` answers one *span* (or `missing`), not a list of spans | `rangeOf(s, t)`, `containsSequence`, `startsWith`, `endsWith` |
 | `StringTrim`, `StringPadLeft`, `StringPadRight` | Unknown names: **inert** (`StringTrim` gets a did-you-mean warning) | `trim`/`trimStart`/`trimEnd`, `padStart`, `padEnd` |
@@ -53790,6 +54194,48 @@ up to `complex` holds finite numbers only, and `infinity` and `nan` meet them
 at `number`. `never` has no values and is below every type, including the
 ones not drawn here.
 
+The number tower is one branch of the whole hierarchy. The diagrams below
+show the rest, in four parts; each child is a subtype of its parent. They are
+an overview: parameterized types, unions and intersections are not drawn. The
+[Compute Engine types guide](/compute-engine/guides/types/#type-hierarchy)
+describes each type.
+
+```mermaid
+flowchart TD
+  any --> error & nothing & missing & expression
+  expression --> symbol & function & value
+```
+
+The `value` branch:
+
+```mermaid
+flowchart LR
+  value --> color & regexp & residue & measurement & quantity & type & object & array & scalar & collection
+```
+
+The `scalar` branch:
+
+```mermaid
+flowchart TD
+  scalar --> boolean & character & number
+  number --> infinity & nan & complex
+  complex --> imaginary & real
+  real --> rational --> integer
+```
+
+The `collection` branch:
+
+```mermaid
+flowchart TD
+  collection --> set & dictionary & indexed_collection
+  dictionary --> record
+  indexed_collection --> tuple & string & list
+  list --> range & vector & matrix
+```
+
+`unknown` is not drawn: it marks a type that is still to be inferred, not a
+set of values of its own.
+
 Any two types have a **join** (the narrowest type that covers both — the
 join of `integer` and `real` is `real`) and a **meet** (the widest type
 inside both). Joins and meets are the workhorses of the whole system: the
@@ -54744,6 +55190,54 @@ parse-time diagnostic rather than a comparison against an undeclared symbol.
 This first version resolves **simple named types** only: a compound type
 (`!error`, `integer | string`, `list<integer>`) parses but reports
 `type-pattern-unsupported`, exactly as the equivalent typed pattern does.
+
+In the branches of `if x is T`, a parameter `x` declared with a union type
+has a narrower type: in the first branch, the part of its type that is `T`;
+in the `else` branch, the other types of the union. So a call in a branch
+checks the argument against that type:
+
+```epsil
+function shape(a: real, opts: dictionary) -> real { a }
+function f(w: real, radius: real | dictionary) -> real {
+  if radius is dictionary { shape(w, radius) } else { w + radius }
+}
+```
+
+Here `radius` is a `dictionary` in the call of `shape` and a `real` in
+`w + radius`. Without the test, `shape(w, radius)` is a static error. The
+narrowing applies only to a parameter that the body of the function never
+assigns, also in a local function, and never uses as the index of a loop.
+
+A `const`, and a `let` that its block never assigns again, also in a local
+function, are narrowed in the same way:
+
+```epsil
+function g(w: real, x: real | dictionary) -> real {
+  let r = x
+  if r is dictionary { shape(w, r) } else { w }
+}
+```
+
+A `let` at the top level of a program is not narrowed: the host or a later
+statement can change its value.
+
+The test narrows in the same way after `&&` and `||`, and in the cases of a
+`match`:
+
+```epsil
+function h(w: real, radius: real | dictionary) -> real {
+  match radius {
+    d: dictionary => shape(w, radius)
+    _ => w + radius
+  }
+}
+```
+
+In `radius is dictionary && shape(w, radius) > 0`, `radius` is a `dictionary`
+in the call. After `||`, it has the other types: in
+`radius is real || shape(w, radius) > 0`, it is a `dictionary`. In a `match`,
+the case `d: dictionary` (or `_ if radius is dictionary`) reads `radius` as a
+`dictionary`, and the cases after it read it with the types that are left.
 
 `is` is a **contextual** word, not a reserved one — it is recognized only
 between an operand and a type name, so `let is = 5` and `f(is)` remain legal.
@@ -56166,13 +56660,39 @@ The two kinds of limit end differently:
   is bounded too, not only one whose single statement runs long. A spent
   **allocation limit** (the `allocationLimit` option: the number of elements
   that the collections made during the run may have in total) ends the
-  program the same way, with the cause `"allocation-limit"`.
+  program the same way, with the cause `"allocation-limit"`, and so does a
+  value of a statement over the **element limit** (the `elementLimit`
+  option: the number of elements of the value of each top-level name that a
+  statement writes, or of the value of a statement that writes no name), with
+  the cause `"element-limit"`.
 - A breached **count-based cap** (`iterationLimit`, `recursionLimit`) is
   per-construct: the next statement gets a fresh allowance, so the program
   continues past it. The statement that breached evaluates to the error value,
   and — because a loop is imperative — whatever it assigned before the breach
   stays assigned. A program that reads such a variable afterwards therefore
   sees a *partial* result alongside the `evaluation-canceled` diagnostic.
+
+A program that ends early on a budget (the time budget, the allocation limit,
+the `iterationBudget` of a compiled statement or a step budget of
+`ce.withStepBudget()`)
+keeps the functions that it prepared. The program defines its top-level
+`function` statements before its first statement runs (see the start of this
+page), so a function whose statement comes after the statement that hit the
+budget is defined although its statement did not run, and a later program on
+the same engine can call it:
+
+```ts
+const source = `let s = 0
+while true { s += 1 }
+function g(x) { x + 1 }`;
+executeEpsil(ce, source, { timeLimitMs: 300 }).value.json;
+// ➔ ["Error", "'Timeout exceeded …'", "'timeout'"]
+executeEpsil(ce, "g(2)").value.json;
+// ➔ 3
+```
+
+A budget that expires while the program is prepared, before its first
+statement runs, can leave some of these functions not defined.
 
 An Epsil program has **no iteration limit** by default: a loop runs until it
 ends, and a program that does not end is a valid program. The time budget is
@@ -56621,6 +57141,26 @@ hold id(e) = e
 function f(p) { id(id(Numerator(p / x))) }
 f(2)   // ➔ 2, as id(Numerator(p / x))
 ```
+
+A hold function can have a [rest parameter](#function-literals):
+it is bound to a tuple of the remaining arguments, each one as written.
+
+```epsil
+let a = 3
+hold function shapes(first, ...rest) { [head(first), head(rest), Length(rest)] }
+shapes(a + 1, 5, a)
+// ➔ [Add, Tuple, 2]
+```
+
+A function of the host (an operator that the host declares, with a handler
+in JavaScript) receives the argument as written only when the host declares
+it `lazy`: in `hold function plot(...args) { Draw(args) }`, a `lazy`
+operator `Draw` reads the tuple `(histogram(rolls, 1), 5)` and evaluates
+each item itself; an operator that is not `lazy` receives the evaluated
+tuple, with the counts of the histogram. The handler reads the argument
+with `operand.canonical.value`, and each item keeps the names of the
+caller. The `lazy` flag of `OperatorDefinition` in the API reference states
+this contract.
 
 A hold function statement in a function body or a block defines a hold
 function of that block, not a [local function](#local-functions): its calls
@@ -60482,7 +61022,7 @@ The [Core reference](/reference/core/) has the full description and the examples
 | — | `String` | `(broadcastable<any>*) -> string` | A string created by joining its arguments. |
 | `stringCompare` | `StringCompare` | `(character \| string, character \| string) -> integer` | StringCompare(a, b): -1 when `a` sorts before `b`, 0 when they are equal, 1 when `a` sorts after `b`. |
 | `stringFrom` | `StringFrom` | `(any, format: string?) -> string` | StringFrom(value, format?): create a string from `value`. |
-| `stringJoin` | `StringJoin` | `(collection<character \| string>, separator: (character \| string)?) -> string` | StringJoin(xs): join the elements of the finite collection `xs` (strings or characters) into a string. |
+| `stringJoin` | `StringJoin` | `(list<character \| string>, separator: (character \| string)?) -> string` | StringJoin(xs): join the elements of the finite list `xs` (strings or characters), in order, into a string. |
 | `stringRepeat` | `StringRepeat` | `(character \| string, n: integer) -> string` | StringRepeat(s, n): `n` copies of the string `s`, concatenated. |
 | `stringReplace` | `StringReplace` | `((character \| string, character \| string, character \| string, count: integer?) -> string) & ((character \| string, regexp, character \| string, count: integer?) -> string) & ((character \| string, regexp, function, count: integer?) -> string)` | StringReplace(s, target, replacement): replace every non-overlapping occurrence of `target` in `s`, scanning left to right over whole characters. |
 | `stringSplit` | `StringSplit` | `((character \| string, (character \| string)?) -> list<string>) & ((character \| string, regexp) -> list<string>)` | StringSplit(s): split a string on runs of whitespace (the Unicode White_Space code points), dropping empty parts. |
@@ -65155,6 +65695,8 @@ A rule is `Rule(lhs, rhs)`, or `lhs -> rhs` in LaTeX (parsed as `to`; in Epsil `
 
 A rule whose left side is a sum or a product, with no term or factor that is a wildcard, also replaces some of the terms of a longer sum, or some of the factors of a longer product, and keeps the others, so `replaceAll(a*b*c, Rule(a*b, z))` is `c*z`. Each call replaces one group of terms or factors of a sum or product. A product that has a matrix factor keeps the order of its factors, so it is replaced whole only.
 
+An argument that is a variable with a value is read as its value: after `let e = x + f(x)`, `replaceAll(e, Rule(x, 5))` is `5 + f(5)`, and a variable can hold a rule or a list of rules. A symbol with no value, a mathematical constant such as `pi` and the name of a function stay the symbol.
+
 ```epsil
 replaceAll(x^2 + x, Rule(x, 3))
 // ➔ 12
@@ -65672,14 +66214,14 @@ stringFrom("abc", "utf-8")
 
 ### stringJoin
 
-`(collection<character | string>, separator: (character | string)?) -> string`
+`(list<character | string>, separator: (character | string)?) -> string`
 
-- argument 1 — The finite collection of strings or characters to join; an empty collection gives `""`. Sample: `["a", "b", "c"]`.
+- argument 1 — The finite list of strings or characters to join; an empty list gives `""`. Sample: `["a", "b", "c"]`.
 - `separator` — The text placed between consecutive elements; by default, none. Sample: `"-"`.
 
-StringJoin(xs): join the elements of the finite collection `xs` (strings or characters) into a string.
+StringJoin(xs): join the elements of the finite list `xs` (strings or characters), in order, into a string. A string, a set or a tuple is an `incompatible-type` error: to join the characters of a string `s`, write StringJoin(Characters(s), sep).
 
-StringJoin(xs, sep): the same, with `sep` between consecutive elements. The inverse of StringSplit. An empty collection joins to "", a one-element collection to that element. A non-text element, or a non-finite collection, leaves the expression unevaluated. For variadic concatenation use Join(a, b, …) or string interpolation.
+StringJoin(xs, sep): the same, with `sep` between consecutive elements. The inverse of StringSplit. An empty list joins to "", a one-element list to that element. An element that cannot be text, such as a number, is an `incompatible-type` error; an element that may still be text, or a non-finite list, leaves the expression unevaluated. For variadic concatenation use Join(a, b, …) or string interpolation.
 
 ```epsil
 stringJoin(["a", "b", "c"], "-")
@@ -94173,9 +94715,10 @@ search by concept with `epsil doc <keywords>`.
   `Range(a, b, step)`.
 - **Strings**: `characters`, `stringSplit(s)` (splits on whitespace by
   default), `String(x)`, `join(a, b)` to concatenate strings,
-  `StringJoin(xs, sep?)` to join ONE collection with an optional separator
-  (a string subject means its characters, so `stringJoin("ab", "cd")` is
-  `"acdb"`, not `"abcd"` — use `join` or `"\(a)\(b)"` to concatenate).
+  `StringJoin(xs, sep?)` to join ONE list with an optional separator (a
+  string subject is a type error, so `stringJoin("ab", "cd")` is refused —
+  use `join` or `"\(a)\(b)"` to concatenate, and
+  `stringJoin(characters(s), sep)` for the characters of `s`).
   Substring search is `rangeOf(s, needle)` (a span, or `missing`),
   `containsSequence`, `startsWith`, `endsWith` — `c in s` is *character*
   membership. Also `StringReplace(s, target, replacement, count?)`,
@@ -94646,7 +95189,11 @@ cancellation model. The option `timeLimitMs` does the same without the span:
 beside `statementTimeLimitMs`, which bounds each statement. The option
 `allocationLimit` bounds the number of elements that the collections made
 during the run may have in total; over it, the run ends the same way, with
-`Error(message, "allocation-limit")`.
+`Error(message, "allocation-limit")`. The option `elementLimit` bounds the
+number of elements of the value of each top-level name that a statement
+writes (or of the value of a statement that writes no name), counted over
+nested lists and tuples; over it, the statement gets
+`Error(message, "element-limit")` and no later statement runs.
 
 A host that runs a program it did not write (an answer check, a tool of an
 assistant) can keep the writes of the run in a scope of its own with the
@@ -94794,12 +95341,16 @@ ce.withTimeLimit({ ms: 2000, label: "epsil-cell" }, () => {
 const result = await pending;
 ```
 
-The program runs in the current scope of `ce`, as with `executeEpsil`. Until
-the promise settles, run no other evaluation, declaration or program on the
-same engine: that work would run in the scope of the program and would be
-taken as part of it (a declaration counted as a statement of the program, an
-error reported in its diagnostics). Use another engine for work that must
-run at the same time.
+The program runs in the current scope of `ce`, as with `executeEpsil`. While
+the run waits (for the evaluation of a statement, or for a debugger during a
+pause), other work can run on the same engine: an evaluation, a declaration,
+another program. That work is not part of the run: a declaration that it
+makes is not a statement of the program, an error that it gives is not in
+the diagnostics of the run, its statements do not call the run's debug
+hooks, and the seals of `containWrites` do not apply to it. It shares two
+things with the run: the scope, so it sees a name as soon as the program
+defines it, and the `allocationLimit` of the run, which also counts the
+collections that work makes when it has no allocation limit of its own.
 
 ### Debugging
 
@@ -94811,7 +95362,10 @@ body (`for`, `while` and `parallel for`), of a branch of `if` or of a `do`
 block. The interpreter runs the passes of a `parallel for` in order, on the
 calling thread, debugger or not. When a hook returns a promise,
 the run waits until the promise settles. This is how a debugger pauses, in a
-browser as well as in Node, with no worker and no shared memory.
+browser as well as in Node, with no worker and no shared memory. Work that a
+hook starts before its first `await` is part of the run; after that `await`,
+the hook runs outside the run, and `at.inScope(fn)` puts the run back in place
+for `fn`.
 
 `at.range` is the `[start, end]` offsets of the statement in the source in
 which it was written, `at.sourceContent` is the text of that source (so
@@ -95058,23 +95612,49 @@ does not match: `fte` does not give `filter`, and `ivs` does not give
 const source = "let b = isM";
 const result = epsilCompletions(ce, source, source.length);
 result.items.map((i) => i.label);
-// ➔ ["isMatch", "isMissing", "isSquareMatrix"]
+// ➔ ["isMissing", "isMatch", "isSquareMatrix"]
 result.items[0].matchRanges; // ➔ undefined: a prefix match
 result.items[2].matchRanges; // ➔ [[0, 2], [8, 9]]: "is" and "M"
 ```
 
-`isMatch` and `isMissing` start with `isM`, `isSquareMatrix` matches its
+`isMissing` and `isMatch` start with `isM`, `isSquareMatrix` matches its
 humps; `isCompatibleUnit` does not match, as its `m` starts no hump. A hump
 item has `matchRanges`, the characters of its label that the word matched
 (offsets into the label, end excluded, adjacent characters in one range),
 so that an editor can show them in bold; a prefix item has none, as its
 first `range[1] - range[0]` characters matched. Of the ways a word matches
 the humps, the one with the fewest ranges is chosen (`imat` on
-`identityMatrixAt` gives `i` and `Mat`). Within each of the two, the items
-come sorted by `rank`:
+`identityMatrixAt` gives `i` and `Mat`).
+
+For a word of three characters or more, the standard-library names found by
+what they do follow: first those with a keyword of their definition that
+starts with the word (`antid` gives `integrate`, `average` gives `mean`),
+then those with a word of the first paragraph of their description that
+does (`adjoint` gives `adjugateMatrix` and `conjugateTranspose`, `rref`
+gives `rowReduce`). A word of the descriptions that is in more than 20 of
+them (`return`, `matrix`) is not searched, and a typed word that starts
+such a word (`ret`, `the`) searches the keywords only. Such an item has
+`matchedTerm`, the keyword or the word of the description that the typed
+word starts, and no `matchRanges`; an editor that filters the items by
+their label itself filters this item by `matchedTerm` instead.
+
+```ts
+const source = "let m = adjoint";
+epsilCompletions(ce, source, source.length).items.map((i) => [
+  i.label,
+  i.matchedTerm,
+]);
+// ➔ [["adjugateMatrix", "adjoint"], ["conjugateTranspose", "adjoint"]]
+```
+
+Within each group, the items come sorted by `rank`:
 1 for the likely values, 2 and 3 for the names of the source and of the
 library whose type matches the expected type, 4 and 5 for the other names,
-6 for the keywords. A condition of `if` or `while`, or the collection of a
+6 for the keywords. In one rank, the standard-library names that the Epsil
+code of Tycho's notebooks writes most come first (`print`, `map`, `length`,
+`pi`, `cos`), then the others, by label; the counts are in
+`src/epsil/library-name-counts.ts`, made by
+`scripts/build-library-name-counts.ts`. A condition of `if` or `while`, or the collection of a
 `for … in`, that ends its line before its block is typed (`if ▮`,
 `} else if ▮`, `for i in ▮`) is parsed with an empty block after it, and has
 its expected type. Another statement that does not parse yet
@@ -95275,6 +95855,48 @@ epsilCompletions(ce, value, value.length).items.slice(0, 2).map((i) => i.label);
 ```
 
 A member call and a call after `|>` give no key items.
+
+In a `$…$` LaTeX island, after a backslash and letters, the items are the
+LaTeX commands that the parser of the engine reads (its dictionary and the
+commands that the parser reads itself, such as `\begin` and `\right`), of
+kind `"latex-command"`, with the names of the operators or symbols that each
+one stands for as `detail`. They match by prefix, and the range starts at
+the backslash. Elsewhere in an island there are no items.
+
+```ts
+const source = "let a = $\\fr";
+const result = epsilCompletions(ce, source, source.length);
+result.range; // ➔ [9, 12]
+result.items[0]; // ➔ { label: "\\frac", kind: "latex-command", rank: 0, detail: "Divide" }
+```
+
+### Inlay hints
+
+`epsilInlayHints(ce, source)` gives the types of the `let` and `const`
+declarations that write none, for an editor that shows them in the text. A
+hint has the declared `name`, its `type`, the `offset` after the name, where
+a type annotation goes, and the `end` of the statement, for an editor that
+shows the type at the end of the line. The type is the one that completion
+gives the name, widened for a `let` as the engine widens the value of a
+variable, so that the hint written as an annotation admits what the
+program may assign: the type of a literal value (`let a = 5` is `number`,
+`const a = 5` is `integer`); the type of a value made by the constructor of
+a nominal type of the source; and the declared result type of a function
+that the engine defines (`let r = sin(1)` is `number`, `const m =
+length(xs)` is `infinity | integer`). A call of a function that maps over
+a list, with a list argument, has no hint, nor does a value of another form
+(`let z = f(2)` with `f` a function of the source), a declaration that
+writes a type, and a type that says nothing (`any`, `unknown`, `expression`,
+`value`, `error`). The options are those of `epsilCompletions()`.
+
+```ts
+const source = 'const another = 5\nlet s = "ab"\nlet k: real = 1';
+epsilInlayHints(ce, source).map((h) => [h.name, h.type, h.offset, h.end]);
+// ➔ [["another", "integer", 13, 17], ["s", "string", 23, 30]]
+```
+
+The VS Code extension shows these hints after the name, and a double-click
+on a hint writes it as the annotation.
 
 ### Signature help
 
