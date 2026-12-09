@@ -12896,7 +12896,9 @@ preparation but initializes the slot only when the assignment executes. Branches
 loops and called functions are not searched for initialization. Without an explicit
 annotation or such an initialization, the type stays `unknown` even after a runtime
 write. Reading an uninitialized slot reports `read-before-initialization`.
-Assignments check the fixed contract; evaluation and `N()` never revise it.
+A slot declared with a value is uninitialized until its declaration runs: in
+`let a = g(); let c = 2; function g() { c^2 }`, the call `g()` reads `c` before
+`let c = 2` and reports the same error. Assignments check the fixed contract; evaluation and `N()` never revise it.
 
 Deferred initialization inference also stops at a runtime application, either
 between the declaration and the proposed initialization or inside its right side.
@@ -16925,8 +16927,9 @@ A string compiles to `javascript` as a JavaScript string: an input declared
 `ToUpperCase`, `ToLowerCase`, `CaseFold`, `Trim`, `TrimStart`, `TrimEnd`,
 `StringRepeat`, `PadStart`, `PadEnd`, `StringReplace` (also with a literal
 `RegExp`), `StartsWith`, `EndsWith`, `StringCompare`, `String` of strings
-and of some numbers (see below), `IntegerString`, and `Equal`, `NotEqual`
-and `KroneckerDelta` of two strings. The compiled value is the interpreter's: the
+and of some numbers (see below), `IntegerString`, `NumberFrom` (a double,
+where the interpreter keeps an exact integer or decimal), and `Equal`,
+`NotEqual` and `KroneckerDelta` of two strings. The compiled value is the interpreter's: the
 operators count characters (grapheme clusters), and a string input is read
 as the engine reads one (NFC, a lone surrogate replaced with U+FFFD).
 
@@ -54503,7 +54506,9 @@ locals. A binding has a fixed type contract and a separate initialization state:
    before any use, preparation infers its contract from that assignment. Thus
    `let x; x = 1` establishes `number`, but the slot remains uninitialized until
    the assignment runs. A read before initialization is the run-time error
-   `read-before-initialization`.
+   `read-before-initialization`. `let x = v` gives `x` its value only when
+   its statement runs: a function called before that statement and that
+   reads `x` gives the same error.
    Preparation does not search branches, loops or called functions for an
    initializer. An intervening runtime application, or one in the proposed
    later initializer, also stops this inference: `let x; x=1+2` stays unknown;
@@ -54598,6 +54603,7 @@ finishes with `1`, because the failed assignment leaves `a` unchanged.
 | `let a: integer; if c { a = 1 }; a`        | `1` when `c` is true, else error: `read-before-initialization` |
 | `let f: (integer) -> integer; function f(x) { x + 1 }; f(2)` | `3` |
 | `let f: (integer) -> integer; f(2)`        | error: `read-before-initialization`    |
+| `let a = g(); let c = 2; function g() { c^2 }; a` | error: `read-before-initialization` |
 | `if c { a = 1 }; a`                        | error: `assignment-to-undeclared-variable` |
 | `do { if c { a = 1 }; a }`                 | error: `assignment-to-undeclared-variable` |
 | `do { let a = 1; a = "x"; a }`             | error: `assignment-type-mismatch`      |
@@ -58732,7 +58738,11 @@ declared, `describe(3)` still answers `"a number"` — an `integer` *is* a
 specific implementation, and values that are integers get it. (Two
 conformances whose types overlap without one containing the other are
 rejected — `protocol-conformance-overlap` — because a value in the
-intersection would have no best implementation.)
+intersection would have no best implementation. Values that hold no element
+other than empty lists do not count: `list<string>` and `list<integer>` share
+only `[]`, `list<list<string>>` and `list<list<integer>>` share only values
+such as `[[]]`, so both conformances of each pair are accepted, and a call on
+such a value is `protocol-call-ambiguous`.)
 
 Calling a protocol function on a value with **no** applicable
 implementation produces the `protocol-implementation-missing` error value;
@@ -60533,6 +60543,8 @@ A `let` in a NESTED block is not a re-declaration: `for k in xs { if c { let k =
 
 A variable that a `let` declares without a value was read before an assignment gave it a value. A `let` with no value is valid: `let x: integer` declares `x`, and `x` gets its value when the first assignment to it runs, as in `let x; x = 1; x`. The error comes when the read runs, not before.
 
+A `let` or a `const` with a value gives the variable its value only when its statement runs. A function that reads the variable and is called before that statement gives this error: in `let a = g(); let c = 2; function g() { c^2 }`, the call `g()` reads `c` before `let c = 2` runs. Move the call after the declaration, or the declaration before the call.
+
 An assignment in a branch or in a loop body gives the value only when it runs: `let a: integer; if c { a = 1 }; a` gives `1` when `c` is true, and this error when `c` is false. A function declared by its type has no value either until a `function` statement of the same name defines it, or an assignment gives it a function: `let f: (integer) -> integer; f(2)` is this error, and `let f: (integer) -> integer; f = (x) => x + 1; f(2)` gives `3`.
 
 Give the variable its value in the declaration, `let x: integer = 0`, or by an assignment that runs on every path before the read: `let t = 0; if c { t = 1 }; t`.
@@ -60541,7 +60553,7 @@ Give the variable its value in the declaration, `let x: integer = 0`, or by an a
 
 A statement of a program or block uses a variable before the statement that declares it. A variable is declared by a `let` or a `const`. This includes a variable initialized with a function: `let a = h(1); let h = (x) => x + 1; a` uses `h` too early. A top-level `function` statement is different: it is prepared before the other statements and can be called above its definition. In `do { let a = k; let k = 2; a }` the first statement reads `k`, which the block declares only in the next statement. In `do { k = 5; let k = 2 }` the first statement assigns it.
 
-The error is found before the program runs. Move the declaration before the first use, or give the local another name. The initializer of a `let` is not such a use: `let t = t * 2` in a nested block reads the OUTER `t`. A use in a function literal is not such a use either, because it runs when the function is called: a function can read a variable that a later statement of the program or block declares.
+The error is found before the program runs. Move the declaration before the first use, or give the local another name. The initializer of a `let` is not such a use: `let t = t * 2` in a nested block reads the OUTER `t`. A use in a function literal is not such a use either, because it runs when the function is called: a function can read a variable that a later statement of the program or block declares. A call of that function before the declaration runs is the run-time error `read-before-initialization`.
 
 ## `declaration-without-value`
 
