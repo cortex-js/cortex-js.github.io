@@ -1087,6 +1087,14 @@ Two properties of an expression tell different things about a collection:
   `Join(f(1), [4])` or a `Filter`, that count evaluates the source, which
   calls `f` or runs the filter's function once per element.
 
+For a slice returned by a function literal, the bounds can tell you how many
+positions the result has even before you supply the source list. For example,
+with `T` declared as `list<real>`, the call `Apply((i: real) ↦ T[1..i], 2)`
+has `staticShape.count` equal to `2`. Its `count` is still `undefined`.
+Joining that call with `[3]` using `ListJoin` gives a promised length of
+`3`. When a bound depends on an unavailable value, the length can remain
+unknown.
+
 A call of a function that returns a list has no value before it is evaluated,
 but its type gives its shape:
 
@@ -1601,6 +1609,12 @@ flag set to `true`. For example, the `Block` function creates a new scope
 when it is called: any declarations made in the block are only visible within the
 block. Similarly, the `Sum` function creates a new scope so that the index
 variable is not visible outside the sum.
+
+When a block declares a local variable, its initial value can read an
+outer variable of the same name. This also applies to operands that
+`Expand` or `Simplify` holds until evaluation. If the outer `t` is
+`4`, the declaration `["Declare", "t", "'integer'", ["Expand", ["Multiply", 2, "t"]]]`
+in a block sets the local `t` to `8`.
 
 ### Binding
 
@@ -3498,6 +3512,51 @@ compilation to JavaScript uses a numeric derivative. Nothing is thrown.
   across engine versions: size the budget again on a new version, by reading
   `nodes - ce.derivativeNodesLeft` in a span with a large budget.
 
+### Allocation limits
+
+`ce.withAllocationLimit({ elements, label }, fn)` runs `fn` with a limit on
+the number of elements of the collections it makes, in total. Use it when you
+evaluate input you did not write, for example a function that a document
+defines, applied to the answer of a reader: a loop that doubles a list can
+use up the memory before a time limit stops it.
+
+Each boxed collection that `fn` makes is charged its number of elements: the
+operands of a list, a tuple or another function expression, the code units of
+a string, the cells of an array, the entries of a dictionary, the fields of an
+object. A lazy `Join` is charged the elements of its operands, as if it copied
+them. The charge is the total of what the span made, not the size of what is
+still alive. A collection that compiled code makes is not charged.
+
+Over the limit, `fn` throws a `CancellationError` with
+`cause: "allocation-limit"` and the span's `label` as its `attribution`. The
+span checks the limit again when `fn` returns, so a collection that is the
+last thing `fn` makes is refused too.
+
+```js
+const { value: check } = executeEpsil(
+  ce,
+  `function check(d) {
+     let xs = [1]; for i in 1..22 { xs = join(xs, xs) }; length(xs)
+   }; check`,
+  { allocationLimit: 1_000_000 }
+);
+
+try {
+  ce.withAllocationLimit({ elements: 1_000_000, label: "my-app:check" }, () =>
+    ce.function("Apply", [check, ce.number(3)]).evaluate()
+  );
+} catch (e) {
+  console.log(e.cause);       // ➔ "allocation-limit"
+  console.log(e.attribution); // ➔ "my-app:check"
+}
+```
+
+The `allocationLimit` option of `executeEpsil()` bounds the run only, not a
+later call of a function that the run defined. Spans nest: a collection counts
+against every enclosing limit, so a nested span cannot raise the limit of an
+enclosing span or run. `elements` must be a non-negative integer no larger
+than `Number.MAX_SAFE_INTEGER`.
+
 ### Reading the state of the current span
 
 The engine checks its deadline only inside its own work (evaluation,
@@ -4918,6 +4977,9 @@ ce.declare("Out", { signature: "(integer) -> any", evaluate: () => cell });
 
 ce.box(["Solve", ["Out", 2], "x"]).evaluate().toString();
 // ➔ [1/3 + sqrt(13)/3,1/3 - sqrt(13)/3]
+// With no unknown written, the unknown is read from the value of the call
+ce.box(["Solve", ["Out", 2]]).evaluate().toString();
+// ➔ [1/3 + sqrt(13)/3,1/3 - sqrt(13)/3]
 ce.box(["Integrate", ["Out", 2], "x"]).evaluate().toString();
 // ➔ x^3 - x^2 - 4x
 ce.box(["Expand", ["Multiply", "x", ["Out", 2]]]).evaluate().toString();
@@ -5209,6 +5271,11 @@ See `FunctionDefinition` for more details on the other handlers and
 properties that can be provided when defining a function.
 
 ### Validating custom canonical handlers
+
+When the engine boxes a call, it passes the operator name at the call site
+as `options.operator` to the `canonical` handler. If you import `area` as
+`measure`, the handler receives `measure`. Use that name when rebuilding the
+call so it keeps the same binding in the importing scope.
 
 A custom `canonical` handler participates in expression construction before an
 `evaluate` handler runs. It must not assume that signature validation has
@@ -7422,7 +7489,9 @@ A copy declared under another name keeps that name. After
 **To change part of a definition**, pass `{ extend: true }` as the third
 argument of `ce.declare()`. The engine builds a new definition from the visible
 one and the fields of the patch. A field the patch does not name keeps its
-value. A field the patch names replaces the old value. This works for a name
+value. A field the patch names replaces the old value. A patch that replaces
+`evaluate` also drops the old `evaluateAsync` and `evaluateMod`, unless it
+gives its own: `evaluateAsync()` then runs the new `evaluate`. This works for a name
 declared in the same scope, where a plain `ce.declare()` throws, and for a
 standard operator.
 
@@ -7450,6 +7519,39 @@ a value, or a function defined by clauses. An expression boxed before the
 extension keeps the old definition. The third argument can also be
 `{ scope, extend }`; a scope alone as the third argument works as before.
 
+**A patch that replaces `evaluate` can call the one it replaces.** The handler
+receives the `evaluate` handler of the extended definition as
+`options.inherited` (`undefined` when it has none). It answers the calls it
+changes and passes the others on:
+
+```js
+ce.declare("Gamma", {
+  // ComplexInfinity at -1, the library value elsewhere
+  evaluate: (ops, options) =>
+    ops[0].is(-1) ? ce.ComplexInfinity : options.inherited?.(ops, options),
+}, { extend: true });
+
+ce.box(["Gamma", -1]).evaluate();  // ➔ ~oo
+ce.box(["Gamma", 5]).evaluate();   // ➔ 24
+```
+
+When two extensions stack, the `inherited` of the second is the handler of the
+first. A patch that replaces `evaluateAsync` also receives
+`options.inheritedAsync`: the `evaluateAsync` handler of the extended
+definition, or its `evaluate` handler when it has none. An `evaluate` given as
+a MathJSON function literal has no options. To reach the library from one,
+declare a copy of the definition without its `name` under another name, and
+call that name:
+
+```js
+const { name, ...gamma } = ce.lookupDefinition("Gamma").operator;
+ce.declare("GammaLib", gamma);
+ce.declare("Gamma", {
+  evaluate: ["Function",
+    ["If", ["Equal", "x", -1], "ComplexInfinity", ["GammaLib", "x"]], "x"],
+}, { extend: true });
+```
+
 **A patch that replaces `evaluate` and compiling.** Such a definition is no
 longer the library's, so `compile()` calls its `evaluate` as a function of the
 host. The field `compile` of the patch keeps the library lowering:
@@ -7461,11 +7563,13 @@ host. The field `compile` of the patch keeps the library lowering:
   lowering of that call.
 
 ```js
-const beta = ce.lookupDefinition("Beta").operator.evaluate;
+ce.declare("s", "real");
+ce.declare("a", "real");
+
 ce.declare("Beta", {
   // 0 at a pole of Beta, the library value elsewhere
   evaluate: (ops, options) =>
-    ops[0].is(0) ? ce.number(0) : beta(ops, options),
+    ops[0].is(0) ? ce.number(0) : options.inherited?.(ops, options),
   compile: "inherit",
 }, { extend: true });
 compile(ce.box(["Beta", "s", "a"])).code;  // ➔ "_SYS.ir.beta(_.s, _.a)"
@@ -8026,7 +8130,12 @@ These parsing rules changed recently and may affect existing input:
   operand of a product, a quotient, a power or a root (`5\,\text{A}`,
   `\text{V}/\sqrt{\text{Hz}}`). Elsewhere it is a string, so
   `\{\text{A}, \text{B}, \text{C}\}` is a set of strings. Write `\mathrm{...}`
-  for a unit by itself.
+  for a unit by itself. [Unit aliases](/compute-engine/guides/units/#english-unit-words)
+  include `mph` for miles per hour and `rpm` for turns per minute.
+  For example, `2\text{rpm}` has the unit `turn/min`.
+  To write a variable with the same name, use `\operatorname{rpm}`.
+  The serializer uses this spelling for variables named after multi-letter
+  unit aliases.
 - **`\psi^{(m)}(z)`** is the polygamma function `PolyGamma`, and **`\Phi`**
   with three arguments, `\Phi(z, s, a)`, is the Lerch transcendent `LerchPhi`.
   `\psi(z)` and `\Phi(x)` are still applications of the functions `psi` and
@@ -10579,6 +10688,10 @@ Adding a scalar to a tuple (`1 + (2,3)`) is an error — a scalar does not
 broadcast into a point — as is multiplying two tuples (there is no implicit
 dot product).
 
+With undeclared coordinates `u` and `v`, the tuple `(u, v)` has type
+`tuple<unknown, unknown>`. Negating the point or multiplying it by
+`-1` gives `(-u, -v)` of type `tuple<number, number>`.
+
 Beside a list, a tuple is one value: it is repeated whole in each element of
 the result, and its components are not paired with the elements of the list.
 
@@ -10795,6 +10908,16 @@ The **dictionary** and **record** types represent a collection of key-value pair
 where each key is a non-empty string and each value can be any type. Building a
 dictionary with a key that is not a non-empty string — an empty string, a
 number, `Nothing` — is an error rather than a silently dropped entry.
+
+In Epsil, a bare key such as `{color: "red"}` names a field. Brackets
+evaluate a string expression to supply the key. A name on its own is
+shorthand for a field and its value, so `{width}` means `{width: width}`.
+
+```epsil
+let key = "color"
+let width = 2
+{[key]: "red", width}
+```
 
 A concrete **record value** has a known set of keys, while a **dictionary** can
 have keys that are not defined in advance. A record *type* lists the fields a
@@ -11644,6 +11767,29 @@ ce.assign("f", ce.box(["Function", ["callIt", bump]]));
 
 // Refused: `Map` calls its callback.
 ce.assign("m", ce.box(["Function", ["Map", bump, ["List", 1, 2]]]));
+// ➔ throws: the body writes outside the function ...
+```
+
+A local function that the body declares and only calls cannot outlive a call
+of the body. When it assigns only parameters and locals that the body
+declares before it, the body needs no `scope` declaration. When the body also
+returns, stores or passes the local function, or calls it from another
+function literal, the rules above apply:
+
+```js
+const local = (...rest) => ["Block",
+  ["Declare", "a", ["Dictionary", ["KeyValuePair", "'value'", 1]]],
+  ["Declare", "add", ["Dictionary", ["KeyValuePair", "'value'",
+    ["Function", ["Assign", "a", ["Add", "a", "n"]]]]]],
+  ...rest];
+
+// Accepted: `w` only calls `add`, which assigns the local `a` of `w`.
+ce.assign("w", ce.box(["Function", local(["add"], ["add"], "a"), "n"]));
+ce.box(["w", 5]).evaluate();
+// ➔ 11
+
+// Refused: `w2` returns `add`, which keeps the binding of `a`.
+ce.assign("w2", ce.box(["Function", local(["add"], "add"), "n"]));
 // ➔ throws: the body writes outside the function ...
 ```
 
@@ -13837,7 +13983,7 @@ ce.box(["circle", 1, 2, 3]).evaluate().type;
 ```
 
 In Epsil the same declaration is
-`function circle(x, y, r) { {x -> x, y -> y, r -> r} }`.
+`function circle(x, y, r) { {x: x, y: y, r: r} }`.
 
 The installed operator is an **overload set**: the user's arm plus an
 automatic **raw-injection** arm — a single argument that already satisfies
@@ -14320,8 +14466,14 @@ and `UnitDimension` accept a string too:
 In [Epsil](/literals/#quantities), put a space between a number and
 its unit. Keep a compound unit together. For example,
 `unitConvert(36 km/h, "m/s")` gives `10 m/s`. The expression `2 m` means
-two metres, while `2m` multiplies by the variable `m`. Use `quantity` for a
-computed magnitude or a unit such as `"in"` that is also a keyword.
+two metres, while `2m` multiplies by the variable `m`. For inches, write
+`2 inches` or `quantity(2, "in")`. The word `in` still tests membership.
+
+Epsil recognizes [unit names and abbreviations](/reference/units/#unit-names-and-abbreviations)
+in literals and unit arguments. For example, `unitConvert(1 mile, feet)`
+gives `5280 ft` and `unitConvert(1 rpm, "deg/s")` gives `6 deg/s`.
+Use canonical symbols in MathJSON. The Epsil input `60 mph` represents
+`["Quantity", 60, ["Divide", "mi", "h"]]` after evaluation.
 
 In Epsil, a name in a unit operand is the unit also when it is the name of a
 function, such as `min` (minute) or `lb` (pound):
@@ -14398,6 +14550,11 @@ console.log(parse('\\si{MHz}'));
 
 ### English Unit Words
 
+The LaTeX and Epsil parsers share the same single-word aliases. For
+example, `2\mathrm{rpm}` gives `["Quantity", 2, ["Divide", "turn", "min"]]`.
+The spellings `l` and `ml` give `L` and `mL`. In LaTeX text, `per` can
+also separate the numerator and denominator of a unit.
+
 Common measurement words spelled out in `\text{...}` — singular or plural, such
 as inches, feet, miles, gallons, pounds, minutes, hours, meters, liters, degrees
 — are normalized to their canonical unit symbols at the parse boundary,
@@ -14435,8 +14592,9 @@ console.info(parse('9.8\\,\\mathrm{m/s^{2}}').latex);
 
 ### Addition and Subtraction
 
-Operands must have compatible dimensions. The result is expressed in the unit
-with the largest scale factor:
+Operands must have compatible dimensions. Except for
+[temperatures](#temperature-conversion), the result uses the unit with
+the largest scale factor.
 
 ```live
 console.log(evaluate(['Add', ['Quantity', 12, 'cm'], ['Quantity', 1, 'm']]));
@@ -14515,7 +14673,24 @@ console.log(evaluate(['Power', ['Quantity', 3, 'm'], 2]));
 
 ## Unit Conversion
 
-Use `UnitConvert` to convert a quantity to a different compatible unit:
+With one argument, `UnitConvert` chooses a preferred metric unit based on
+the source unit. Miles always convert to kilometres, even for a symbolic
+distance. In a speed such as miles per hour, the hour stays the same.
+
+```live
+console.log(evaluate(['UnitConvert', ['Quantity', 5, 'mi']]));
+// → ["Quantity", 8.04672, "km"]
+
+console.log(evaluate(['UnitConvert', ['Quantity', 60, ['Divide', 'mi', 'h']]]));
+// → ["Quantity", 96.56064, ["Divide", "km", "h"]]
+```
+
+Units such as metres and kilometres keep their original scale. Currency,
+unknown units, compound units containing Fahrenheit or knots, and ratios
+such as `ft/yd` whose converted factors cancel require a target. See the
+[default conversion table](/reference/units/#choosing-a-conversion-target).
+
+Give a compatible second argument to choose the target yourself.
 
 ```live
 console.log(evaluate(['UnitConvert', ['Quantity', 1500, 'm'], 'km']));
@@ -14550,6 +14725,41 @@ console.log(evaluate(['UnitConvert', ['Quantity', 32, 'degF'], 'degC']));
 console.log(evaluate(['UnitConvert', ['Quantity', 0, 'K'], 'degC']));
 // → ["Quantity", -273.15, "degC"]
 ```
+
+A temperature difference uses `deltaK` or `deltaF`. A rise of one degree
+Celsius is one kelvin, so `deltaC` and `deltaT` both resolve to `deltaK`.
+A difference has no offset. Subtracting readings gives a difference on
+the first scale. Adding a difference keeps the reading's scale.
+
+```live
+console.log(evaluate(['Subtract', ['Quantity', 68, 'degF'], ['Quantity', 10, 'degC']]));
+// → ["Quantity", 18, "deltaF"]
+
+console.log(evaluate(['Add', ['Quantity', 20, 'degC'], ['Quantity', 18, 'deltaF']]));
+// → ["Quantity", 30, "degC"]
+```
+
+The sum of two readings involving `degC` or `degF` is still expressed in
+kelvin. The unit `K` can represent a reading or a difference in conversions.
+Use `deltaK` to preserve the distinction. Direct conversion between a
+difference and a reading in `degC` or `degF` gives an error.
+
+### Information and Data Rates
+
+One byte (`B`) equals eight bits (`bit`). Both units take decimal prefixes
+such as `k`, `M` and `G`, and binary prefixes such as `Ki`, `Mi` and `Gi`.
+A megabyte is 1000² bytes and a mebibyte is 1024² bytes.
+
+```live
+console.log(evaluate(['UnitConvert', ['Quantity', 1, 'MiB'], 'B']));
+// → ["Quantity", 1048576, "B"]
+
+console.log(evaluate(['UnitConvert', ['Quantity', 1, 'MiB'], 'MB']));
+// → ["Quantity", 1.048576, "MB"]
+```
+
+Information has its own dimension, so `Mbit/s` converts to `MB/s` and
+cannot convert to `Hz`.
 
 ### Logarithmic Units
 
@@ -14612,9 +14822,10 @@ console.log(evaluate(['IsCompatibleUnit',
 
 ### Dimension Vectors
 
-`UnitDimension` returns eight exponents. The first seven give the SI base
+`UnitDimension` returns nine exponents. The first seven give the SI base
 dimensions in order of length, mass, time, electric current, temperature,
-amount of substance and luminous intensity. The eighth represents currency.
+amount of substance and luminous intensity. The eighth represents currency
+and the ninth represents information.
 
 For example, acceleration is length divided by time squared, so its length
 exponent is 1 and its time exponent is −2. A US dollar has only the currency
@@ -14622,13 +14833,13 @@ exponent set to 1.
 
 ```live
 console.log(evaluate(['UnitDimension', 'm']));
-// → [1, 0, 0, 0, 0, 0, 0, 0]
+// → [1, 0, 0, 0, 0, 0, 0, 0, 0]
 
 console.log(evaluate(['UnitDimension', ['Divide', 'm', ['Power', 's', 2]]]));
-// → [1, 0, -2, 0, 0, 0, 0, 0]
+// → [1, 0, -2, 0, 0, 0, 0, 0, 0]
 
 console.log(evaluate(['UnitDimension', 'USD']));
-// → [0, 0, 0, 0, 0, 0, 0, 1]
+// → [0, 0, 0, 0, 0, 0, 0, 1, 0]
 ```
 
 ## Angular Units and Trigonometry
@@ -14644,7 +14855,8 @@ console.log(evaluate(['Cos', ['Quantity', 200, 'grad']]));
 // → -1
 ```
 
-Supported angular units: `deg`, `rad`, `grad`, `turn`, `arcmin`, `arcsec`.
+Trigonometric functions accept `deg`, `rad`, `grad`, `turn`, `arcmin`, `arcsec`
+and radians with SI prefixes. For example, `1 mrad` is `0.001 rad`.
 
 ### Degrees-Minutes-Seconds (DMS) Notation
 
@@ -14874,17 +15086,33 @@ enhancement.
 All SI prefixes from quetta (10^30) to quecto (10^-30) are supported on base
 and named derived units. For example: `km`, `mg`, `GHz`, `kN`, `nA`.
 
+SI prefixes also apply to radians (`rad`), daltons (`Da`), watt-hours (`Wh`)
+and ampere-hours (`Ah`). For example, `1 kDa` is `1000 Da`.
+One watt-hour is 3600 joules and one ampere-hour is 3600 coulombs.
+For example, `1 mAh` is `3.6 C`. To convert charge to energy at a constant
+voltage, multiply the charge by the voltage.
+
 ### Non-SI Units
 
 Time: `min`, `h`, `d`, `wk`, `yr` (Julian year) |
 Length: `in`, `ft`, `yd`, `mi`, `nmi`, `au`, `ly`, `Å` |
-Mass: `t`, `lb`, `oz`, `Da` |
-Volume: `L`, `gal`, `qt`, `pt`, `cup`, `tbsp`, `tsp` (US) |
+Mass: `t`, `lb`, `oz`, `Da` | Force: `lbf`, `kgf` |
+Volume: `L`, `galImp` (imperial), `gal`, `qt`, `pt`, `cup`, `flOzUS`, `tbsp`, `tsp` (US) |
 Speed: `kn` | Power: `hp` |
-Energy: `eV`, `cal`, `kcal`, `kWh` | Pressure: `atm`, `bar`, `psi`, `mmHg` |
-Area: `ha`, `acre` | Temperature: `degC`, `degF` |
+Energy: `eV`, `cal`, `kcal`, `Wh`, `kWh` | Electric charge: `Ah`, `mAh` |
+Pressure: `atm`, `bar`, `psi`, `mmHg` |
+Area: `ha`, `acre` | Temperature: `degC`, `degF`, `deltaK`, `deltaF` |
 Angle: `deg`, `rad`, `grad`, `turn`, `arcmin`, `arcsec` |
 Other: `percent`, `ppm`, `dB`, `Np`
+
+A US liquid gallon (`gal`) holds 128 US fluid ounces (`flOzUS`), or
+3.785411784 L. An imperial gallon (`galImp`) holds 4.54609 L.
+Use `oz` for an ounce of mass.
+
+Pound-force (`lbf`) and kilogram-force (`kgf`) measure the weight of a pound
+and a kilogram under standard gravity. One pound-force is exactly
+4.4482216152605 N and one kilogram-force is exactly 9.80665 N. The mass
+units `lb` and `kg` cannot be converted directly to newtons.
 
 
 <ReadMore path="/compute-engine/reference/units/" >
@@ -16475,7 +16703,7 @@ import { executeEpsil, serializeEpsil } from '@cortex-js/compute-engine/epsil';
 
 const ce = new ComputeEngine();
 executeEpsil(ce, `let b = arrayFrom(repeat(rgb(0, 0, 0), 4), "color")
-let paint = (i: integer, x: real, y: real) => do {
+let paint = (i: integer, x: real, y: real) => {
   b[i] = if x > y { "red" } else { "blue" }; 0
 }`);
 const { diagnostic } = compile(ce.box('paint').evaluate());
@@ -16581,9 +16809,8 @@ declines, and compiles after `ce.declare('N', 'real')`.
 `'unsettled-shape'`, and `unsupported` holds the sub-expression:
 
 - A conditional whose branches have different shapes. With `x: real`,
-  `If(x > 0, [1, 2], 3)` declines. Branches that are a number, a boolean or
-  a string compile to JavaScript when the program only moves or tests the
-  value (see below).
+  `If(x > 0, [1, 2], 3) + 1` declines. JavaScript can return the choice
+  itself or test its type (see below).
 - A name that gets values of different shapes in one scope. A local has the
   type of its first value, and an assignment of a value of another type is the
   static error `assignment-type-mismatch`: `Block(p ≔ 0; p ≔ [1, 2]; p)` is
@@ -16637,18 +16864,28 @@ A list literal can also settle the shape inside a function. In
 are numbers and `f` takes a `broadcastable<number>`, the compiler maps
 `f` over the list. This works even when `P` has no parameter annotations.
 
+For a function literal in `Apply`, declare a parameter
+`broadcastable<number>` to run the body once per element of a flat numeric
+list. For example, `Apply((k: broadcastable<number>) ↦ Max(0, k), [-1, 2, 3])`
+gives `[0, 2, 3]`. Each element can also serve as a summation bound or
+decide which branch of a conditional to take. A parameter declared
+`list<number>` receives the whole list.
+
 A parameter of a function declared with a union type compiles to JavaScript,
 because the argument of each call settles its type. The function is compiled
 once for the type of the argument of each call, as for a parameter of type
 `any`, and a test of the type of the parameter is decided in each copy: no
 test of a type runs. With the Epsil function
 `function r(w: real, radius: real | dictionary = 0) { if radius is dictionary { w } else { w + radius } }`
-and `t: real`, `r(t, 2) + r(t, {a -> 1})` compiles to two copies of `r` and
+and `t: real`, `r(t, 2) + r(t, {a: 1})` compiles to two copies of `r` and
 gives `4` for `t = 1`. The static type of each argument must prove the
 union: an argument that can be outside it (`sqrt(t - 5)` at `real | string`,
 which is imaginary for `t < 5`) declines, and an argument of another type
 (`r(t, "round")`) is a static error. The `interval-js` and GLSL targets and
-the `bigint` mode decline such a parameter.
+the `bigint` mode decline such a parameter. A function literal that `Apply`
+applies where it is written follows the same rule: with `a: real`,
+`Apply(Function(Add(i, 1), Typed(i, "real | list<real>")), a)` compiles and
+gives `5` for `a = 4`. A list argument binds whole.
 
 A parameter declared `broadcastable<A | B>` takes the shape of the argument
 of each call, when the static type of the argument is an arm of the union:
@@ -16663,8 +16900,89 @@ the interpreter. With
 not an arm of the union (two numbers at `number | tuple<real, real, real>`)
 declines.
 
-**A conditional whose branches are a number, a boolean or a string compiles
-to JavaScript** when the program moves its value or tests its type. The value
+**JavaScript can build a tree in a typed fold.** A zero in the traversal
+word pushes a leaf. A positive integer `d` groups the first `d` trees
+on the stack into one node. Wrapping `Take(s, d)` in a list keeps the
+whole prefix together as one child of the new stack.
+
+```javascript
+executeEpsil(ce, 'type alias tree = integer<0..0> | list<type tree>');
+ce.declare('word', 'list<integer>');
+const step = ['If', ['Equal', 'd', 0],
+  ['Join', ['List', 0], 's'],
+  ['Join', ['List', ['Take', 's', 'd']], ['Drop', 's', 'd']]
+];
+const root = ['At', ['Fold',
+  ['Function', step, ['Typed', 's', "'list<tree>'"], 'd'],
+  ['List'], 'word'
+], 1];
+const build = compile(ce.box(root), { fallback: false });
+build.run({ word: [0, 0, 2, 0, 2] }); // ➔ [0, [0, 0]]
+
+const degree = compile(ce.box(['Block',
+  ['Declare', 't', 'unknown', ['AssertPresent', root]],
+  ['If', ['MatchesType', 't', ['TypeFrom', "'list'"]], ['Length', 't'], 0]
+]), { fallback: false });
+degree.run({ word: [0, 0, 2, 0, 2] }); // ➔ 2
+degree.run({ word: [0] }); // ➔ 0
+```
+
+The fold starts with an empty list and its first parameter declares
+the stack type. Bind the root to an immutable local and test `t is list`
+before reading its length or selecting a child. The test distinguishes
+a leaf from an empty list even though both have degree zero. A selected
+child has the same tree type. Use `AssertPresent(At(t, 1))` before binding
+it to another local when the first child is required.
+
+A named function can take and return a present tree. Use the same alias
+in the parameter and result declarations. For words that build **binary**
+trees, the following example counts the leaves of the tree built above.
+
+```javascript
+executeEpsil(ce, `
+  function echoTree(t: tree) -> tree { t }
+  function leaves(t: tree) -> integer {
+    if t is list { leaves(t[1]?!) + leaves(t[2]?!) } else { 1 }
+  }
+`);
+const count = compile(ce.box([
+  'leaves', ['echoTree', ['AssertPresent', root]]
+]), { fallback: false });
+count.run({ word: [0, 0, 2, 0, 2] }); // ➔ 3
+```
+
+The alias allows any number of children. Here the caller knows that every
+branch has two. Each `?!` asserts that the selected child exists. A node
+with fewer than two children fails the assertion, and the example ignores
+children past the second.
+
+A function can also build a new tree. The result type tells the compiler
+that a list is one node and that each child must be a tree. This example
+swaps the two children at every branch of a binary tree.
+
+```javascript
+executeEpsil(ce, `
+  function mirror(t: tree) -> tree {
+    if t is list { [mirror(t[2]?!), mirror(t[1]?!)] } else { 0 }
+  }
+`);
+const reflect = compile(ce.box([
+  'mirror', ['AssertPresent', root]
+]), { fallback: false });
+reflect.run({ word: [0, 0, 2, 0, 2] }); // ➔ [[0, 0], 0]
+```
+
+A list such as `[t, t]` can share the same immutable child twice. The
+declared leaf type here admits only zero, so `[1, t]` is invalid.
+
+Arithmetic on a child, spreading a child of unknown
+shape or taking a recursive host input still falls back to the interpreter.
+The bigint and interval modes do not support this fold. Use `run()` for each
+word. A recursive result cannot be written to a numeric batch by
+`broadcast()` or `broadcastAsync()`.
+
+**JavaScript can compile a choice between numbers, booleans, strings,
+a flat list of scalars, tuples and dictionaries** when the program moves its value or tests its type. The value
 in the code is the value of the branch taken. With `n: integer`,
 `If(n < 0, False, If(n < 3, 0, True))` gives `false`, `0` and `true` for
 `n = -1`, `1` and `5`. With the Epsil function
@@ -16673,14 +16991,110 @@ gives `1` for `x = 2` and `true` for `x = -2`. The value can be the result,
 the value of a local (`let v = g(x)`), the result of a function, and an
 argument of a parameter of no stated type, of type `any` or of a union type.
 
-An operator cannot read such a value: `g(x) + 1`, `[g(x), 2]` and `sin(g(x))`
+A tuple or dictionary can have number, boolean or string fields.
+For example, with integer `n`, let `v = if n == 1 { (1, 3) } else { [1, 3] }`.
+Then `v is tuple` gives `true` at 1 and `false` at 2. Returning `v` gives an
+ordinary JavaScript array in both cases. The distinction stays inside the
+compiled program.
+
+A choice can include positional tuples of different lengths. For example,
+`read(1)` returns 1 and `read(2)` returns 4.
+
+```epsil
+function pick(n: integer) { if n == 1 { (n,3) } else { (n,3,4) } }
+function read(n: integer) { let v = pick(n); if v is tuple<integer,integer> { v[1] } else { v[3] } }
+```
+
+The compiler proves the field types and checks only the tuple length at
+run time. Each length can have one field layout. If a test would need to
+inspect the types of individual fields, compilation declines.
+
+A choice can also include several named tuple types and one dictionary
+layout. Even identical fields preserve their declared type. In this
+separate example, `coord(1)` returns 1 and `coord(2)` returns 3.
+
+```epsil
+type Pt = tuple<x: integer, y: integer>
+type Vec = tuple<x: integer, y: integer>
+function pick(n: integer) { if n == 1 { Pt(1,3) } else { Vec(1,3) } }
+function coord(n: integer) { let v = pick(n); if v is Pt { v.x } else { v.y } }
+```
+
+Returning either value from `pick` gives the same JavaScript object
+fields. The type distinction is private to the compiled program.
+
+For example, `If(n == 0, 0, [1])` gives `0` at zero and `[1]` otherwise.
+The list can also come from `Range`, `Map` or `Filter`, even when its length
+depends on an input. For example, with integer `n`, bind
+`let v = if n == 1 { false } else { 1..n }`. Then
+`if v is list { length(v) } else { 0 }` gives 0 at `n = 1` and 3 at `n = 3`.
+You can return this choice from a named function. For example,
+`function items(n: integer) -> boolean | list<integer> { if n == 1 { false } else { 1..n } }`
+returns `false` at 1 and `[1, 2, 3]` at 3. You can also omit the result
+type and let the compiler infer it. A fixed-length declaration requires
+the body to prove that length.
+
+The list can hold booleans or text as well as numbers. For example,
+`function items(n: integer) -> integer | list<string> { if n == 1 { 0 } else { ["a", "b"] } }`
+returns `0` at 1 and `["a", "b"]` at 2. After `let v = items(n)`,
+`if v is list { length(v) } else { 0 }` gives 0 and 2 respectively.
+All list branches must agree on the element type, with integers and reals
+allowed together. The compiler never scans a list to discover its type.
+
+The lists can have different lengths. For example,
+`If(n == 1, False, If(n == 2, [1, 2], [1]))` returns `false`, `[1, 2]`
+and `[1]` for `n = 1`, `2` and `3`. A single `is list` test covers both lists.
+The compiler still declines a choice between a scalar and a host list input.
+
+The list occupies one position when you store it with `ReplaceAt`.
+You can also append one such choice per step with `Join` in a fold
+starting from an empty list if the choice is pure and independent of the
+accumulator.
+
+A flat list can hold these values. For example, `[g(x), 2]` gives
+`[true, 2]` at `x = -2`. With `n: integer`,
+`Map(i ↦ If(i < 2, 0, True), Range(1, n))` gives `[0, true, true]`
+at `n = 3`. You can return the list, map over it, read its length or
+select one element. You can also use `Reverse`, `Take`, `Drop`, `Rest` and
+`Most` before testing individual elements. For the list above, `Reverse`
+gives `[true, true, 0]` and `Take` with a count of `-2` gives `[true, true]`.
+A list-valued element stays in one position.
+
+You can also test each element in a filter or a fold. For the list
+`L = [0, true, true]` produced by the map above,
+let `p = v ↦ v is boolean`. Then `Filter(L, p)` gives `[true, true]`.
+Both `Count(L, p)` and `CountIf(L, p)` give 2. `Any(L, p)` gives true,
+`All(L, p)` gives false, and `IndexWhere(L, p)` gives 2, the first
+matching position. `Find(L, p)` returns the first match, here `true`.
+On a mixed list a miss gives `undefined`. Use `Coalesce(Find(L, p), False)`
+to supply a fallback. A matching zero or `false` is a present value.
+
+Without a predicate, `Count(L)` counts all elements
+and `IsEmpty(L)` checks whether there are any.
+
+You can also use `Fold((a, v) ↦ a + If(v is boolean, 1, 0), 0, L)`.
+It gives 2. The initial zero keeps the accumulator numeric. A filter
+preserves the original element type, so a later callback still needs
+its own type test before doing arithmetic on a mixed element.
+
+For mixed strings and numbers, a callback can use `Length`, `StartsWith`
+or `EndsWith` after testing the element. For example,
+`if v is string { length(v) } else { 0 }` gives 3 for `"a🌱b"` and 0 for
+a number.
+
+An out-of-range read gives `undefined`. If the index can be out of range,
+use `Coalesce` with a present fallback or `AssertPresent` before testing
+the element's type.
+
+Arithmetic on an untested value still declines. For example, `g(x) + 1` and `sin(g(x))`
 decline, and the diagnostic says to test the type first. A test of the type
-compiles to one `typeof` test, and each branch then reads the value with the
+uses the available type information and checks the value only when needed.
+Each branch then reads the value with the
 type that the test leaves:
 `function h(x: real) { let v = g(x); if v is boolean { 0 } else { v + 1 } }`
 gives `2` for `x = 2` and `0` for `x = -2`. The test must be the condition of
 the `if` (or its negation, or a part of an `&&`); a test stored in a local
-does not count. A branch that is a list, a tuple, a record or `Nothing`
+does not count. A branch that is a host list, a nested list, a nested record or `Nothing`
 still declines, and so do the `interval-js` and GLSL targets and the
 `bigint` mode. `broadcast()` refuses code with such a result, as it refuses
 a string result.
@@ -16892,6 +17306,38 @@ the result is `[false, true, true, true, false]`. The operands must be pure.
 A conditional can select between two flat boolean masks of different lengths.
 The result has the length of the selected mask.
 
+### Pairing a List with a Seeded Shuffle
+
+On JavaScript, `Zip` and a `Map` over several lists stop at the shortest
+input. A shuffle inside its own `WithRandomSeed` can supply a list even
+when only part of it is used. The shuffle leaves the caller's random
+sequence unchanged. An unseeded draw in a source or in the seed still
+causes a decline.
+
+### Sums and Means of Points
+
+On JavaScript, `Sum` and `Mean` work coordinate by coordinate on real points
+when the list has a fixed positive length. For instance, if `S` has type
+`list<tuple<real, real>^3>`, both results are pairs.
+
+For a variable-length list of real pairs, `Sum` declines because an empty
+list gives the number 0. `Mean` still compiles when its result type is a
+pair. For an empty list the result is `[NaN, NaN]`.
+
+### Statistics of Mixed Inputs
+
+On JavaScript, `Median`, `Mode`, `Quartiles`, `InterquartileRange`, `Skewness`
+and `Kurtosis` accept a mix of real numbers and flat numeric lists. They
+read the arguments in order as one sample. For example, the median below
+uses the four values 0, 4, 1 and 2.
+
+```js
+ce.declare('x', 'real');
+ce.declare('L', 'list<real>');
+const median = compile(ce.expr(['Median', 0, 'x', 'L']), { fallback: false });
+median.run({ x: 4, L: [1, 2] }); // ➔ 1.5
+```
+
 ### Two Lists of Run-Time Length
 
 On the `javascript` target, an operation that reads two lists index by
@@ -16938,6 +17384,19 @@ different lengths. On the `javascript` target, an input or a parameter of
 one of these types is the host's array of arrays. So is such a list read by a
 user function as a free input, a part of a tuple input
 (`tuple<integer, list<list<integer>>>`) and a typed parameter of `Apply`.
+
+To get the length of each row, pass `Length` directly to `Map`. Other
+unary callbacks include `Sum`, `Mean`, `Reverse` and `Unique`. You can
+also use `Length` as the sort key. For example, with `g` declared as
+`list<list<integer>>` and set to `[[1, 2, 3], [], [4]]`,
+`Map(Length, g)` gives `[3, 0, 1]` and `Sort(g, Length)` gives
+`[[], [4], [1, 2, 3]]`.
+
+Use `First`, `Second`, `Third` or `Last` to select a row inside another
+operation. In this example `Length(First(g))` gives 3. As with `At`,
+`IsMissing` distinguishes an absent row from an empty one. Returning
+a possibly absent row directly still declines.
+
 Compiled code reads it in five ways: the element `g[i][j]`
 (`At(At(g, i), j)`), which is `NaN` where an index is out of range; row by
 row, by `Length(g)`, `Count(g)`, `IsEmpty(g)`, `IndexWhere`, `Fold` and
@@ -17255,6 +17714,9 @@ read with the interpreter's text (NFC), also an element of an input list.
 `At(L, i)`, `First(L)` and `Last(L)` compile as the result, which is
 `undefined` out of range, and in `IsMissing`, `Coalesce` and `AssertPresent`;
 another use of such a read does not compile, and `Coalesce` is the remedy.
+A text operator applied to a list of strings (`ToUpperCase(L)`, which maps
+over `L`) does not compile, and the interpreter computes it;
+`Map(ToUpperCase, L)` compiles.
 `Sort` and `Unique` of a list of strings or of characters compile, and so do
 `Less`, `LessEqual`, `Greater` and `GreaterEqual` of two strings or of two
 characters, in the interpreter's order: two strings by UTF-16 code units, two
@@ -17559,6 +18021,10 @@ console.log(compile("\\sqrt{6\\sum^{100}_{n=1}\\frac{1}{n^2}}").run());
 For a scalar integrand and a scalar lower limit, the JavaScript compiler
 accepts a list of upper limits. The result follows the input order and
 can have a different length on each call.
+The compiler looks for a closed form once and evaluates it at each upper
+limit. If it finds no suitable formula, it integrates numerically. If the
+formula gives `NaN` for one element, only that element needs numerical
+integration when the runtime supports it.
 
 ```javascript
 ce.declare('G', 'list<number>');
@@ -17711,6 +18177,12 @@ call is written. A call compiles when the function is:
 - a local of a block declared with a function literal as its value;
 - a function literal written at the call site.
 
+A user function with an unconstrained result (`any`, `unknown` or `value`)
+can return a flat numeric or boolean list or a list of points when the
+compiled body establishes that shape. A conditional that chooses between
+a number and a list still declines. An input to the compiled program
+still needs a declared shape.
+
 The callbacks of `Map`, `Filter`, `Sort`, `Fold` and `Reduce` compile when they
 are one of these. A derivative of a defined function also compiles: with
 `p = x ↦ x^3`, `p'(u)` (`Apply(Derivative(p, 1), u)`) compiles to a call of
@@ -17780,6 +18252,12 @@ ce.assign("s", ce.box(["Function",
   "t"]));
 compile(ce.box(["s", "T"])).run({ T: [1, 2, 3] });  // ➔ 6
 ```
+
+When computing tree depth from a list of child depths, use
+`Reduce(depths, Max, 0)` if an empty list should contribute zero.
+This keeps the result integral for nonnegative integer depths. A plain
+`Max(depths)` can give `NaN` for an empty list, so it can cause a
+recursive function declared to return `integer` to decline.
 
 ```js
 ce.assign("f", ce.box(["Function", ["Add", "x", "y"], "x", "y"]));
@@ -17981,7 +18459,7 @@ the value of the compiled function, also through a function of the program
 that returns it, such as
 `function draw(...args) { figureDraw(listFrom(args)) }`, or through an `if`
 that is the last statement of the function and whose arm ends in the call,
-such as `t => do { if k < 3 { k = k + 1; hostDraw(t) } }`.
+such as `t => { if k < 3 { k = k + 1; hostDraw(t) } }`.
 
 A `List` or `Tuple` literal passes the engine's value, the one the
 interpreter would pass:
@@ -18018,7 +18496,7 @@ ce.declare("hostDraw", {
   },
 });
 executeEpsil(ce, `let s = 0
-let f = (t: real) => do { s = s + t; hostDraw(s) }`);
+let f = (t: real) => { s = s + t; hostDraw(s) }`);
 const result = compile(ce.box("f").evaluate());
 
 result.assigns;  // ➔ ["s"]
@@ -18050,7 +18528,7 @@ ce.declare("hostSample", {
   },
 });
 const tick = compile(executeEpsil(ce,
-  "(t: real) => do { let turn = t / 10; hostSample((x: real) => x + turn) }"
+  "(t: real) => { let turn = t / 10; hostSample((x: real) => x + turn) }"
 ).value);
 
 tick.run(10);         // ➔ 2
@@ -18061,7 +18539,7 @@ seen[0] === seen[1];  // ➔ true
 The host function receives one function value for the compiled program, the
 same object at each run. It reads `turn` as the interpreter does: by
 reference, so it sees the value of the current run, and a function that
-assigns the local (`(x) => do { turn = turn + x; turn }`) changes it for the
+assigns the local (`(x) => { turn = turn + x; turn }`) changes it for the
 code after the call. A run allocates no value of the engine for this.
 
 The captured name must be a real number, an integer, a boolean or a color,
@@ -18105,7 +18583,7 @@ ce.declare("hostFill", {
   },
 });
 const tick = compile(executeEpsil(ce,
-  "(t: real) => do { let turn = t / 10; hostFill((x: real, y: real) => x * y + turn) }"
+  "(t: real) => { let turn = t / 10; hostFill((x: real, y: real) => x * y + turn) }"
 ).value);
 
 for (const t of [10, 20, 30]) tick.run(t);
@@ -18148,7 +18626,7 @@ function above:
 
 ```js
 const tick = compile(executeEpsil(ce,
-  "(t: real) => do { let p = (t, t / 10); hostFill((x: real, y: real) => x * p[1] + y * p[2]) }"
+  "(t: real) => { let p = (t, t / 10); hostFill((x: real, y: real) => x * p[1] + y * p[2]) }"
 ).value);
 
 for (const t of [10, 20, 30]) tick.run(t);
@@ -18170,7 +18648,7 @@ above:
 
 ```js
 const tick = compile(executeEpsil(ce,
-  "(t: real) => do { let sites = [(t, 1), (2, t / 10)]; hostFill((x: real, y: real) => x * sites[1][1] + y * sites[2][2]) }"
+  "(t: real) => { let sites = [(t, 1), (2, t / 10)]; hostFill((x: real, y: real) => x * sites[1][1] + y * sites[2][2]) }"
 ).value);
 
 for (const t of [10, 20, 30]) tick.run(t);
@@ -18416,6 +18894,15 @@ read of such a tuple (`T` as a whole, `T[n]` at an index known only at run time,
 an argument of a function) declines, and so does the input on GLSL, in the
 interval mode and in the `bigint` mode.
 
+In compiled JavaScript each empty list takes its element type from the
+place where you use it. For example, in Epsil
+`let p: tuple<list<string>, list<real>> = ([], [])` gives you a string
+list in `p[1]` and a real list in `p[2]`. You can append a string to the
+first and sum the second. For flat lists, the expected type also reaches
+a block's final expression, the arms of a conditional and the list operands
+of a join. A fold starting from `[]` can use the accumulator parameter's
+declared list type for empty lists in the step.
+
 A JavaScript callback can return a captured list of named tuples with empty
 list fields. The declared field type supplies the element type of the empty
 list, even when the tuple is nested. In this example, `options` stays an empty
@@ -18503,7 +18990,7 @@ console.log(f.run({ t: 0 }));
 
 A read of a key, `d.x` or `d["x"]` in Epsil (`["At", d, "'x'"]`), compiles.
 For a dictionary with known keys, `length(d)` counts the keys and `keys(d)`
-returns their list in dictionary order. For example, `keys({z -> t, a -> true})`
+returns their list in dictionary order. For example, `keys({z: t, a: true})`
 returns `["z", "a"]`. JavaScript enumerates array index keys first in
 ascending order, then other keys in insertion order.
 
@@ -18514,7 +19001,7 @@ A missing key, a numeric index such as `d[1]` and arithmetic on a dictionary
 also decline. A function
 declared by the host with `evaluate` receives the dictionary of the engine,
 with each value that is a `List` or a `Tuple` literal
-(`{"p" -> (t, 1)}`); a value that can be a lazy collection, such as a
+(`{"p": (t, 1)}`); a value that can be a lazy collection, such as a
 `Range`, does not compile there. A parameter of no stated type, of type
 `any`, of a `dictionary` type or of a union type that admits a dictionary
 (`radius: real | dictionary`) holds a dictionary literal, also as the
@@ -18655,7 +19142,7 @@ precision `p` of at least 15 digits; a smaller precision does not compile,
 because the interpreter rounds to `p` digits. On `javascript`, `N` of a list
 or a tuple of real numbers, of a list of points or a pair of points
 (`N(((-2, -2), (t, 2)), 15)`), and of a dictionary of such values, strings and
-booleans (`N({bounds -> ((-2, -2), (2, 2)), grid -> true}, 15)`) compiles to
+booleans (`N({bounds: ((-2, -2), (2, 2)), grid: true}, 15)`) compiles to
 `x` too. On `interval-js`, `N` of a number does not compile.
 
 ### Values That Are Absent
@@ -19289,6 +19776,12 @@ on JavaScript and GLSL: with `a` declared `real`,
 `"_gpu_ir_cpolygamma(0.0, z)"`. For `a < 0` the GLSL kernel adds the terms
 `|a + k|^(-z)` left of 0, with the same error as `HurwitzZeta` below, at the
 scale of the sizes of its terms; a complex `a` declines.
+
+For `PolyGamma` of orders −2 through −5, JavaScript and GLSL evaluate
+the repeated integrals of `LogGamma` on the positive real axis by
+quadrature. JavaScript uses 48 points at double precision and GLSL
+uses 16 points at single precision.
+
 On GLSL, `Zeta`, `HurwitzZeta`, `PolyGamma` and
 `Gamma` of a complex operand compile to single-float kernels
 (`compile(ce.parse('\\zeta(z)'), { to: 'glsl' }).code` is
@@ -19360,6 +19853,10 @@ A function's declared result is read the same way. A function declared
 its body on the real kernel under `strict`, and gives `NaN` outside the real
 domain. Under `mode: 'complex'` such a function declines, and `run()` uses the
 interpreter.
+
+A function declared to return a `tensor` can compile when its body proves
+that the result is a flat list of real or integer values. A `tensor` input
+still needs a more specific declaration to establish its rank.
 
 ```javascript
 ce.declare('p', { signature: '(real) -> real' });
@@ -19545,7 +20042,12 @@ compiles:
   bounds can read an input), and `At` with an integer index on a list or a
   point. A scalar reduction can also read a filtered list of stated length.
   For `A: list<real^24>`, `Sum(Filter(A, x => x > threshold))` scans `A` and
-  adds each element for which the pure predicate holds. A scalar reduction
+  adds each element for which the pure predicate holds.
+  `Count(A, x => x > threshold)` counts the same matches in one loop.
+  You can also use `Length` or `IsEmpty` on the filtered list.
+  For fixed-length numeric lists, `Any`, `All`, `Contains` and `Element`
+  can also count matches. They may scan the entire list.
+  A scalar reduction
   also accepts a one-clause comprehension over a provably small integer
   range, such as `Min([Sin(i) for i in 2 * Range(0, Ceil(t/4))])` with
   `t: real<0..5>`. An `At` of a pure `Map` or `ListJoin` of stated length
@@ -19860,7 +20362,7 @@ executeEpsil(ce, `type alias Byte = integer<0..255>
 type Pixel = tuple<r: Byte, g: Byte, b: Byte, a: Byte>
 type Raster = tuple<width: integer, height: integer, pixels: array<Pixel>>
 function get(r: Raster, x: integer, y: integer) -> Pixel {
-  if x < 0 || y < 0 || x >= r.width || y >= r.height { Pixel(0, 0, 0, 0) }
+  if x < 0 or y < 0 or x >= r.width or y >= r.height { Pixel(0, 0, 0, 0) }
   else { r.pixels[y * r.width + x + 1] }
 }`);
 ce.declare('board', 'Raster');
@@ -20134,6 +20636,11 @@ that is an input, or of a body that reads an input, declines: the interpreter
 computes a symbolic limit at each point first, which compiled code does not.
 `ND(f, x)` of a function literal compiles to JavaScript, with the numeric
 derivative that `.N()` computes.
+JavaScript can also evaluate `Apply(Derivative(f, k), x)` numerically when
+symbolic differentiation leaves the entire derivative unevaluated. This
+requires a literal order of 1, 2 or 3 and a pure real function of one real
+variable. For a large third derivative, even the first derivative must
+remain unevaluated to qualify for this fallback.
 
 **Target coverage varies.** Not every function that compiles to JavaScript also
 compiles to GLSL or interval-js. The interval-js target covers the
@@ -21216,8 +21723,8 @@ forms); load them with `loadIdentities(ce, { solve: true })` to solve, e.g.,
 
 Source: https://epsil.dev/compute-engine/guides/identities/
 
-The **Identities Library** is an optional add-on that teaches the Compute
-Engine over 1,300 mathematical facts: special values and identities for the
+The **Identities Library** is an optional add-on with 1,500 core rules.
+It provides special values and identities for the
 gamma function, the Riemann zeta function, inverse trigonometric functions,
 the Lambert W function, Jacobi theta functions, modular functions, and many
 other special functions.
@@ -21321,6 +21828,23 @@ when `ce.angularUnit` is `"rad"` (the default). In another unit, for example
 used. The other identities, which include the identities of the hyperbolic
 functions, apply in every unit.
 
+### Indexed parameters and branches
+
+The identities for sums and differences of `Arctan2` angles require
+radians and exact rational coordinates. The result must lie in (−π, π].
+The engine checks signs of products of coordinates to avoid rounding an
+angle across the branch cut. These are expansion rules. Apply them with
+`replace()` as described below.
+
+Differential equations with indexed coefficients require an unassigned
+differentiation variable. Their parameters must be numbers or other
+unassigned symbols. A parameter that depends on the variable can change
+the derivative.
+
+The magnitude rule for a Gauss sum requires the character to be primitive
+for the same modulus. Membership in the full Dirichlet group alone does
+not establish primitivity.
+
 ## Simplification vs Transformation
 
 Rules whose right-hand side is *simpler* than their left-hand side are applied
@@ -21344,6 +21868,26 @@ The identities module exports `simplifyAntiderivative(expression)` for
 or directly on a substituted value. It uses a fixed selection of Fungrim
 rules independently of `loadIdentities()`. For example, the helper reduces
 √(t²) to |t| for real t and leaves √(z²) intact for general complex z.
+
+For upper incomplete gamma functions with exact orders, the helper can
+replace `Gamma(1, z)` with `exp(-z)` and `Gamma(1/2, z)` with
+`sqrt(Pi) Erfc(sqrt(z))`. The latter uses the principal square root.
+
+The helper also collects exact rational multiples of π in arguments of
+special functions. For example, a change of variables can leave
+`CosIntegral(x/2 − π/2 + π/4 + π/4)`. The shifts cancel, giving
+`CosIntegral(x/2)`. A shift by 2π must remain because the cosine integral
+is not periodic.
+
+The helper can also reduce products containing Kummer's function
+$M(a,b,z)$, written `Hypergeometric1F1(a, b, z)`. It recognizes two
+[error function](https://fungrim.org/entry/98688d/)
+[identities](https://fungrim.org/entry/abadc7/) and the
+[Kummer transformation](https://fungrim.org/entry/be533c/).
+The [defining series](https://fungrim.org/entry/a61f01/) gives
+$z M(1,2,z) = e^z - 1$. The helper uses an existing factor of $z$
+so the result remains defined at zero. For example, writing $w=W(x)$,
+it reduces $w^2 M(1,2,w)$ to $w(e^w-1)$.
 
 The helper makes up to three passes and tries at most 64 rules in total.
 It skips inputs larger than 128 expression nodes. It prefers lower cost
@@ -21740,8 +22284,21 @@ Quantifiers can also specify a domain using set membership:
 
 ```js example
 ce.parse('\\forall x \\in \\R, x^2 \\geq 0');
-// → ["ForAll", ["Element", "x", "RealNumbers"], ["GreaterEqual", ["Square", "x"], 0]]
+// → ["ForAll", ["Element", "x", "RealNumbers"], ["LessEqual", 0, ["Power", "x", 2]]]
 ```
+
+A spacing command (`\,`, `\:`, `\;`, `\enskip`, `\enspace`, `\quad` or
+`\qquad`) after the variable or the condition separates it from the body, as a
+comma does:
+
+```js example
+ce.parse('\\forall x \\in \\R\\; x^2 \\geq 0');
+// → ["ForAll", ["Element", "x", "RealNumbers"], ["LessEqual", 0, ["Power", "x", 2]]]
+```
+
+When the condition has a spacing command of its own, the wider space is the
+separator: in `\forall x \ge 2\,\pi\; \sin x \le 1` the condition is
+`x \ge 2\pi`.
 
 ### Quantifier Scope
 
@@ -25665,6 +26222,49 @@ memo, so the same derivative closes outside the span.
 
 <MemberCard>
 
+##### ComputeEngine.withAllocationLimit() {#withallocationlimit-1}
+
+```ts
+withAllocationLimit<T>(limit, fn): T
+```
+
+Run `fn` with a limit of `limit.elements` elements on the collections it
+makes, in total: a guard against an evaluation of untrusted input (a
+function that a document defines, applied to the input of a reader)
+that would use up the memory. Each boxed collection that `fn` makes is
+charged its number of elements (a lazy `Join` as if it copied its
+operands); a collection that compiled code makes is not charged.
+
+Over the limit, `fn` throws a `CancellationError` with
+`cause: 'allocation-limit'` and the span's `label` as its
+`attribution`. The span checks the limit again when `fn` returns, so a
+collection that is the last act of `fn` is refused too. Spans nest: a
+collection counts against every enclosing limit, the `allocationLimit`
+of an `executeEpsil()` run included. `elements` must be a non-negative
+integer no larger than `Number.MAX_SAFE_INTEGER`.
+
+**⚠️ `fn` MUST be synchronous**, as for `withTimeLimit`.
+
+• T
+
+####### limit
+
+####### elements
+
+`number`
+
+####### label?
+
+`string`
+
+####### fn
+
+() => `T` *extends* `Promise`\<`unknown`\> ? `never` : `T`
+
+</MemberCard>
+
+<MemberCard>
+
 ##### ComputeEngine.withEffects() {#witheffects-1}
 
 ```ts
@@ -29142,6 +29742,8 @@ type EvaluateHandlerOptions = Partial<EvaluateOptions> & {
   expression: Expression;
   precision: number;
   effects: EffectHandlers;
+  inherited: (ops, options) => Expression | undefined;
+  inheritedAsync: (ops, options) => Promise<Expression | undefined>;
 };
 ```
 
@@ -29226,6 +29828,44 @@ A handler may use a capability only if its operator declares the
 corresponding effect label: `options.effects.console` requires `console`
 in the signature. A `null` handler is a denial: return
 `ce.error(['capability-denied', '<capability>'])`.
+
+#### EvaluateHandlerOptions.inherited?
+
+```ts
+readonly inherited?: (ops, options) => Expression | undefined;
+```
+
+Set on the `evaluate` and `evaluateAsync` handlers of a definition made
+with `ce.declare(name, { evaluate }, { extend: true })`: the `evaluate`
+handler of the definition that it extends (the library's, or the handler
+of an earlier extension). `undefined` when the extended definition has
+none.
+
+A handler that answers some calls and leaves the others to the extended
+definition calls it with its own operands and options:
+
+```ts
+ce.declare('Gamma', {
+  evaluate: (ops, options) =>
+    ops[0].is(-1)
+      ? ce.ComplexInfinity
+      : options.inherited?.(ops, options),
+}, { extend: true });
+```
+
+A MathJSON `evaluate` (a function literal) has no options and receives
+no `inherited`.
+
+#### EvaluateHandlerOptions.inheritedAsync?
+
+```ts
+readonly inheritedAsync?: (ops, options) => Promise<Expression | undefined>;
+```
+
+Set on the `evaluateAsync` handler of a definition made with
+`ce.declare(name, { evaluateAsync }, { extend: true })`: the
+`evaluateAsync` handler of the definition that it extends or, when it has
+none, its `evaluate` handler. `undefined` when it has neither.
 
 </MemberCard>
 
@@ -32947,6 +33587,15 @@ definition with the same name, as a plain `ce.declare()` is. The `compile`
 field of the patch (`'inherit'` or a handler) lets such an extension keep
 the library lowering for compilation, and `calculus: 'inherit'` lets it keep
 the library calculus (`D`, `Series`, `Integrate`).
+
+A function that replaces `evaluate` gets the `evaluate` handler of the
+extended definition as `options.inherited` (`undefined` when there is
+none), so that it can answer some calls and pass the others on with
+`options.inherited?.(ops, options)`. A function that replaces
+`evaluateAsync` also gets `options.inheritedAsync`. A MathJSON `evaluate`
+(a function literal) has no options: to reach the extended definition from
+one, declare a copy of it without its `name` field under another name, and
+call that name in the body.
 
 #### OperatorDefinitionPatch.compile?
 
@@ -39704,6 +40353,49 @@ memo, so the same derivative closes outside the span.
 ####### limit
 
 ####### nodes
+
+`number`
+
+####### label?
+
+`string`
+
+####### fn
+
+() => `T` *extends* `Promise`\<`unknown`\> ? `never` : `T`
+
+</MemberCard>
+
+<MemberCard>
+
+##### IComputeEngine.withAllocationLimit() {#withallocationlimit}
+
+```ts
+withAllocationLimit<T>(limit, fn): T
+```
+
+Run `fn` with a limit of `limit.elements` elements on the collections it
+makes, in total: a guard against an evaluation of untrusted input (a
+function that a document defines, applied to the input of a reader)
+that would use up the memory. Each boxed collection that `fn` makes is
+charged its number of elements (a lazy `Join` as if it copied its
+operands); a collection that compiled code makes is not charged.
+
+Over the limit, `fn` throws a `CancellationError` with
+`cause: 'allocation-limit'` and the span's `label` as its
+`attribution`. The span checks the limit again when `fn` returns, so a
+collection that is the last act of `fn` is refused too. Spans nest: a
+collection counts against every enclosing limit, the `allocationLimit`
+of an `executeEpsil()` run included. `elements` must be a non-negative
+integer no larger than `Number.MAX_SAFE_INTEGER`.
+
+**⚠️ `fn` MUST be synchronous**, as for `withTimeLimit`.
+
+• T
+
+####### limit
+
+####### elements
 
 `number`
 
@@ -50150,11 +50842,11 @@ numeric approximation with `N()`.
 simplify(2 + 3x^3 + 2x^2 + x^3 + 1)
 ```
 
-Values have a type, and strings support `\(…)` interpolation:
+Values have a type, and strings support `{…}` interpolation:
 
 ```epsil-live
 let x = 2^11 - 1
-"\(x) has type \(type(x))"
+"{x} has type {type(x)}"
 ```
 
 Errors are ordinary values, so a program never throws to its host — a problem
@@ -50293,7 +50985,7 @@ Epsil has literal syntax for lists and dictionaries.
 **Dictionaries** are sets of key/value pairs. The empty dictionary is `{}`:
 
 ```epsil-live
-{one -> 1, two -> 2}
+{one: 1, two: 2}
 ```
 
 <ReadMore path="/syntax/#collections-tuples-and-dictionaries">
@@ -50676,7 +51368,7 @@ be a call, such as `filter(n => n % 2 == 0)` or `take(_, 3)`: the `_` marks
 the argument position filled by the piped value.
 
 When the result is a collection, a comprehension says the same thing in one
-bracket. The bracket picks the kind: `[…]` builds a list, `{k -> v …}` a dictionary,
+bracket. The bracket picks the kind: `[…]` builds a list, `{k: v …}` a dictionary,
 and `setFrom([…])` a set.
 
 ```epsil
@@ -50779,7 +51471,7 @@ accumulating into a variable:
 ```epsil
 let total = 0
 for k in 1..99 {
-  if k % 3 == 0 || k % 5 == 0 { total = total + k }
+  if k % 3 == 0 or k % 5 == 0 { total = total + k }
 }
 total
 // ➔ 2318
@@ -50888,7 +51580,7 @@ total
 ```
 
 **Chained comparisons.** A chain like `1 < x <= 4` reads as the conjunction
-`1 < x && x <= 4`:
+`1 < x and x <= 4`:
 
 ```epsil
 let x = 4
@@ -50902,7 +51594,7 @@ to each pair, and `p[1]` and `p[2]` read its two components:
 
 ```epsil
 [(True, True), (True, False), (False, True), (False, False)] 
-  |> map(p => p[1] && p[2])
+  |> map(p => p[1] and p[2])
 // ➔ [true, false, false, false]
 ```
 
@@ -50913,7 +51605,7 @@ ONE parameter taking a pair, rather than two parameters:
 
 ```epsil
 [(True, True), (True, False), (False, True), (False, False)]
-  |> map(((p, q)) => p && q, _)
+  |> map(((p, q)) => p and q, _)
 // ➔ [true, false, false, false]
 ```
 
@@ -51033,14 +51725,14 @@ let h = compose(sq, inc)
 ```
 
 **A counter factory.** `makeCounter` returns a zero-parameter function
-(`() => …`) whose **block body** (`do { … }`) runs several statements and
+(`() => …`) whose **block body** (`{ … }`) runs several statements and
 yields the last one. The function closes over `count` and mutates it on each
 call:
 
 ```epsil
 function makeCounter() {
   let count = 0
-  () => do { count = count + 1; count }
+  () => { count = count + 1; count }
 }
 let c = makeCounter()
 c()
@@ -51049,10 +51741,8 @@ c()
 // ➔ 3
 ```
 
-`do { … }` opens a statement block in expression position: it evaluates its
-statements in order and its value is the final one (a bare `{ … }` there is a
-set/dictionary literal instead). `() => …` is a function literal that takes no
-parameters.
+The braces after `=>` open a block. In other expression positions,
+write `do { … }` for a block.
 
 Each `makeCounter()` call captures its own `count`, so counters are
 independent:
@@ -51060,7 +51750,7 @@ independent:
 ```epsil
 function makeCounter() {
   let count = 0
-  () => do { count = count + 1; count }
+  () => { count = count + 1; count }
 }
 let a = makeCounter()
 let b = makeCounter()
@@ -51331,12 +52021,12 @@ family of roots: `ArbitraryInteger(1)` is any integer.
 
 ## Strings
 
-**String interpolation.** A `\( … )` escape splices any expression's value
+**String interpolation.** A `{ … }` escape splices any expression's value
 into a string:
 
 ```epsil
 let x = 2^11 - 1
-"\(x) has type \(type(x))"
+"{x} has type {type(x)}"
 // ➔ "2047 has type number"
 ```
 
@@ -51348,7 +52038,7 @@ accumulator as its characters):
 
 ```epsil
 let header = "n\tn^2\tn^3\n"
-1..5 |> n => "\(n)\t\(n^2)\t\(n^3)\n" |> fold(join, header)
+1..5 |> n => "{n}\t{n^2}\t{n^3}\n" |> fold(join, header)
 ```
 
 produces (tabs aligned, newline-separated rows):
@@ -51556,13 +52246,13 @@ A dictionary maps keys to values; index it with `d[key]`.
 symbol-value table and the subtractive rule:
 
 ```epsil
-let value = {"I" -> 1, "V" -> 5, "X" -> 10, "L" -> 50, "C" -> 100, "D" -> 500, "M" -> 1000}
+let value = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 let s = ["M","C","M","X","C","I","V"]
 let n = length(s)
 let total = 0
 for i in 1..n {
   let cur = value[s[i]]
-  total = total - cur if i < n && cur < value[s[i + 1]] else total + cur
+  total = total - cur if i < n and cur < value[s[i + 1]] else total + cur
 }
 total
 // ➔ 1994
@@ -51584,7 +52274,7 @@ let freq = dictionaryFrom(zip(t[1], t[2]))
 **Enumerating a dictionary** with `keys` and `values`:
 
 ```epsil
-let scores = {"alice" -> 90, "bob" -> 85, "carol" -> 95}
+let scores = {"alice": 90, "bob": 85, "carol": 95}
 (keys(scores), max(values(scores)))
 // ➔ (["alice", "bob", "carol"], 95)
 ```
@@ -51593,7 +52283,7 @@ let scores = {"alice" -> 90, "bob" -> 85, "carol" -> 95}
 usable directly in an expression — here summing the values over the keys:
 
 ```epsil
-let d = {"a" -> 1, "b" -> 2, "c" -> 3}
+let d = {"a": 1, "b": 2, "c": 3}
 let s = 0
 for k in keys(d) { s = s + d[k] }
 s
@@ -51656,12 +52346,12 @@ type alias json = number | string | boolean | list<json> | dictionary
 
 let digits = characters("0123456789")
 isDigit(c: character) = c in digits
-isWs(c: character) = c == " " || c == "\n" || c == "\t" || c == "\r"
+isWs(c: character) = c == " " or c == "\n" or c == "\t" or c == "\r"
 
 // Index of the first non-whitespace character at or after i
 function skipWs(cs: list<character>, i: integer) -> integer {
   let j = i
-  while j <= length(cs) && isWs(cs[j]) { j = j + 1 }
+  while j <= length(cs) and isWs(cs[j]) { j = j + 1 }
   j
 }
 
@@ -51669,7 +52359,7 @@ function skipWs(cs: list<character>, i: integer) -> integer {
 function parseDigits(cs: list<character>, i: integer) -> tuple<integer, integer> {
   let j = i
   let n = 0
-  while j <= length(cs) && isDigit(cs[j]) {
+  while j <= length(cs) and isDigit(cs[j]) {
     n = 10 * n + indexOf(digits, cs[j]) - 1
     j = j + 1
   }
@@ -51692,7 +52382,7 @@ function parseNumber(cs: list<character>, i: integer) -> tuple<json, integer> {
     (f, j) := parseDigits(cs, start)
     n = n + f / 10^(j - start)
   }
-  if cs[j] == "e" || cs[j] == "E" {
+  if cs[j] == "e" or cs[j] == "E" {
     j = j + 1
     let esign = 1
     if cs[j] == "+" { j = j + 1 }
@@ -51757,7 +52447,7 @@ function parseObject(cs: list<character>, i: integer) -> tuple<json, integer> {
   let j = skipWs(cs, i + 1)
   let keys = []
   let vals = []
-  if cs[j] == "}" { j = j + 1 }
+  if cs[j] == "\}" { j = j + 1 }
   else {
     let more = true
     while more {
@@ -51783,7 +52473,7 @@ function parseValue(cs: list<character>, i: integer) -> tuple<json, integer> {
   match cs[j] {
     "\"" => parseString(cs, j)
     "[" => parseArray(cs, j)
-    "{" => parseObject(cs, j)
+    "\{" => parseObject(cs, j)
     "t" => (True, j + 4) // true
     "f" => (False, j + 5) // false
     "n" => (missing, j + 4) // null
@@ -51798,14 +52488,14 @@ function jsonParse(s: string) -> json {
 
 // A multiline string ("""…""") holds the JSON without escaping its quotes.
 let src = """
-{
+\{
   "name": "Ada Lovelace",
   "born": 1815,
   "tags": ["math", "computing"],
   "ratio": 2.5e-1,
   "active": true,
   "note": null
-}
+\}
 """
 let doc = jsonParse(src)
 (doc.name, doc.tags[2], doc.born + 1, doc.ratio, doc.active, isMissing(doc.note))
@@ -51914,14 +52604,14 @@ A library name has no lowercase spelling when Epsil already has a way to
 write it:
 
 - **Operators the language writes as symbols**: `Add` is `+`, `Power` is
-  `^`, `Pipe` is `|>`, `Equal` is `==`, `And` is `&&`, `Element` is `in`,
+  `^`, `Pipe` is `|>`, `Equal` is `==`, `And` is `and`, `Element` is `in`,
   `Range` is `..`, and so on for the whole [operator table](/operators/).
 - **Constructs with their own syntax**: `If` and `Which` are `if`/`else`,
   `Match` is `match`, `Loop` is `for` and `while`, `Function` is `=>` and
   `function`, `Declare` is `let` and `const`, `Block` is `{ … }`, `Typed` is
   `x: T`, `Spread` is `...xs`, `At` is `xs[i]`.
 - **Literals**: `List` is `[…]`, `Tuple` is `(a, b)`, `Set` is `set(…)`,
-  `Dictionary` is `{k -> v}`, `String` is `"…"`, `True` and `False` are
+  `Dictionary` is `{k: v}`, `String` is `"…"`, `True` and `False` are
   `true` and `false`, `NaN` and `Infinity` are literal words.
 - **Single-letter names**: `D` and `N` stay capitalized, because `d` and `n`
   are ordinary variable names.
@@ -52201,6 +52891,20 @@ The idioms of well-written Epsil, in one place. Each rule says what to write,
 why, and where the full reference is. Every example on this page is executed
 by the documentation test, so the code is current.
 
+## Expressions
+
+Write logical conditions with `and`, `or` and `not`. Use a block for a
+function body with local variables. A dictionary at the start of an
+expression body needs parentheses, as in `x => ({value: x})`.
+
+```epsil
+let describe = n => {
+  let small = n >= 0 and n < 10
+  {label: "n = {n}", small: small}
+}
+describe(3).label
+```
+
 ## Declarations
 
 **`const` for what is fixed, `let` for what varies.** A `const` reports an
@@ -52346,7 +53050,7 @@ thousand elements, write the pipeline instead.
 ```epsil
 let seen = []
 for word in ["a", "b", "a"] {
-  if !(word in seen) { seen = join(seen, [word]) }
+  if word not in seen { seen = join(seen, [word]) }
 }
 seen
 // ➔ ["a", "b"]
@@ -52476,13 +53180,13 @@ See [`match`](/control-flow/#match).
 
 ## Strings
 
-**Interpolate scalars.** `"\(expr)"` splices the value of `expr`; a
+**Interpolate scalars.** `"{expr}"` splices the value of `expr`; a
 collection-valued `expr` maps the string over its elements and yields a
 list of strings, which is rarely what was meant.
 
 ```epsil
 let n = 3
-"n = \(n), n² = \(n^2)"
+"n = {n}, n² = {n^2}"
 // ➔ "n = 3, n² = 9"
 ```
 
@@ -52583,7 +53287,7 @@ let double = x => 2x
 | `[1, 2, 3]` | `[1, 2, 3]` |
 | `{1, 2, 3}` (set) | `set(1, 2, 3)` |
 | `(1, 2)` (tuple) | `(1, 2)` |
-| `{"a": 1}` (dict) | `{"a" -> 1}`; empty dictionary is `{}`; `{"a": 1}` is an error whose fixit writes the `->` |
+| `{"a": 1}` (dict) | `{"a": 1}`; empty dictionary is `{}` |
 | `d["a"]` | `d["a"]`, or `d.a` when the key is an identifier |
 | `xs[0]` | `xs[1]` — **1-based** |
 | `xs[-1]` | `xs[-1]` |
@@ -52627,9 +53331,8 @@ default. See [Traps](#traps).
 
 ### Comprehensions
 
-List, set and dictionary comprehensions read as in Python, with two
-differences: several `for` clauses are separated by a **comma** instead of a
-repeated `for`, and a dictionary key is written with `->`. A set
+Epsil separates several clauses with a **comma** where Python repeats
+`for`. A set
 comprehension is `setFrom` of a list comprehension.
 
 ```python
@@ -52642,7 +53345,7 @@ comprehension is `setFrom` of a list comprehension.
 ```epsil
 [n^2 for n in 1..10 if n % 2 == 1]        // ➔ [1, 9, 25, 49, 81]
 setFrom([n % 3 for n in 1..10])            // ➔ Set(0, 1, 2)
-{s -> length(s) for s in ["ab", "cde"]}    // ➔ {"ab" -> 2, "cde" -> 3}
+{s: length(s) for s in ["ab", "cde"]}    // ➔ {"ab": 2, "cde": 3}
 [(x, y) for x in 1..3, y in 1..x]
 ```
 
@@ -52685,7 +53388,7 @@ elements of a given time, list them then (`listFrom(take(g, 3))`).
 |:--|:--|
 | `if c: … elif d: … else: …` | `if c { … } else if d { … } else { … }` |
 | `a if c else b` | `a if c else b` — same syntax; chains nest right, so there is no `elif` spelling to learn |
-| `and`, `or`, `not` | `&&`, `\|\|`, `!` (the words are reserved but unimplemented) |
+| `and`, `or`, `not` | `and`, `or`, `not` |
 | `for x in xs:` | `for x in xs { … }` |
 | `for i in range(n):` | `for i in 1..n { … }` |
 | `while c:` | `while c { … }` |
@@ -52700,7 +53403,7 @@ a value.
 
 ```epsil
 let total = 0
-for k in 1..100 { if k % 3 == 0 || k % 5 == 0 { total = total + k } }
+for k in 1..100 { if k % 3 == 0 or k % 5 == 0 { total = total + k } }
 total
 // ➔ 2418
 ```
@@ -52750,7 +53453,7 @@ bites more often because Epsil's constants are ordinary names.
 | `10 ** 100` (bigint) | `10^100` — same unbounded integers |
 | `complex(2, 3)` | `2 + 3i` |
 | `statistics.mean/median` | `mean`, `median`, `variance`, `standardDeviation` |
-| `numpy.fft.fft(x)`, `numpy.fft.ifft(X)` | `fourier(x, {parameters -> (1, -1)})`, `inverseFourier(X, {parameters -> (1, -1)})`; without the option, the convention is Mathematica's (`1/√n`, `e^(+2πi…)`) |
+| `numpy.fft.fft(x)`, `numpy.fft.ifft(X)` | `fourier(x, {parameters: (1, -1)})`, `inverseFourier(X, {parameters: (1, -1)})`; without the option, the convention is Mathematica's (`1/√n`, `e^(+2πi…)`) |
 | `math.gcd`, `math.factorial` | `gcd`, `lcm`, `n!` |
 | *(SymPy territory)* | `simplify`, `solve`, `D`, `integrate`, `limit`, `series` are built in |
 
@@ -52785,7 +53488,7 @@ Arithmetic broadcasts over a list elementwise, without anything like NumPy:
 
 | Python | Epsil |
 |:--|:--|
-| `f"x is {x}"` | `"x is \(x)"` — works in any string literal |
+| `f"x is {x}"` | `"x is {x}"` — works in ordinary strings |
 | `"a" + "b"` | `join("a", "b")` — `+` on strings is a **type error** |
 | `len(s)` | `length(s)` — a string is a collection of its characters (grapheme clusters, not code points) |
 | `s[0]` | `s[1]` — 1-based; each element is a `character` |
@@ -52800,7 +53503,7 @@ Arithmetic broadcasts over a list elementwise, without anything like NumPy:
 ```epsil
 let name = "world"
 let parts = stringSplit("a b c")
-("hello \(name)", join("a", "b"), length(name), parts[2])
+("hello {name}", join("a", "b"), length(name), parts[2])
 // ➔ ("hello world", "ab", 5, "b")
 ```
 
@@ -52882,8 +53585,8 @@ still returns a plausible-looking value.
 | `round(2.5)` | `3` (half away from zero), not Python's `2` | *(intentional)* |
 | `3!^2` | Diagnostic — the lexer reads `!^` as one token | `3! ^ 2` |
 | `a +b` | Diagnostic — an infix operator needs spaces on both sides or neither | `a + b` or `a+b` |
-| `"\(xs)"` with a list `xs` | Broadcasts into a *list of strings* | interpolate scalars only |
-| `x && y` on fresh symbols | Types those symbols `boolean` for the engine's lifetime | use distinct names for boolean work |
+| `"{xs}"` with a list `xs` | Broadcasts into a *list of strings* | interpolate scalars only |
+| `x and y` on fresh symbols | Types those symbols `boolean` for the engine's lifetime | use distinct names for boolean work |
 
 One more, specific to a symbolic language: a `take(xs, 3)` (or any lazy
 operator) stored inside a **tuple** stays unevaluated, because a tuple does
@@ -53017,7 +53720,7 @@ by exact value, so `0.5 === 1/2` is `True` too.
 | `position[xs, v]` | `indexOf(xs, v)` |
 | `append[xs, v]`, `join` | `append(xs, v)`, `join(xs, ys)` |
 | `tally`, `partition` | same names (`tally` returns a `(values, counts)` pair) |
-| `<\|"a" -> 1\|>` (association) | `{"a" -> 1}`; read with `d["a"]` or `d.a`, enumerate with `keys`/`values` |
+| `<\|"a" -> 1\|>` (association) | `{"a": 1}`; read with `d["a"]` or `d.a`, enumerate with `keys`/`values` |
 | `union`, `intersection` | same names, returning a set |
 
 ```epsil
@@ -53150,7 +53853,7 @@ This is the part that needs the least translation:
 | `series[f, {x, 0, n}]` | `series(f, x, 0)` — the tail is a `bigO` term |
 | `Det`, `inverse`, `transpose`, `eigenvalues` | `determinant`, `inverse`, `transpose`, `eigenvalues` |
 | `dot`, `cross`, `linearSolve` | same names |
-| `Fourier[u]`, `InverseFourier[v]`, `FourierParameters -> {a, b}` | `fourier(u)`, `inverseFourier(v)`, `fourier(u, {parameters -> (a, b)})` — same default; a list of exact numbers stays unevaluated, `N(fourier(u))` computes it |
+| `Fourier[u]`, `InverseFourier[v]`, `FourierParameters -> {a, b}` | `fourier(u)`, `inverseFourier(v)`, `fourier(u, {parameters: (a, b)})` — same default; a list of exact numbers stays unevaluated, `N(fourier(u))` computes it |
 | `pi`, `Infinity`, `I`, `E` | `pi`, `Infinity`, **`i`**, **`e`** — lowercase |
 | `PrimeQ`, `nextPrime`, `factorInteger`, `divisors` | `isPrime`, `nextPrime`, `factorInteger`, `divisors` |
 | `binomial`, `gcd`, `lcm`, `n!` | same |
@@ -53190,7 +53893,7 @@ Surface forms that look like Wolfram but behave differently.
 | `StringLength` | `length(s)` — a string is a collection of its characters | |
 | `toUpperCase`, `toLowerCase` | Same names, same meaning | *(nothing to change)* |
 | `stringReplace[s, t -> r]` | `stringReplace` takes positional arguments, not rules | `stringReplace(s, t, r)` |
-| `StringJoin["ab", "cd"]` | A type error: `stringJoin` takes ONE list plus an optional separator, and `"ab"` is not a list | `join("ab", "cd")`, or `"\(a)\(b)"` |
+| `StringJoin["ab", "cd"]` | A type error: `stringJoin` takes ONE list plus an optional separator, and `"ab"` is not a list | `join("ab", "cd")`, or `"{a}{b}"` |
 | `StringRiffle[parts, sep]` | Unknown name: the call stays **symbolic and inert**. The collection-plus-separator form is `stringJoin`'s second argument | `stringJoin(parts, sep)` |
 | `StringPosition`, `StringContainsQ`, `StringStartsQ`, `StringEndsQ` | Unknown names: **inert**. The Epsil family is generic over indexed collections and character-wise on strings, and `rangeOf` answers one *span* (or `missing`), not a list of spans | `rangeOf(s, t)`, `containsSequence`, `startsWith`, `endsWith` |
 | `StringTrim`, `StringPadLeft`, `StringPadRight` | Unknown names: **inert** (`StringTrim` gets a did-you-mean warning) | `trim`/`trimStart`/`trimEnd`, `padStart`, `padEnd` |
@@ -53302,7 +54005,7 @@ the line; a following line that starts with a space continues it:
 /// @key options.grid: boolean -- whether to draw a grid
 /// @default options.grid false
 /// @key options.theme: "light" | "dark" -- the colors
-/// @example plot(x => sin(x), {grid -> true})
+/// @example plot(x => sin(x), {grid: true})
 function plot(series, options = {}) { series }
 ```
 
@@ -53330,7 +54033,7 @@ Use `@key name: type -- text`, `@sample name source`, and
 type alias Style = dictionary
 
 function draw(series: tuple<any, Style>) { series }
-draw((1, {color -> "crimson"}))
+draw((1, {color: "crimson"}))
 ```
 
 While typing `draw((1, {`, completion offers `color` and `width` with their
@@ -53418,8 +54121,11 @@ claims.
 
 **Words the grammar claims** — the only ones a plain symbol may not spell —
 are the literals `true`, `false`, `Infinity`, `oo`, `NaN`, `Indeterminate`, and the active
-keywords and word operators `break`, `const`, `continue`, `do`, `else`,
+keywords and word operators `and`, `not`, `or`, `break`, `const`, `continue`, `do`, `else`,
 `export`, `for`, `function`, `if`, `import`, `in`, `match`, `protocol`, `while`.
+
+To keep a name that now spells an operator, enclose it in backticks,
+as in ``let `and` = 2``.
 
 Every other reserved word listed below is an ordinary identifier today: it can
 name a binding, be assigned to, be a `=>` parameter, and be called. The words
@@ -53526,7 +54232,10 @@ value of the literal.
 
 A number followed by one or more spaces or tabs and a unit is a
 quantity. Keep the unit on the same line. A comment cannot take the
-place of the space. Unit names are case-sensitive.
+place of the space. Unit names are case-sensitive. Common names and
+abbreviations work too, including `2 inches`, `60 mph` and `1 rpm`.
+Unit symbols use the same Unicode NFC normalization as other names.
+For example, both `1 Ω` and `1 Ω` denote one ohm.
 
 ```epsil
 unitConvert(36 km/h, "m/s")
@@ -53535,12 +54244,25 @@ unitConvert(36 km/h, "m/s")
 
 Keep the operators inside a unit together. `2 m^2` gives two square
 metres and `(2 m)^2` gives four. A name that follows the number
-directly is a multiplier, so `2m` still means `2 * m`. An unknown
-unit, as in `2 x`, gives an `unknown-unit` diagnostic.
+directly is a multiplier. An unknown unit, as in `2 x`, gives an
+`unknown-unit` diagnostic.
+
+The space selects the unit even when a local variable has the same
+name. After `let m = 3`, `2 m` still means two metres. Write `2 * m`
+or `2m` to multiply by the variable and get `6`.
 
 The magnitude is a single number. Write `1e3 m` or `quantity(10^3, "m")`
 for a thousand metres. In `1/2 m` the entire quantity `2 m` is the
 divisor. Write `0.5 m` for half a metre.
+
+A leading minus on a temperature reading belongs to the number.
+A temperature difference changes the reading by the same amount
+above and below zero.
+
+```epsil
+-10 degC + 5 deltaK
+// ➔ -5 degC
+```
 
 See [Writing a unit](/reference/units/#writing-a-unit) for products,
 quotients and the `quantity` function.
@@ -53562,6 +54284,7 @@ RETURN**, **U+2028 LINE SEPARATOR** or **U+2029 PARAGRAPH SEPARATOR**).
 Inside a string, backslash `\` (**U+005C REVERSE SOLIDUS**) is the escape
 character:
 
+- `\{` and `\}` are literal braces
 - `\0` is the NULL character (**U+0000**)
 - `\\` is a backslash character
 - `\'` is a single quote character
@@ -53612,7 +54335,7 @@ feeds, all of the line breaks in the string will be the same.
 If a line of a multiline string ends with a `\` character, the next line is
 considered a continuation and the string will include neither the `\` nor the
 new line characters. Any whitespace between the backslash and the line break is
-also omitted. This continuation form applies to multiline strings.
+also omitted. This continuation form applies only to ordinary multiline strings.
 
 ```epsil
 let hello = """
@@ -53638,25 +54361,25 @@ excluded from all the lines before it.
 
 ### Interpolated Strings
 
-A single-line string or a multiline string can include interpolated expressions
-that are indicated by an expression in parentheses after a backslash (**U+005C
-REVERSE SOLIDUS**). The interpolated expression can contain a string literal,
-but can’t contain an unescaped backslash, or a **new line character** (**U+000A
-LINE FEED**, **U+000D CARRIAGE RETURN**, **U+2028 LINE SEPARATOR**, **U+2029
-PARAGRAPH SEPARATOR**)
+In a single-line or multiline string, enclose an expression in braces
+to insert its value. Keep each expression on one line. It can include nested strings and balanced
+braces. Write `\{` and `\}` for literal braces, or use an extended string
+such as `#"x^{2}"#`. The old `\(expression)` spelling is a syntax error.
+The editor offers a fix to replace the delimiters.
 
 ```epsil
 "1 2 3"
-"1 2 \("3")"
-"1 2 \(3)"
-"1 2 \(1 + 2)"
+"1 2 {"3"}"
+"1 2 {3}"
+"1 2 {1 + 2}"
 ```
 
 ### Extended String Literal
 
-An extended string literal contains no escape sequences and is delimited by one
-or more `#` characters and a quotation mark. Extended strings are single-line;
-a line break before the matching delimiter is an error.
+An extended (raw) string keeps backslashes and braces as written. It has
+no escape sequences, interpolation or line continuation. Put one or more
+`#` characters before the opening quote and the same number after the closing
+quote. With one quote at each end, the string must fit on one line.
 
 ```epsil
 #"There is no escaping now"#
@@ -53664,9 +54387,20 @@ a line break before the matching delimiter is an error.
 ##"As many # as one needs"##
 ```
 
-These strings are useful for text containing characters such as quotation marks
-or backslash that would otherwise need to be escaped, leading to the
-[Leaning Tootpick Syndrome](https://en.wikipedia.org/wiki/Leaning_toothpick_syndrome).
+For several lines of literal text, put `#"""` at the end of the opening
+line and `"""#` on the closing line. The indentation and line breaks follow
+the [multiline string rules](#multi-line-string-literals). A backslash at
+the end of a line stays in the string along with the line break.
+
+```epsil
+let formula = #"""
+  \frac{a}{b}
+  x^{n + 1}
+  """#
+formula
+```
+
+To include `"""#` in the text, use `##"""` and `"""##` as the delimiters.
 
 ## LaTeX Islands
 
@@ -53761,8 +54495,8 @@ the `radius` example below infers `real`.
 Collections carry the type of what is in them, and how many:
 
 ```epsil-live
-(type([1, 2, 3]), type(set(1, 2)), type((1, "a")), type({x -> 1}))
-// ➔ (TypeFrom("vector<integer^3>"), TypeFrom("set<integer>"), TypeFrom("tuple<integer, string>"), TypeFrom("record{x: integer}"))
+(type([1, 2, 3]), type(set(1, 2)), type((1, "a")), type({x: 1}))
+// ➔ (TypeFrom("vector<integer^3>"), TypeFrom("set<integer>"), TypeFrom("tuple<integer, string>"), TypeFrom("record\{x: integer\}"))
 ```
 
 Numeric types form a tower — `integer ⊂ rational ⊂ real ⊂ complex ⊂ number` —
@@ -54228,7 +54962,7 @@ the type. This is how a `record`-bodied type gets its constructor:
 
 ```epsil-live
 type circle = record{x: number, y: number, r: number}
-function circle(x, y, r) { {x -> x, y -> y, r -> r} }
+function circle(x, y, r) { {x: x, y: y, r: r} }
 type(circle(1, 2, 3))
 // ➔ TypeFrom("circle")
 ```
@@ -54241,7 +54975,7 @@ existence, so validation or normalization written there cannot be bypassed:
 ```epsil-live
 type frac = record{n: integer, d: integer}
 function frac(n: integer, d: integer) {
-  {n -> n / gcd(n, d), d -> d / gcd(n, d)}
+  {n: n / gcd(n, d), d: d / gcd(n, d)}
 }
 frac(2, 4) == frac(1, 2)
 // ➔ true
@@ -54260,7 +54994,7 @@ pt(3)
 A value that already satisfies the definition can be handed to the
 constructor directly — one argument, checked and tagged, body skipped.
 That raw spelling is also how a constructed value prints and reads back
-(`circle(1, 2, 3)` prints as `circle({x -> 1, y -> 2, r -> 3})`), so a
+(`circle(1, 2, 3)` prints as `circle({x: 1, y: 2, r: 3})`), so a
 round trip injects the payload unchanged and a normalizing constructor's
 values stay equal after it.
 
@@ -54273,8 +55007,8 @@ type:
 
 ```epsil-live
 type circle = record{x: number, y: number, r: number}
-function circle(x, y, r) { {x -> x, y -> y, r -> r} }
-function unit(x: any) { circle({x -> x, y -> 0, r -> 1}) }
+function circle(x, y, r) { {x: x, y: y, r: r} }
+function unit(x: any) { circle({x: x, y: 0, r: 1}) }
 unit(2) == circle(2, 0, 1)
 // ➔ true
 ```
@@ -54282,7 +55016,7 @@ unit(2) == circle(2, 0, 1)
 `unit("a")` is an `incompatible-type` error when it runs. The keys and the
 other fields must still fit the definition when the program is checked, and
 so must a component typed `any` inside a field, such as `v` in
-`{pos -> (v, 1)}`.
+`{pos: (v, 1)}`.
 
 Because the payload spelling must construct unchanged, a constructor's
 parameters have to be *distinguishable* from the payload itself: a
@@ -54361,7 +55095,7 @@ access, `p .x` is not; and a number never takes a field — `2.x` is a
 multiplication.)
 
 The **spread** copies the fields of a value of a declared record type into
-a new record: `{...f, kind -> "x"}`. The copy is a plain record, not a
+a new record: `{...f, kind: "x"}`. The copy is a plain record, not a
 value of the declared type, because only the constructor makes a value of
 the type. (`dictionaryFrom`, which the spread is a short form of, also
 reads the fields of such a value in its list.) To get a value of the type,
@@ -54369,9 +55103,9 @@ give the copy to the constructor, which checks it:
 
 ```epsil-live
 type fig = record{kind: string, size: integer}
-function fig(kind: string, size: integer) { {kind -> kind, size -> size} }
+function fig(kind: string, size: integer) { {kind: kind, size: size} }
 let f = fig("dot", 2)
-let g = fig({...f, kind -> "box"})
+let g = fig({...f, kind: "box"})
 (g.kind, type(g))
 // ➔ ("box", TypeFrom("fig"))
 ```
@@ -54692,13 +55426,13 @@ implicit "for all `T`".
 ## Records and dictionaries
 
 A **record** type lists the fields of its values, and a value has exactly
-those fields: `record{w: real, h: real}` holds `{w -> 2, h -> 3}`, and not
-`{w -> 2, h -> 3, d -> 1}`. The type of a dictionary literal is the record
+those fields: `record{w: real, h: real}` holds `{w: 2, h: 3}`, and not
+`{w: 2, h: 3, d: 1}`. The type of a dictionary literal is the record
 of exactly its keys.
 
 ```epsil-live
 function area(r: record{w: real, h: real}) { r.w * r.h }
-area({w -> 2, h -> 3})
+area({w: 2, h: 3})
 // ➔ 6
 ```
 
@@ -54709,7 +55443,7 @@ so `??` supplies a fallback:
 
 ```epsil-live
 function label(r: record{id: integer, name: string?}) { r.name ?? "no name" }
-(label({id -> 1, name -> "a"}), label({id -> 2}))
+(label({id: 1, name: "a"}), label({id: 2}))
 // ➔ ("a", "no name")
 ```
 
@@ -54722,26 +55456,26 @@ fields lists the fields of both, and a field that one branch leaves out is
 optional:
 
 ```epsil-live
-function f(c: boolean) { if c { {a -> 1} } else { {a -> 2, b -> "x"} } }
+function f(c: boolean) { if c { {a: 1} } else { {a: 2, b: "x"} } }
 type(f(true))
-// ➔ TypeFrom("record{a: integer, b: string?}")
+// ➔ TypeFrom("record\{a: integer, b: string?\}")
 ```
 
 A record is a value: it does not change. A new field, or a new value for a
-field, is a copy made with the spread (`{...p, z -> 3}`) or with
+field, is a copy made with the spread (`{...p, z: 3}`) or with
 `replaceAt(p, "z", 3)`, and `deleteAt(p, key)` is a copy without the key.
 The assignment `p["z"] = 3` rebinds `p` to the copy that `replaceAt` makes.
 The type of a local whose first value is a record with values that widen to
 one type does not keep the keys: it is the dictionary of that type
-(`let p = {x -> 1}` gives `p` the type `dictionary<number>`), so the local
+(`let p = {x: 1}` gives `p` the type `dictionary<number>`), so the local
 can hold a copy with other keys. A record with values of several types keeps
 its fields. The type of the copy of a record follows:
 
 ```epsil-live
-const p = {x -> 1, y -> 2}
+const p = {x: 1, y: 2}
 let q = deleteAt(p, "y")
 (q, p, type(deleteAt(p, "y")))
-// ➔ ({"x" -> 1}, {"x" -> 1, "y" -> 2}, TypeFrom("record{x: integer}"))
+// ➔ ({"x": 1}, {"x": 1, "y": 2}, TypeFrom("record\{x: integer\}"))
 ```
 
 A **dictionary** has any keys, with values of one type: declare it
@@ -54749,14 +55483,14 @@ A **dictionary** has any keys, with values of one type: declare it
 key that it does not have reads as the absent value of `V`:
 
 ```epsil-live
-let counts: dictionary<integer> = {a -> 1}
+let counts: dictionary<integer> = {a: 1}
 (counts["b"], keys(counts))
 // ➔ (NaN, ["a"])
 ```
 
 A record type is a `dictionary<V>` when every field type, optional fields
 too, is a `V`: a function that takes a `dictionary<integer>` takes
-`{a -> 1, b -> 2}`.
+`{a: 1, b: 2}`.
 
 ## Objects
 
@@ -54780,7 +55514,7 @@ deposit(a, 5)
 
 Use a record when the value does not change, and an object when a program
 changes it in place. An assignment to a field of a record is the error
-`immutable-value-assignment`: with `p = {x -> 1}`, `p.x = 2` is refused.
+`immutable-value-assignment`: with `p = {x: 1}`, `p.x = 2` is refused.
 
 The rules of an object type:
 
@@ -54834,7 +55568,7 @@ Three ways read a possibly absent value:
 
 - `x ?? fallback` replaces an absent value;
 - `if isMissing(x) { … } else { … }` branches, and the symbol is known
-  present in the else branch (and after `!isMissing(x) &&` in a condition);
+  present in the else branch (and after `not isMissing(x) and` in a condition);
 - [`x?!`](/operators/#presence-assertion) asserts that `x` is present
   and fails with an `expected-present` error when it is not. Use it where
   absence is a violated precondition rather than a case to handle.
@@ -55275,10 +56009,10 @@ characters("ab")` declares `kept` as `list<character | string>`. A character
 is not a string, so `kept` is refused at a parameter typed `list<string>`;
 pass `map(c => String(c), kept)` there. Mutable lists lose fixed lengths;
 tuples keep their arity. A dictionary, and a record whose values widen to one type, give a
-dictionary of that type and lose their keys: `let d = {"a" -> 1}` declares `d`
+dictionary of that type and lose their keys: `let d = {"a": 1}` declares `d`
 as `dictionary<number>`, so `d["b"] = 2` is valid. A record with values of
-several types (`{ok -> true, x -> 1}`) keeps its fields, and so does a record
-in a list (`let ps = [{w -> 2, h -> 3}]`). An empty list without an
+several types (`{ok: true, x: 1}`) keeps its fields, and so does a record
+in a list (`let ps = [{w: 2, h: 3}]`). An empty list without an
 annotation has no known element type, and later writes do not infer one. Annotate it, for example `let xs: list<real> = []`,
 when operations or compilation need that information. So `let s = 0` then
 `s = s + 0.5` is valid, while
@@ -55374,6 +56108,26 @@ function bump() scope { n = n + 1; n }
 // ➔ [1, 2, 2]
 ```
 
+A local function that the body only calls, and that assigns only names that
+the body declares before it, does not write outside the body. The function
+that holds it needs no effect specifier:
+
+```epsil
+function count(xs) {
+  let n = 0
+  function visit(x) { if x > 0 { n = n + 1 } }
+  for x in xs { visit(x) }
+  n
+}
+count([1, -2, 3])
+// ➔ 2
+```
+
+This does not apply when the body returns or stores the local function,
+passes it to a function, calls it from a function literal, or assigns its
+name: the local function can then outlive the call, and a body that calls it
+or assigns a local that it assigns must declare the `scope` effect.
+
 A function that passes a function literal to a function that **keeps** it does not
 need the `scope` effect for the assignments of the function literal: they happen when
 the function literal is called, later. Here the host function `register` keeps a
@@ -55382,15 +56136,15 @@ handler and calls it at a click:
 ```epsil
 let n = 0
 function later(h) { register([h]) }
-function scene() { later(e => do { n = n + 1 }) }
+function scene() { later(e => { n = n + 1 }) }
 ```
 
 `scene` needs no effect specifier. A function literal given to a function of the
 program, or to a method of a protocol, counts as an assignment by the caller
 only when the body of that function visibly calls it: with
 `function callIt(g) { g(1) }`, the function
-`function f() { callIt(x => do { n = n + x }) }` must declare `scope`, and so
-must `function f() { map(x => do { n = n + x }, [1, 2]) }`. The type of
+`function f() { callIt(x => { n = n + x }) }` must declare `scope`, and so
+must `function f() { map(x => { n = n + x }, [1, 2]) }`. The type of
 `scene` still has the `scope` effect of its function literal.
 
 The declarations of a program are known when its function bodies are
@@ -55408,7 +56162,7 @@ An explicit function-type annotation must admit the function's effects:
 
 ```epsil
 let n = 0
-let bump: () scope -> number = () => do { n = n + 1; n }
+let bump: () scope -> number = () => { n = n + 1; n }
 [bump(), bump(), n]
 // ➔ [1, 2, 2]
 ```
@@ -55419,7 +56173,7 @@ annotation on the variable, whether it is declared in a program or a block:
 
 ```epsil
 let n = 0
-let bump = () => do { n = n + 1; n }
+let bump = () => { n = n + 1; n }
 [bump(), bump(), n]
 // ➔ [1, 2, 2]
 ```
@@ -55638,8 +56392,9 @@ precedence (for example `+` and `-`, or `*` and `/`).
 | 20   | Pipe                  | `\|>`  |       | infix  | left          |
 | 20   | Pipe                  | `~>`   |       | infix  | left          |
 | 30   | KeyValuePair          | `->`   | `→`   | infix  | left          |
-| 40   | Or                    | `\|\|` | `⋁`   | infix  | left          |
-| 50   | And                   | `&&`   | `⋀`   | infix  | left          |
+| 40   | Or                    | `or`, `\|\|` | `⋁`   | infix  | left          |
+| 50   | And                   | `and`, `&&`   | `⋀`   | infix  | left          |
+| 55   | Not                   | `not`  |       | prefix |               |
 | 60   | Equal                 | `==`   |       | infix  | n-ary chain   |
 | 60   | Same                  | `===`  |       | infix  | n-ary chain   |
 | 60   | NotEqual              | `!=`   | `≠`   | infix  | n-ary chain   |
@@ -55649,7 +56404,7 @@ precedence (for example `+` and `-`, or `*` and `/`).
 | 60   | GreaterEqual          | `>=`   | `⩾`   | infix  | n-ary chain   |
 | 60   | Element               | `in`   | `∈`   | infix  | n-ary chain   |
 | 60   | Element (type test)   | `is`   |       | infix  |               |
-| 60   | NotElement            | `!in`  | `∉`   | infix  | n-ary chain   |
+| 60   | NotElement            | `not in`, `!in`  | `∉`   | infix  | n-ary chain   |
 | 65   | Range                 | `..`   | `‥`   | infix  | left          |
 | 70   | Add                   | `+`    |       | infix  | left          |
 | 70   | Subtract              | `-`    | `−`   | infix  | left          |
@@ -55694,7 +56449,8 @@ bind or pair (`=`, `=>`, `|>`, `->`). See
 ## The whitespace rule
 
 An infix operator must have whitespace on **both** sides or on **neither**
-side. A prefix operator must have **no** whitespace before its operand. These
+side. A prefix symbol must touch its operand, as in `-x` and `!p`.
+Separate the word `not` from a name with a space, as in `not p`. These
 rules let a multi-line program parse deterministically without a separator
 between every expression:
 
@@ -55860,7 +56616,7 @@ operators (Elixir-style). It is left-associative, so `a |> f |> g` is `g(f(a))`:
 
 ```epsil
 a + b |> f       // (a + b) |> f
-a || b |> f      // (a || b) |> f
+a or b |> f      // (a or b) |> f
 let x = a |> f   // let x = (a |> f)
 ```
 
@@ -55912,16 +56668,9 @@ xs |> f ?? 0     // (xs |> f) ?? 0 — the default is for the pipeline's RESULT
 x => x.a ?? 0   // x => (x.a ?? 0) — the default is inside the body
 ```
 
-Like `|>`, it is looser than `->`, so a dictionary value needs parentheses:
-
-<!-- epsil-test: expect-diagnostics -->
-
-```epsil
-{a -> 1, b -> x ?? 2}
-```
-
-Write `{a -> 1, b -> (x ?? 2)}` instead. It is also looser than `||` and `&&`
-(the C# position), so `a ?? b || c` is `a ?? (b || c)`.
+A dictionary value can be a whole expression, as in `{a: 1, b: x ?? 2}`.
+The `??` operator binds more loosely than `or` and `and`
+(the C# position), so `a ?? b or c` is `a ?? (b or c)`.
 
 ## Presence assertion: `?!` {#presence-assertion}
 
@@ -55968,7 +56717,7 @@ same test a `match` type pattern performs, and lowers to the same
 
 ```epsil
 x is integer
-x is string && y is boolean
+x is string and y is boolean
 ```
 
 The right operand is a **type name**, not an expression, so a typo is a
@@ -56007,7 +56756,7 @@ function g(w: real, x: real | dictionary) -> real {
 A `let` at the top level of a program is not narrowed: the host or a later
 statement can change its value.
 
-The test narrows in the same way after `&&` and `||`, and in the cases of a
+The test narrows in the same way after `and` and `or`, and in the cases of a
 `match`:
 
 ```epsil
@@ -56019,9 +56768,9 @@ function h(w: real, radius: real | dictionary) -> real {
 }
 ```
 
-In `radius is dictionary && shape(w, radius) > 0`, `radius` is a `dictionary`
-in the call. After `||`, it has the other types: in
-`radius is real || shape(w, radius) > 0`, it is a `dictionary`. In a `match`,
+In `radius is dictionary and shape(w, radius) > 0`, `radius` is a `dictionary`
+in the call. After `or`, it has the other types: in
+`radius is real or shape(w, radius) > 0`, it is a `dictionary`. In a `match`,
 the case `d: dictionary` (or `_ if radius is dictionary`) reads `radius` as a
 `dictionary`, and the cases after it read it with the types that are left.
 
@@ -56054,12 +56803,12 @@ parentheses. It is still ONE parameter — it takes one argument, a tuple, and
 binds a name to each component:
 
 ```epsil
-[(True, True), (True, False)] |> map(((p, q)) => p && q, _)
+[(True, True), (True, False)] |> map(((p, q)) => p and q, _)
 // ➔ [true, false]
 ```
 
-The doubled parentheses are the whole difference: `(p, q) => p && q` is the
-two-parameter function it has always been, and `((p, q)) => p && q` is the
+The doubled parentheses are the whole difference: `(p, q) => p and q` is the
+two-parameter function it has always been, and `((p, q)) => p and q` is the
 one-parameter function that takes a pair apart. Patterns mix with plain
 parameters and nest, exactly as in
 [`let (a, b) = v`](/declarations/#destructuring-declarations) — bare
@@ -56108,8 +56857,9 @@ not the function value the expression produces.
 The same arrow separates a `match` case's pattern from its body
 (`pattern [if guard] => body`) — one glyph meaning "yields", in both places.
 Nothing is ambiguous: a case reserves the first `=>` at its own level for
-itself, so a pattern and a guard always end there, while a case BODY is an
-ordinary expression in which `=>` builds a function literal:
+itself. A case body can be a block, as in `0 => { 2 }`, or an expression,
+including another function literal. To return a dictionary directly,
+write `0 => ({value: 2})`.
 
 ```epsil
 match n {
@@ -56259,9 +57009,9 @@ collision — so a literal entry after a spread overrides it, the usual
 defaults idiom:
 
 ```epsil-live
-let defaults = {"verbose" -> false, "depth" -> 3}
-{...defaults, "verbose" -> true}
-// ➔ {"verbose" -> true, "depth" -> 3}
+let defaults = {"verbose": false, "depth": 3}
+{...defaults, "verbose": true}
+// ➔ {"verbose": true, "depth": 3}
 ```
 
 (Duplicate **literal** keys are different: they are almost certainly typos,
@@ -56274,10 +57024,10 @@ of the record), so a dictionary variable can take a merge of itself with a
 new entry:
 
 ```epsil-live
-let counts: dictionary<integer> = {"a" -> 1}
-counts = {...counts, "b" -> 2}
+let counts: dictionary<integer> = {"a": 1}
+counts = {...counts, "b": 2}
 counts
-// ➔ {"a" -> 1, "b" -> 2}
+// ➔ {"a": 1, "b": 2}
 ```
 
 A brace of only spreads is a dictionary merge. The union of two sets is a
@@ -56502,31 +57252,34 @@ does a chain that mixes operators —
 a < b <= c
 ```
 
-means `a < b && b <= c`. A mixed chain is rewritten into that pairwise
+means `a < b and b <= c`. A mixed chain is rewritten into that pairwise
 conjunction before it is evaluated, so both kinds of chain have the usual
 mathematical chained-comparison semantics. Both kinds also short-circuit like
-`&&`: the operands are evaluated left to right and evaluation stops at the
+`and`: the operands are evaluated left to right and evaluation stops at the
 first adjacent pair that is false, so in `a < b < c` the operand `c` is not
 evaluated when `a < b` is false.
 
 ## Logic operators
 
-- `&&` (`And`), `||` (`Or`), `!` (`Not`), with the fancy Unicode forms `⋀`,
-  `⋁`, `¬`.
-- `&&` binds tighter than `||`, matching the tiers above.
-- Both **short-circuit**: the operands are evaluated left to right and
+Write `and`, `or` and `not` for logic, `x not in xs` for nonmembership
+and `x is not real` for a negative type test. Comparisons bind more
+tightly than `not`, followed by `and`, then `or`. For example, `not x == y`
+means `not (x == y)`. The prefix symbols `!` and `¬` bind more tightly:
+`!x == y` means `(not x) == y`.
+
+- `and` and `or` **short-circuit**: the operands are evaluated left to right and
   evaluation stops at the first operand that decides the result — the first
-  `false` for `&&`, the first `true` for `||`. The remaining operands do not
-  run, so `k <= n && xs[k] > 0` never reads `xs[k]` when `k` is out of range,
-  and `false && f()` never calls `f()`. An operand that fails (its value is
+  `false` for `and`, the first `true` for `or`. The remaining operands do not
+  run, so `k <= n and xs[k] > 0` never reads `xs[k]` when `k` is out of range,
+  and `false and f()` never calls `f()`. An operand that fails (its value is
   an error) does not stop the evaluation, and an operand after it can still
-  decide: with `function g(x) { 1/x }`, `g("a") > 0 || true` is `true`, as
-  `true || g("a") > 0` is, and `g("a") > 0 && false` is `false`. When no
+  decide: with `function g(x) { 1/x }`, `g("a") > 0 or true` is `true`, as
+  `true or g("a") > 0` is, and `g("a") > 0 and false` is `false`. When no
   operand decides, the result is the error of the first operand that
   failed. Because the written order is
-  meaningful, `&&`/`||` operands are never reordered by canonicalization. The
+  meaningful, `and`/`or` operands are never reordered by canonicalization. The
   exception is an element-wise application — an operand that is a list of
-  booleans (`[true, false] && xs`) makes the result a list, cell by cell, and
+  booleans (`[true, false] and xs`) makes the result a list, cell by cell, and
   every operand is then evaluated once.
 
 The word forms `and`, `or`, and `not`, and the equivalence infix operator
@@ -56544,7 +57297,7 @@ assigns a variable, and that also reads that variable, is not specified:
 
 ```epsil
 let total: real = 0
-let bump = (t: real) => do { total = total + t; total }
+let bump = (t: real) => { total = total + t; total }
 bump(3) + total     // the value is not specified
 ```
 
@@ -56595,7 +57348,7 @@ This is why `=` needs no parentheses to be safe in a condition: `if a = true`
 cannot silently assign, and the C footgun does not exist in Epsil.
 
 As a comparison, `=` binds at the relational tier (60) like `==`, so
-`if x = 5 && y` groups as `(x = 5) && y`. As an assignment it binds loosest
+`if x = 5 and y` groups as `(x = 5) and y`. As an assignment it binds loosest
 (10), taking the whole right-hand side.
 
 Three consequences worth knowing:
@@ -56645,8 +57398,8 @@ nested tuples), so a genuine tuple equation with computed components —
 `(x + 1, y) = t` — stays silent.
 
 **A body that is only `name = value` is a warning when nothing reads its value.**
-The body of a `match` case, of a conditional branch or of a function literal is not a
-statement, so its `=` compares, and the variable keeps its value:
+In an expression body, `=` compares and leaves the variable unchanged.
+Inside a block, the same line is an assignment statement.
 
 ```epsil
 let a = 0
@@ -56654,9 +57407,9 @@ match 1 { 1 => a = 2 }
 a
 ```
 
-Write `1 => do { a = 2 }` to assign, or `1 => a == 2` if the comparison was
+Write `1 => { a = 2 }` to assign, or `1 => a == 2` if the comparison was
 meant. An element or a field of a variable gets the same warning: write
-`1 => do { a[1] = 2 }` to store an element. A body whose value is read
+`1 => { a[1] = 2 }` to store an element. A body whose value is read
 (`let r = match k { 1 => a = 2 }`, a function literal passed to `map`), and an equation
 of a free name, of a constant, of a parameter or of a pattern variable, or of
 an element or a field of one, stay silent. See
@@ -56781,20 +57534,20 @@ does. The entry is added when `d` has no key `k`, and its value is replaced
 otherwise. Another name that holds the old dictionary keeps it:
 
 ```epsil
-let d = {"a" -> 1}
+let d = {"a": 1}
 let e = d
 d["b"] = 2
 d["a"] = 5
 (d, e)
-// ➔ ({"a" -> 5, "b" -> 2}, {"a" -> 1})
+// ➔ ({"a": 5, "b": 2}, {"a": 1})
 ```
 
 A local whose first value is a dictionary holds a dictionary of any keys
 later, with values of the widened type of its first values: after
-`let d = {"a" -> 1}`, `d["b"] = "x"` is an error, and `d` keeps its value.
+`let d = {"a": 1}`, `d["b"] = "x"` is an error, and `d` keeps its value.
 Declare the type (`let d: dictionary<number | string> = …`) to hold values of
 more types. A local whose first value is a record with values of several
-types (`{ok -> true, x -> 1}`) keeps its fields, and a write of another key
+types (`{ok: true, x: 1}`) keeps its fields, and a write of another key
 is an error too. A key in a nested target (`d["a"][1] = 9`), and a key with
 no value when the write runs, are the error `assignment-to-list-element`. Each write copies the dictionary, so a write
 costs time in proportion to the number of entries.
@@ -57284,11 +58037,11 @@ function step() {
       let n = 0
       for dy in -1..1 {
         for dx in -1..1 {
-          if dx != 0 || dy != 0 { n += cur[cell(x + dx, y + dy)] }
+          if dx != 0 or dy != 0 { n += cur[cell(x + dx, y + dy)] }
         }
       }
       let alive = cur[cell(x, y)]
-      next[cell(x, y)] = if n == 3 || (alive == 1 && n == 2) { 1 } else { 0 }
+      next[cell(x, y)] = if n == 3 or (alive == 1 and n == 2) { 1 } else { 0 }
     }
   }
   swap(cur, next)
@@ -57659,9 +58412,8 @@ body:
 - **Anonymous** (`x => …`) when the function is an argument to another
   function and a name would add nothing: `map(x => x^2, xs)`.
 
-A function literal can have a multi-statement body too, by making that body
-a [`do` block](#do-block-expressions) — but at that point a named `function` is
-usually clearer.
+A function literal can also open a block immediately after the arrow.
+To return a dictionary directly, put it in parentheses: `x => ({value: x})`.
 
 ### Local functions {#local-functions}
 
@@ -57871,7 +58623,7 @@ decide whether it runs at all — here `random()` draws only when the
 condition is false:
 
 ```epsil
-hold unless(cond, body) = if !cond { body } else { nothing }
+hold unless(cond, body) = if not cond { body } else { nothing }
 unless(a > 5, random())
 ```
 
@@ -57984,7 +58736,7 @@ function plot(hold series, options: record{title: string?} = {}) {
   [head(series), options.title]
 }
 let a = 3
-plot(a + 1, {title -> "Squares"})
+plot(a + 1, {title: "Squares"})
 // ➔ [Add, "Squares"]
 ```
 
@@ -57997,10 +58749,10 @@ variable whose value has the wrong type gives the same error when the call
 runs:
 
 ```epsil
-plot(a + 1, {title -> 5})
+plot(a + 1, {title: 5})
 // ➔ the error incompatible-type, before the run:
 //   expected `record{title: string?}`, got `record{title: integer}`
-let o = {title -> 5}
+let o = {title: 5}
 plot(a + 1, o)
 // ➔ the error incompatible-type, when the call runs
 ```
@@ -58249,8 +59001,8 @@ tag(6)
 
 ```epsil
 let n = 7
-{ "value" -> n, "parity" -> "odd" if n % 2 == 1 else "even" }
-// ➔ {"value" -> 7, "parity" -> "odd"}
+{ "value": n, "parity": "odd" if n % 2 == 1 else "even" }
+// ➔ {"value": 7, "parity": "odd"}
 ```
 
 Going the other way — a conditional used as an operand — does need
@@ -58446,7 +59198,7 @@ Write instead:
 
 ```epsil
 match x {
-  n if n >= 0 && n <= limit => "in"
+  n if n >= 0 and n <= limit => "in"
   _ => "out"
 }
 ```
@@ -58517,7 +59269,7 @@ match p {
 
 ```epsil
 match p {
-  {x -> px, y -> py} => px + py
+  {x: px, y: py} => px + py
 }
 ```
 
@@ -58532,8 +59284,8 @@ the named keys, each with a matching value; extra subject keys are ignored. A
 subject missing any named key falls through to the next case. So
 
 ```epsil
-match {x -> 3, y -> 4, z -> 5} {
-  {x -> px, y -> py} => px + py
+match {x: 3, y: 4, z: 5} {
+  {x: px, y: py} => px + py
   _ => 0
 }
 ```
@@ -58658,7 +59410,7 @@ if let (x, y) = point { x * y } else { 0 }
 ```
 
 It is sugar over `match`: the statement above is
-`match point { (x, y) => do { x * y }; _ => do { 0 } }`, and the two forms
+`match point { (x, y) => { x * y }; _ => { 0 } }`, and the two forms
 lower to the same expression. Without an `else`, a subject that does not
 match evaluates to `missing`, as a false `if` without an `else` does.
 
@@ -58784,7 +59536,7 @@ The pattern is any `match` pattern, so a typed binding drains a function that
 may fail: `while let h: !error = head(xs) { … }` runs while `head(xs)` is not
 an error value. `break` and `continue` in the body apply to this loop. It is
 sugar over `while` and `match`: the loop above is
-`while true { match xs { [h, ...t] => do { s = s + h; xs = [t] }; _ => do { break } } }`,
+`while true { match xs { [h, ...t] => { s = s + h; xs = [t] }; _ => { break } } }`,
 and the two forms lower to the same expression. A pattern that cannot fail —
 a bare name or `_` with no type — makes the loop end only on a `break`; that
 is `while true` with a `let` in the body, and it is reported as a
@@ -58910,7 +59662,14 @@ these rules. `epsil check` reports each one with its own code:
   over the functions instead: with `fs: list<() pure -> number>`,
   `parallel for f in fs { f() }` is accepted.
   A top-level `function` statement is prepared before the loop, even when
-  its definition is written after it, so its effects are checked too.
+  its definition is written after it, so its effects are checked too. A
+  top-level `let` or `const` whose value is a function literal has the
+  effects of that literal, when no other statement of the program assigns
+  the name or declares it again, also in an inner block: with
+  `let f = () => print(1)`, `parallel for i in 1..2 { f() }` is
+  `parallel-effect`. A call of any other top-level variable is not seen
+  before the program runs: with `let f` then `f = () => print(1)`, it is
+  inferred `pure`, as above.
 - No `break`, `continue` or `return` leaves the loop (`parallel-exit`). An
   inner loop of the body can use `break` and `continue`.
 
@@ -59122,7 +59881,7 @@ pipeline is the whole right-hand side of an assignment:
 
 ```epsil
 a + b |> f        // (a + b) |> f
-a || b |> f       // (a || b) |> f
+a or b |> f       // (a or b) |> f
 let x = a |> f    // let x = (a |> f)
 ```
 
@@ -59133,11 +59892,10 @@ operator, and a program written back out uses `|>`. See
 
 ## Blocks
 
-A `{ … }` that immediately follows a keyword (`function`/`if`/`else`/
-`while`/`for`) is a **statement block**, and is distinct from the `{ … }`
-**collection** grammar (set/dictionary literals). A bare `{ … }` with no
-introducing keyword is always the collection grammar, so `{ 1, 2 }` on its own
-is a set.
+Braces delimit the bodies of functions, branches and loops. After the
+arrow of a function literal or a `match` case, `{` always starts a block.
+For example, `() => {}` returns `nothing` and `() => ({})` returns an empty
+dictionary. Elsewhere in an expression, braces start a dictionary.
 
 Each block pushes its own lexical scope. A block's value is its last
 expression; an empty block's value is `nothing`. An error stops the block.
@@ -59175,12 +59933,10 @@ block:
 let y = do { let t = 3; t + 1 }
 ```
 
-Because a function literal body is an ordinary expression, `x => do { … }` gives a
-function literal the same multi-statement body a named `function` has — so a closure
-whose body runs several statements is written with `do`:
+After an arrow, omit the optional `do`:
 
 ```epsil
-counter => do { counter = counter + 1; counter }
+counter => { counter = counter + 1; counter }
 ```
 
 A `do` **not** followed by `{` is an `opening-bracket-expected` diagnostic.
@@ -59756,9 +60512,9 @@ A `color` has built-in members: the fields `r`, `g`, `b`, `l`, `c`, `h`,
 ([the fields of a color](/reference/colors/#the-fields-of-a-color)).
 A built-in member wins over a protocol member of the same name that a
 program declares on `color`, as a field does. So a program can declare a
-protocol function `update` for its own types, and `c.update({l -> 0.8})` on a
+protocol function `update` for its own types, and `c.update({l: 0.8})` on a
 color is still the built-in one. When the value before the dot has no
-declared type (`v => v.update({alpha -> 0.5})`), the call is decided when the
+declared type (`v => v.update({alpha: 0.5})`), the call is decided when the
 function is called: the built-in member for a color, the protocol function
 for a value of another type. The type of such a call is `unknown`, and the
 count of its arguments is checked when it is called.
@@ -59796,7 +60552,7 @@ A `get` implementation takes `self` and returns the property's type. A
 protocol Nameable { readwrite name: string }
 
 type Person = object{first: string, last: string} is Nameable {
-  get name(self) -> string { "\(self.first) \(self.last)" }
+  get name(self) -> string { "{self.first} {self.last}" }
   set name(self, value: string) -> Person {
     self.first = value
     self
@@ -60136,9 +60892,25 @@ A module can declare types, protocols and conformances. They belong to the
 module: two modules that both declare `Point` declare two types, and a
 program that imports a function of the module can use the values that it
 returns, of a type that the program cannot name. A conformance adds to a type
-or a protocol that the module declares. A message that shows two types of
-one name writes each one with the identity of its module: "Expected
-`Point (/b.epsil)`, got `Point (/a.epsil)`".
+or a protocol that the module declares. A message writes a type of a module
+with the identity of its module when the program cannot name the type by its
+name: a private type of the module ("got `Square (/shapes.epsil)`"), a type
+that the program does not import or imports under another name, or one of
+two types of one name ("Expected `Point (/b.epsil)`, got
+`Point (/a.epsil)`"). An error made in the code of a module names the types
+as the module reads them.
+
+`type(v)` of such a value names the type of the module, also when the
+program cannot name it. The value is written with the name that the program
+reads (`P` after `import Point as P`), or else with the name that the module
+gives it, and a test such as `MatchesType(v, t)` or `t == type(w)` reads the
+type of the module, not a type of the program with the same name. A set
+and a list operator (`Set`, `Unique`, `in`, `IndexOf`, `Count`) read two
+type values of one name that name two types as two values. When one
+type value holds two types of one name, the second one is written with a
+number: `tuple<Point, Point_2>`. The text alone, as `StringFrom(t)` gives
+it, does not name the type of the module: `TypeFrom(StringFrom(t))` reads
+the name in the program.
 
 A problem in a module is reported at the `import` of the program that leads
 to it, with a note for each module on the way.
@@ -60324,6 +61096,11 @@ exported: it goes with its type (`export type Sq is Shape {…}` is
 belongs to the scope that its program runs in,
 and is visible in the later programs of that scope and of the scopes nested
 in it, with no import (see [Protocols](/protocols/)).
+
+You can rename a protocol member when importing it. After
+`from "./shapes.epsil" import area as measure, unitSquare`,
+`measure(unitSquare())` calls the imported member even if the importing
+module defines its own function named `area`.
 
 A program that only exports runs on its own: an export does not need an
 importer.
@@ -60685,20 +61462,25 @@ _symbol-start_ and _symbol-continue_ follow the Unicode profile described
 under [Symbols](/literals/#symbols). Reserved words are not accepted as
 _inline-symbol_; use the verbatim form.
 
-_escape-expression_ → **`\(`** _expression_ **`)`**
+_escape-expression_ → **`{`** _expression_ **`}`**
 
 _single-line-string_ → **`"`** (_escape-sequence_ | _escape-expression_ |
 _quoted-text-item_)\* **`"`**
 
 _multiline-string_ → **`"""`** _multiline-string-line_ **`"""`**
 
-_extended-string_ → (**`#`**)+ **`"`** (_unicode-char_)\* **`"`** (**`#`**)+
+_extended-string_ → (**`#`**)+ **`"`** (_quoted-text-item_ | U+0022)\* **`"`** (**`#`**)+
 
-The number of trailing **`#`** must match the number of leading **`#`** that
-opened the literal (`#"…"#`, `##"…"##`, …). No escape sequences are applied
-inside an extended string, so it can hold `"` and `\` literally.
+_extended-multiline-string_ → (**`#`**)+ **`"""`** _multiline-string-line_
+**`"""`** (**`#`**)+
 
-_string_ → _single-line-string_ | _multiline-string_ | _extended-string_
+The number of trailing **`#`** must match the number of leading **`#`**.
+A triple quote after the opening hashes begins a multiline string when
+only spaces or tabs follow it on that line. Both extended forms treat
+backslashes and braces literally.
+
+_string_ → _single-line-string_ | _multiline-string_ | _extended-string_ |
+_extended-multiline-string_
 
 String escapes, interpolation, multiline indentation and continuation are
 specified in [Literals](/literals/#strings).
@@ -60707,9 +61489,9 @@ _parenthesized_ → **`(`** _expression_ **`)`**
 
 _list_ → **`[`** \[(_expression_)#**`,`**\] **`]`** | **`[`** _expression_ _comprehension-clauses_ **`]`**
 
-_dictionary_ → **`{`** \[(_key-value-pair_)#**`,`**\] **`}`** | **`{`** _key-value-pair_ _comprehension-clauses_ **`}`**
+_dictionary_ → **`{`** \[(_dictionary-entry_)#**`,`**\] **`}`** | **`{`** _expression_ **`:`** _expression_ _comprehension-clauses_ **`}`**
 
-_key-value-pair_ → _expression_ **`->`** _expression_
+_dictionary-entry_ → _symbol_ | _expression_ **`:`** _expression_ | **`...`** _expression_
 
 _comprehension-clauses_ → \[**`parallel`**\] **`for`** (_comprehension-clause_)#**`,`**
 
@@ -60919,7 +61701,7 @@ call/index applies to. The primary forms are:
 - a parenthesized expression: `(2 + 3)`
 - a list: `[1, 2, 3]`
 - a set: `set(1, 2, 3)`
-- a dictionary: `{one -> 1, two -> 2}`
+- a dictionary: `{one: 1, two: 2}`
 - a `do { … }` block expression: `do { let t = 3; t + 1 }`
 - a `$…$` LaTeX island: `$\frac{1}{2}$` — see
   [LaTeX Islands](/literals/#latex-islands)
@@ -61012,10 +61794,10 @@ same type:
 ```epsil
 function scale(x: number, factor: number) -> number { x * factor }
 
-const ns = {S -> scale}
+const ns = {S: scale}
 ns.S(factor: 5, x: 3)              // ➔ 15 — the same as scale(factor: 5, x: 3)
 
-let r: record{S: (x: number, factor: number) -> number} = {S -> scale}
+let r: record{S: (x: number, factor: number) -> number} = {S: scale}
 r.S(factor: 5, x: 3)               // ➔ 15 — names from the type of r
 ```
 
@@ -61106,7 +61888,7 @@ statement starts with `.`, so a long chain can be broken before its dots,
 at the top level, inside brackets and in a `match` case body:
 
 ```epsil
-let p = {x -> {y -> 3}}
+let p = {x: {y: 3}}
 p
   .x
   .y
@@ -61126,22 +61908,35 @@ on the same line (`p .x`) is still a diagnosed stray token.
   parenthesized expression `a`, not a one-element tuple; `()` is a diagnostic
   (`expression-expected`) — there is no empty tuple — **except** immediately
   before a mapsto arrow, where `() => expr` is a zero-parameter function literal.
-- **Dictionary**: `{k -> v}`; an unquoted key becomes a string key. The empty
-  dictionary is spelled `{}`. (`{->}` is still accepted.) The `key: value` of
-  JSON and Python (`{"a": 1}`) is a `dictionary-arrow-expected` error, with a
-  fixit to `{"a" -> 1}`.
+- **Dictionary**: `{k: v}`. An unquoted name is a string key. The empty
+  dictionary is `{}`. A spread merges entries, as in `{...defaults, color: "red"}`.
+  Write `{color, width}` for `{color: color, width: width}`. Shorthand
+  applies to names in literals. In a pattern, write `{color: c}` to bind `c`.
 
-A `{ … }` that is not a block holds `key -> value` pairs, and every element
-must be such a pair (or a `...` spread of a dictionary): `{...d1, ...d2}` is a
-dictionary merge.
+Enclose a key expression in brackets to use its value as a string key.
+Here `property` supplies the key `"color"`, while `width` supplies both a
+key and its value.
 
-A `{` in expression position is therefore **always** a dictionary literal; to open a statement block in expression position, prefix it
-with `do`. `do { … }` is a block expression — a statement sequence whose value
-is its last statement — while a bare `{ … }` stays a dictionary. See
+```epsil
+let property = "color"
+let width = 2
+let style = {[property]: "red", width, opacity: 0.5}
+style.color
+// ➔ "red"
+```
+
+A computed entry merges one pair at its position. If keys collide across a
+merge, the later value wins. Repeating a literal key without an intervening
+merge is an error. Use `:` in dictionary entries, patterns and comprehensions.
+The editor offers a migration edit for the old `->` spelling.
+
+A brace after a function or case arrow opens a block. Parenthesize a
+dictionary at the start of the body: `x => ({value: x})`. Elsewhere use
+`do { … }` to open a block in expression position. See
 [Blocks](/control-flow/#blocks).
 
 ```epsil
-{ one -> 1, two -> 2 }
+{ one: 1, two: 2 }
 ```
 
 ### Comprehensions
@@ -61154,7 +61949,7 @@ comprehension:
 ```epsil
 [x^2 for x in 1..10 if x % 2 == 1]        // list: [1, 9, 25, 49, 81]
 setFrom([x % 3 for x in 1..10])            // set: Set(0, 1, 2)
-{s -> length(s) for s in ["ab", "cde"]}    // dictionary: {"ab" -> 2, "cde" -> 3}
+{s: length(s) for s in ["ab", "cde"]}    // dictionary: {"ab": 2, "cde": 3}
 ```
 
 Each clause is `binding in collection`, optionally followed by `if guard`;
@@ -61182,7 +61977,7 @@ A list comprehension is the engine's `Comprehension`, a lazy collection like
 `map`, `filter` and a range: it enumerates when it is indexed, aggregated or
 iterated. A set comprehension deduplicates its values. In a dictionary
 comprehension the key is an **expression** — it is evaluated, and must produce
-a string — unlike the unquoted key of a literal `{one -> 1}`, which is the
+a string — unlike the unquoted key of a literal `{one: 1}`, which is the
 string `"one"`. A repeated key keeps the last value.
 
 The collection and the guard are read above the conditional expression, so a
@@ -61197,7 +61992,7 @@ The lowering is the engine's `Comprehension` with one `Element` clause per
 [x^2 for x in xs if x > 0]
 // ➔ ["Comprehension", ["Power", "x", 2], ["Element", "x", "xs", ["Greater", "x", 0]]]
 setFrom([x for x in xs])  // ➔ ["setFrom", ["Comprehension", "x", ["Element", "x", "xs"]]]
-{k -> v for (k, v) in ps} // ➔ ["DictionaryFrom", ["Comprehension", ["Tuple", "k", "v"], ["Element", ["Tuple", "k", "v"], "ps"]]]
+{k: v for (k, v) in ps} // ➔ ["DictionaryFrom", ["Comprehension", ["Tuple", "k", "v"], ["Element", ["Tuple", "k", "v"], "ps"]]]
 ```
 
 With `parallel` before the first `for`, the comprehension is a **parallel
@@ -61412,23 +62207,33 @@ In a call, `name -> value` is a rule argument — a key-value pair whose key is 
 
 `|->` was the mapsto arrow in earlier versions of the language. It is now spelled `=>`, the same arrow a `match` case uses for its body — one glyph, meaning "yields", in both places.
 
-Write `x => x + 1`; the fixit in the diagnostic replaces the arrow for you. The expression was parsed as the function it was meant to be, so any other diagnostic reported here is a separate problem. (Function TYPES and dictionary entries are unaffected: they keep `->`, as in `(number) -> number` and `{k -> v}`.)
+Write `x => x + 1`; the fixit in the diagnostic replaces the arrow for you. The expression was parsed as the function it was meant to be, so any other diagnostic reported here is a separate problem.
 
 ## `dictionary-entry-expected`
 
-Write a dictionary entry such as `color -> "red"` or a spread such as `...options`. A closing brace can finish the dictionary.
+Write a dictionary entry such as `color: "red"` or a spread such as `...options`. A closing brace can finish the dictionary.
 
-## `dictionary-arrow-expected`
+## `legacy-interpolation`
 
-A dictionary entry pairs a key with a value with `->`: `{x -> 1, y -> 2}`. The `:` of JSON and Python (`{"x": 1}`) is not an Epsil operator; in Epsil, `name: value` is a named argument of a call (`f(x: 1)`) or a type annotation (`let x: real`).
+String interpolation uses braces. Replace `"Hello \(name)"` with `"Hello {name}"`. To include literal braces, escape them as `\{` and `\}` or use a raw string such as `#"{name}"#`.
 
-Write `{x -> 1}`; the fixit in the diagnostic replaces the `:` by `->`. The entry was read as the pair it meant, so any other diagnostic reported here is a separate problem. A key written as a bare name is a string (`{x -> 1}` has the key "x"), the same as `{"x" -> 1}`.
+## `legacy-dictionary-arrow`
+
+Write `{color: "red"}` for a dictionary and `{}` for an empty dictionary. A dictionary comprehension or pattern also uses a colon. Keep `->` for standalone pairs and function types.
+
+## `computed-key-expression-expected`
+
+A computed dictionary key is one expression that evaluates to a string. Write `{[name]: value}` to use the value of `name` as the key, or `{name: value}` for the literal key `"name"`.
+
+## `dictionary-body-parentheses`
+
+Immediately after `=>` a brace opens a block in a function literal or a `match` case. Put a dictionary in parentheses to return it directly, as in `x => ({value: x})`. An empty block `() => {}` gives `nothing`. Write `() => ({})` for an empty dictionary. To return a single pair from a block, group the pair as in `x => { ("key" -> x) }`.
 
 ## `brace-set-literal`
 
-Braces make a dictionary: `{x -> 1, y -> 2}`, the empty dictionary `{}`, a merge `{...d1, ...d2}` and a comprehension `{k -> v for k in ks}`. A set is written with its constructor, `set(1, 2, 3)`, so a brace literal never has to wait for its first element to tell a set from a dictionary.
+Braces make a dictionary in expression position, as in `{x: 1, y: 2}`, `{}`, `{...d1, ...d2}` and `{k: v for k in ks}`. A set uses its constructor, including in a `match` pattern.
 
-Write `set(1, 2)` for `{1, 2}`, `set(...a, ...b)` for the union of the elements of `a` and `b`, and `setFrom([x^2 for x in xs])` for a set comprehension. In a `match` pattern, a set is `set(a, b)` too. A brace that holds one `name = value`, as the block of another language does (`x => { a = 2 }`), is a block written without `do`: write `do { a = 2 }`. So is a brace whose first word starts a statement (`t => { let s = 0; … }`, a brace that starts with `let`, `const`, `function`, `if`, `while`, `for`, `match`, `break` or `continue`): it is read as that block, so the statements in it are checked. The fixit in the diagnostic makes that rewrite. The literal was read as what it meant, so any other diagnostic reported here is a separate problem.
+Write `set(1, 2)` for `{1, 2}`, `set(...a, ...b)` for the union of the elements of `a` and `b`, and `setFrom([x^2 for x in xs])` for a set comprehension. To use a block in an expression, write `do { let t = 2; t^2 }`. Immediately after `=>`, braces alone open a block.
 
 ## `other-language-syntax`
 
@@ -61439,7 +62244,7 @@ A construct of another language that Epsil spells another way. The diagnostic na
 - `elif`: write `else if` (the fixit).
 - `# note`: a comment starts with `//` (the fixit). A `#` followed by a name is a pragma (`#error`).
 - `def f(x):`: write `function f(x) { … }`, or `f(x) = …` for a formula. The line and its indented body are skipped.
-- `function(x) { … }` as a value: write `(x) => …`, or `(x) => do { … }` for a body of statements (the fixit).
+- `function(x) { … }` as a value: write `(x) => …`, or `(x) => { … }` for a body of statements (the fixit).
 - `for (let i = 0; i < 3; i++)`: write `for i in 0..2 { … }`. The body is checked.
 
 The rest of the program was parsed as if the Epsil spelling were there, so any other diagnostic reported here is a separate problem.
@@ -61478,7 +62283,7 @@ No warning does not make the `match` total. A `boolean` subject that stays symbo
 
 In expression position `=` is an equation, and only a statement assigns. So in `let a = 0; match 1 { 1 => a = 2 }; a` the case body compares `a` with `2`, nothing reads the result, and `a` stays `0`.
 
-Write `1 => do { a = 2 }` to assign, or `1 => a == 2` if the comparison was meant. The same applies to `{ a = 2 }` as a body, which is a set that holds an equation. A named `function` statement that writes an outer variable must declare the `scope` effect. An explicit function-type annotation on a variable must admit that effect too: `let f: (number) scope -> nothing = x => do { a = 2 }`. An unannotated function-valued variable keeps type `function`; its value carries its effects.
+Write `1 => { a = 2 }` to assign, or `1 => a == 2` if the comparison was meant. A named `function` statement that writes an outer variable must declare the `scope` effect. An explicit function-type annotation on a variable must admit that effect too: `let f: (number) scope -> nothing = x => { a = 2 }`. An unannotated function-valued variable keeps type `function`; its value carries its effects.
 
 The warning applies to the whole body of a `match` case, of a branch of a conditional expression and of a function, when the left side is a variable that the program declares, other than a constant, or an element or a field of a declared variable (`a[1] = 2`, `p.x = 2`), and nothing reads the value of the body. The body of a function counts as unread when each read of the function's name is a call whose value is discarded. A body whose value is read (`let r = match k { 1 => a = 2 }`, a function literal passed to `map` or `solve`, the last statement of the program) and an equation of a free name, of a constant, of a parameter or of a pattern variable, or of an element or a field of one, get no warning. It is a warning: the program still runs.
 
@@ -61514,7 +62319,7 @@ A list was changed in place with a method, as in JavaScript or Python: `xs.push(
 
 Two strings were added with `+`, as JavaScript and Python do to concatenate them: `"a" + "b"`. In Epsil, `+` adds numbers, and it adds two lists element by element; it does not concatenate. Write `join("a", "b")`, which gives `"ab"`. For `s += "b"`, write `s = join(s, "b")`.
 
-An interpolation also concatenates, and it takes a value that is not a string: with `n` equal to `3`, `"n = \(n)"` is `"n = 3"`. To concatenate the strings of a list, write `stringJoin(xs)`, or `stringJoin(xs, ", ")` to put a separator between them.
+An interpolation also concatenates, and it takes a value that is not a string: with `n` equal to `3`, `"n = {n}"` is `"n = 3"`. To concatenate the strings of a list, write `stringJoin(xs)`, or `stringJoin(xs, ", ")` to put a separator between them.
 
 ## `nominal-tuple-comparison`
 
@@ -61550,9 +62355,9 @@ To count down, write the step: `Range(5, 1, -1)` is 5, 4, 3, 2, 1. The quick fix
 
 ## `duplicate-dictionary-key`
 
-A dictionary literal repeats a key: in `{"a" -> 1, "a" -> 2}` the second entry conflicts with the first. Within one uninterrupted run of literal entries, keys are unique by construction — a repeated key there is a typo or a leftover, never an override, so it is reported instead of silently picking one of the two values. (Under error recovery the FIRST entry is the one that remains.)
+A dictionary literal repeats a key: in `{"a": 1, "a": 2}` the second entry conflicts with the first. Within one uninterrupted run of literal entries, keys are unique by construction — a repeated key there is a typo or a leftover, never an override, so it is reported instead of silently picking one of the two values. (Under error recovery the FIRST entry is the one that remains.)
 
-A spread is an override boundary: `{"a" -> 1, ...d, "a" -> 2}` is legal, and the second `"a"` deliberately overrides whatever the spread brought in — last wins, no diagnostic. And only literal keys are checked: a key computed at runtime cannot collide until the dictionary is actually built.
+A spread is an override boundary: `{"a": 1, ...d, "a": 2}` is legal, and the second `"a"` deliberately overrides whatever the spread brought in — last wins, no diagnostic. And only literal keys are checked: a key computed at runtime cannot collide until the dictionary is actually built.
 
 ## `parameter-name-mismatch`
 
@@ -61608,7 +62413,7 @@ A `const` with no value is this error in every position: `const c` or `const c: 
 
 The last operand of a `Declare` expression is a dictionary with a key that is not an attribute of a declaration. A dictionary in that position is the attributes of the declaration, with the keys `type`, `value`, `constant` and `holdUntil`, and not the initial value: `["Declare", "d", "'unknown'", {"dict": {"a": 3}}]` is this error for the key `a`. To give a dictionary as the initial value, make it the `value` attribute, `["Declare", "d", {"dict": {"value": {"dict": {"a": 3}}}}]`, or add an attributes dictionary after it: `["Declare", "d", "'unknown'", {"dict": {"a": 3}}, {"dict": {}}]`.
 
-In Epsil, `let d = {"a" -> 3}` gives the value as the `value` attribute, so a `let` or a `const` does not give this error.
+In Epsil, `let d = {"a": 3}` gives the value as the `value` attribute, so a `let` or a `const` does not give this error.
 
 ## `declaration-below-statement`
 
@@ -61746,7 +62551,9 @@ To hold a new value, declare a name of the run: `let x = 3` makes a new binding 
 
 A function changes a variable outside it or makes an assumption, and it does not declare the `scope` effect. A function that writes outside itself must say so: an assignment to a top-level `let`, to a parameter or to a local of an enclosing function, an `assume`, or a call of a function that does one of these, in its body. A new function is not defined, and each call of it is not evaluated; a function that had a definition keeps it.
 
-With `let a = 1`, `function f(x) { a = 2; x }` is this error. Declare the effect after the parameters: `function f(x) scope { a = 2; x }`. A function literal cannot declare effects, so a function assigned as `g = (k) => do { a = k }` is written as a `function` statement: `function g(k) scope { a = k }`.
+A local function that the body only calls, and that changes only names that the body declares before it, does not write outside the body: `function w() { let a = 1; function bump() { a = a + 1 }; bump(); a }` needs no effect. When the body returns, stores or passes the local function, or calls it from another function literal, its writes count as writes outside the body.
+
+With `let a = 1`, `function f(x) { a = 2; x }` is this error. Declare the effect after the parameters: `function f(x) scope { a = 2; x }`. A function literal cannot declare effects, so a function assigned as `g = (k) => { a = k }` is written as a `function` statement: `function g(k) scope { a = k }`.
 
 To keep the function pure, declare a local instead with `let`: `function f(x) { let a = 2; x }` writes a new local `a`, and the outer `a` keeps its value.
 
@@ -61830,7 +62637,7 @@ An `import` statement comes after a statement that is not an import. The imports
 
 ## `invalid-import-specifier`
 
-The source of a `from "…" import` statement is a string on one line, with no interpolation (`"\(…)"`). The host or the loader reads it before the program runs, so it cannot depend on a value of the program.
+The source of a `from "…" import` statement is a string on one line, with no interpolation (`"{…}"`). The host or the loader reads it before the program runs, so it cannot depend on a value of the program.
 
 ## `empty-import-list`
 
@@ -62000,7 +62807,7 @@ Source: https://epsil.dev/library/
 
 # Epsil Standard Library
 
-The 765 functions and constants of the standard library, by category.
+The 766 functions and constants of the standard library, by category.
 Each row gives a name, its signature (for a function) or its kind and type
 (for a constant or variable), and the first sentence of its description —
 the same description `epsil doc <name>` prints in full and the editor
@@ -62025,7 +62832,7 @@ To search the library by concept rather than by name, use
 - [Polynomials](#polynomials) — 24 definitions · [full reference](/reference/polynomials/)
 - [Combinatorics](#combinatorics) — 12 definitions · [full reference](/reference/combinatorics/)
 - [Number theory](#number-theory) — 70 definitions · [full reference](/reference/number-theory/)
-- [Special functions](#special-functions) — 26 definitions · [full reference](/reference/special-functions/)
+- [Special functions](#special-functions) — 27 definitions · [full reference](/reference/special-functions/)
 - [Linear algebra](#linear-algebra) — 49 definitions · [full reference](/reference/linear-algebra/)
 - [Statistics](#statistics) — 43 definitions · [full reference](/reference/statistics/)
 - [Units](#units) — 7 definitions · [full reference](/reference/units/)
@@ -62052,9 +62859,9 @@ The [Core reference](/reference/core/) has the full description and the examples
 | — | `Block` | `(unknown*) -> unknown` | Evaluate a sequence of expressions in a local scope, **sequentially**. |
 | — | `BuiltinFunction` | `(string \| symbol) -> symbol` | Return a built-in function symbol by name. |
 | `canonicalForm` | `CanonicalForm` | `(any, (string \| symbol)*) -> any` | Return the canonical form of an expression. |
-| `caseFold` | `CaseFold` | `(character \| string) -> string` | CaseFold(s): a case-folded form of `s`, for case-insensitive comparison — `caseFold(a) == caseFold(b)` tests equality ignoring case. |
+| `caseFold` | `CaseFold` | `(broadcastable<character \| string>) -> string` | CaseFold(s): a case-folded form of `s`, for case-insensitive comparison — `caseFold(a) == caseFold(b)` tests equality ignoring case. |
 | `characterFrom` | `CharacterFrom` | `(character \| string) -> character` | CharacterFrom(s): the character `s` denotes. |
-| `characters` | `Characters` | `(character \| string) -> list<character>` | Characters(s): split a string into a list of user-perceived characters (grapheme clusters). |
+| `characters` | `Characters` | `(broadcastable<character \| string>) -> list<character>` | Characters(s): split a string into a list of user-perceived characters (grapheme clusters). |
 | — | `Coalesce` | `(any+) -> unknown` | Return the first operand that is not ABSENT (`missing`, `NaN`, or a point whose coordinates are all `NaN`), evaluated left-to-right. |
 | — | `Colon` | `(any, any) -> expression` | Type annotation (`a : b`) — opaque typed head. |
 | `composition` | `Composition` | `(function*) -> function` | The composition of functions, applied right to left: `composition(f, g, h)(x)` is `f(g(h(x)))` |
@@ -62074,7 +62881,7 @@ The [Core reference](/reference/core/) has the full description and the examples
 | — | `Export` | `(any*) -> nothing` | Export names of a program: `Export(item, …)`, where an item is a name or `Tuple(local, public)`. |
 | `findRoot` | `FindRoot` | `(equations: any, params: any, options: dictionary?) -> dictionary` | FindRoot(equations, params): numerically find parameter values that zero the residuals. |
 | — | `Function` | `(expression, (function \| symbol)*) -> function` | Function(body, param1, param2, …): a function literal. |
-| `graphemeClusters` | `GraphemeClusters` | `(character \| string) -> list<character>` | A collection of grapheme clusters from a string. |
+| `graphemeClusters` | `GraphemeClusters` | `(broadcastable<character \| string>) -> list<character>` | A collection of grapheme clusters from a string. |
 | `head` | `Head` | `(any) -> symbol` | Return the head of an expression, the name of the operator |
 | — | `Hold` | `(any) -> unknown` | Hold an expression, preventing it from being canonicalized or evaluated until `ReleaseHold` is applied to it |
 | — | `HoldValues` | `(any, any?) -> expression` | HoldValues(body): evaluate `body` with its assigned free symbols shielded — each such symbol becomes a pure symbol (its declared type and in-scope assumptions apply, its assigned value does NOT) for the duration. |
@@ -62112,7 +62919,7 @@ The [Core reference](/reference/core/) has the full description and the examples
 | `print` | `Print` | `(any*) console -> nothing` | Print the operands to the host console, separated by spaces and followed by a newline. |
 | `program` | `Program` | `(unknown*) -> unknown` | Evaluate a program in the caller scope, continuing after statement errors, and return the value of its last statement. |
 | — | `ProtocolDefault` | constant `unknown` | Stands for the default value of a parameter in a call of a protocol member: the call receives the default that the selected requirement declares for that parameter. |
-| — | `ProtocolMember` | `(protocol: string, member: string, arguments: any*) -> unknown` | Invoke a protocol member on a value — the lowering of a QUALIFIED protocol call (`Comparable.compare(x, y)` in Epsil, whose parse, a `MemberCall` on the protocol name, canonicalizes to `apply(field(Comparable, "compare"), x, y)`). |
+| — | `ProtocolMember` | `(protocol: string, member: string, arguments: any*) -> unknown` | Invoke a protocol member on a value — the lowering of a QUALIFIED protocol call (`Comparable.compare(x, y)` or `x.(Comparable.compare)(y)` in Epsil, and `apply(field(Comparable, "compare"), x, y)`, which canonicalize to… |
 | — | `ProtocolProperty` | `(protocol: string, property: string, receiver: any, value: any?) -> unknown` | Read (or write) a protocol PROPERTY through a NAMED protocol — the lowering of the qualified field form `person.(Nameable.name)` (protocols design P6, amending the D16 field grammar). |
 | `quadrilateral` | `Quadrilateral` | `(any+) -> expression` | Quadrilateral mark (`\square ABCD`) — opaque typed head; not evaluated. |
 | `random` | `Random` | `((collection<any> \| set<real>)?) random -> any` | Random(): non-deterministic real in [0, 1) |
@@ -62141,19 +62948,19 @@ The [Core reference](/reference/core/) has the full description and the examples
 | — | `Text` | `(any*) -> string` | A sequence of strings, annotated expressions and other Text expressions |
 | `timing` | `Timing` | `(value, repeat: integer?) -> tuple<number, value>` | `timing(expr)` evaluates `expr` and returns a pair: the time the evaluation took, in microseconds, then the value; read them as `timing(expr)[1]` and `timing(expr)[2]`. |
 | `to` | `To` | `(any, any) -> nothing` | Action arrow / mapping (`a \to b`) — opaque typed head. |
-| `toLowerCase` | `ToLowerCase` | `(character \| string) -> string` | ToLowerCase(s): the string `s` mapped to lower case using the Unicode default (locale-independent) mappings. |
-| `toUpperCase` | `ToUpperCase` | `(character \| string) -> string` | ToUpperCase(s): the string `s` mapped to upper case using the Unicode default (locale-independent) mappings. |
+| `toLowerCase` | `ToLowerCase` | `(broadcastable<character \| string>) -> string` | ToLowerCase(s): the string `s` mapped to lower case using the Unicode default (locale-independent) mappings. |
+| `toUpperCase` | `ToUpperCase` | `(broadcastable<character \| string>) -> string` | ToUpperCase(s): the string `s` mapped to upper case using the Unicode default (locale-independent) mappings. |
 | `triangle` | `Triangle` | `(any+) -> expression` | Triangle primitive — opaque typed head. |
-| `trim` | `Trim` | `(character \| string, chars: (character \| collection<character \| string> \| string)?) -> string` | Trim(s): remove leading and trailing whitespace (the Unicode White_Space characters). |
-| `trimEnd` | `TrimEnd` | `(character \| string, chars: (character \| collection<character \| string> \| string)?) -> string` | TrimEnd(s): remove trailing whitespace (the Unicode White_Space characters). |
-| `trimStart` | `TrimStart` | `(character \| string, chars: (character \| collection<character \| string> \| string)?) -> string` | TrimStart(s): remove leading whitespace (the Unicode White_Space characters). |
+| `trim` | `Trim` | `(broadcastable<character \| string>, chars: (character \| collection<character \| string> \| string)?) -> string` | Trim(s): remove leading and trailing whitespace (the Unicode White_Space characters). |
+| `trimEnd` | `TrimEnd` | `(broadcastable<character \| string>, chars: (character \| collection<character \| string> \| string)?) -> string` | TrimEnd(s): remove trailing whitespace (the Unicode White_Space characters). |
+| `trimStart` | `TrimStart` | `(broadcastable<character \| string>, chars: (character \| collection<character \| string> \| string)?) -> string` | TrimStart(s): remove leading whitespace (the Unicode White_Space characters). |
 | `type` | `Type` | `(any) -> type` | The STATIC type of an expression, as a type value: `type("hi")` is `TypeFrom("string")`. |
 | `typeFrom` | `TypeFrom` | `(text: string) -> type` | A type expression as a first-class value, constructed from its text: `TypeFrom("list<integer>")`. |
 | — | `Typed` | `(any, string \| symbol) -> unknown` | Ascribe a type to an expression. |
 | — | `Unevaluated` | `(any) -> unknown` | Prevent an expression from being evaluated |
-| `unicodeScalars` | `UnicodeScalars` | `(character \| string) -> list<integer>` | A collection of Unicode scalars from a string, same as UTF-32 |
-| `utf16` | `Utf16` | `(character \| string) -> list<integer>` | A collection of UTF-16 code units from a string. |
-| `utf8` | `Utf8` | `(character \| string) -> list<integer>` | A collection of UTF-8 code units from a string. |
+| `unicodeScalars` | `UnicodeScalars` | `(broadcastable<character \| string>) -> list<integer>` | A collection of Unicode scalars from a string, same as UTF-32 |
+| `utf16` | `Utf16` | `(broadcastable<character \| string>) -> list<integer>` | A collection of UTF-16 code units from a string. |
+| `utf8` | `Utf8` | `(broadcastable<character \| string>) -> list<integer>` | A collection of UTF-8 code units from a string. |
 | — | `Wildcard` | `(symbol) -> symbol` | Single-expression pattern wildcard. |
 | — | `WildcardOptionalSequence` | `(symbol) -> symbol` | Pattern wildcard matching zero or more expressions. |
 | — | `WildcardSequence` | `(symbol) -> symbol` | Pattern wildcard matching one or more expressions. |
@@ -62243,7 +63050,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `cycle` | `Cycle` | `(list<any>) -> list` | Produce an infinite sequence by cycling through the elements of a finite collection. |
 | `dedup` | `Dedup` | `(collection<any>) -> collection` | Return the collection with consecutive duplicate elements collapsed to a single element. |
 | `deleteAt` | `DeleteAt` | `((xs: T, index: integer) -> T where T: string) & ((xs: indexed_collection<T>, index: integer) -> list<T> where T: any) & ((xs: dictionary<V>, key: string) -> dictionary<V> where V: any)` | Return a copy of the indexed collection with the element at the 1-based `index` removed. |
-| — | `Dictionary` | `(tuple<string, unknown>*) -> dictionary` | A collection of key -&gt; value entries with string keys (`{x -> 1, y -> 2}` in Epsil). |
+| — | `Dictionary` | `(tuple<string, unknown>*) -> dictionary` | A collection of entries with string keys (`{x: 1, y: 2}` in Epsil). |
 | `dictionaryFrom` | `DictionaryFrom` | `(collection<any>) -> dictionary` | Create a dictionary from the elements of a collection of (key, value) pairs. |
 | `differences` | `Differences` | `(indexed_collection<any>) -> indexed_collection` | Return the successive differences of a collection: a collection whose k-th element is `x(k+1) − xk`, of length one less than the input. |
 | `drop` | `Drop` | `((xs: T, count: number) -> T where T: string) & ((xs: indexed_collection<T>, count: number) -> list<T> where T: any)` | Return the indexed collection without its first `count` elements. |
@@ -62258,7 +63065,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `field` | `Field` | `(value: any, field: string) -> unknown` | Return the named field of a value: `p.x` in Epsil. |
 | `filter` | `Filter` | `(xs: collection<T>, predicate: (T) any -> boolean) -> collection where T` | Return the elements of the collection for which the predicate function returns True. |
 | `find` | `Find` | `(xs: indexed_collection<T>, predicate: (T) any -> boolean) -> any where T: any` | Return the first element of the collection satisfying the predicate. |
-| `first` | `First` | `(xs: indexed_collection<any> \| tuple, default: any?) -> any` | The first element of a collection. |
+| `first` | `First` | `(xs: indexed_collection<any> \| tuple, default: any?) -> any` | The first element of an indexed collection or tuple. |
 | `flatMap` | `FlatMap` | `(xs: collection<T>, mapping: (T) any -> U) -> list where T, U` | Map a function over a collection and concatenate the results into a single list, splicing collection-valued results and keeping scalar results as single elements. |
 | `fold` | `Fold` | `(reducer: (unknown, T) any -> unknown, initial: value, xs: collection<T>) -> value where T` | Fold a collection to a single value, applying a binary function f(accumulator, element) left to right from an initial value. |
 | `groupBy` | `GroupBy` | `(xs: collection<T>, key: (T) any -> unknown) -> dictionary<list> where T` | Partition the collection into a dictionary of lists based on the key returned by the function. |
@@ -62274,7 +63081,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `join` | `Join` | `((T+) -> T where T: string) & (((collection<any> \| tuple)*) -> collection) & (((character \| collection<any> \| tuple)*) -> collection)` | Join the elements of some collections into a flat collection. |
 | — | `KeyValuePair` | `(key: string, value: T) -> tuple<string, T> where T` | A key/value pair |
 | `keys` | `Keys` | `(dictionary<any>) -> list<string>` | Return a list of the keys of a dictionary. |
-| `last` | `Last` | `(xs: indexed_collection<any> \| tuple, default: any?) -> any` | The last element of a collection. |
+| `last` | `Last` | `(xs: indexed_collection<any> \| tuple, default: any?) -> any` | The last element of an indexed collection or tuple. |
 | `length` | `Length` | `(any) -> infinity \| integer` | Number of elements in a collection. |
 | `linspace` | `Linspace` | `(start: number, end: number?, count: number?) -> list<number>` | A sequence of evenly spaced numbers between a start and end value, both endpoints included. |
 | — | `List` | `(any*) -> list` | An ordered collection of elements (a list). |
@@ -62324,7 +63131,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `rotateLeft` | `RotateLeft` | `((xs: T, n: integer?) -> T where T: string) & ((xs: T, n: integer?) -> T where T: list) & ((xs: indexed_collection<T>, n: integer?) -> list<T> where T: any)` | Rotate the elements of the collection to the left by n positions. |
 | `rotateRight` | `RotateRight` | `((xs: T, n: integer?) -> T where T: string) & ((xs: T, n: integer?) -> T where T: list) & ((xs: indexed_collection<T>, n: integer?) -> list<T> where T: any)` | Rotate the elements of the collection to the right by n positions. |
 | `scan` | `Scan` | `(xs: indexed_collection<T>, reducer: (unknown, T) any -> unknown, initial: value?) -> indexed_collection where T` | Return the cumulative fold of a collection: a same-length collection whose k-th element is the running result of applying a binary function left to right (optionally seeded by an initial value). |
-| `second` | `Second` | `(xs: indexed_collection<any> \| tuple) -> any` | The second element of a collection. |
+| `second` | `Second` | `(xs: indexed_collection<any> \| tuple) -> any` | The second element of an indexed collection or tuple. |
 | `set` | `Set` | `(any*) -> set` | An unordered collection of distinct elements (a set). |
 | `setFrom` | `SetFrom` | `(value*) -> set` | Create a set from the elements of a collection. |
 | `setMinus` | `SetMinus` | `(set<any>, value*) -> set` | Return the set difference between the first set and subsequent values. |
@@ -62343,7 +63150,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `take` | `Take` | `((xs: T, count: number) -> T where T: string) & ((xs: indexed_collection<T>, count: number) -> list<T> where T: any)` | Return the first `n` elements of an indexed collection. |
 | `takeWhile` | `TakeWhile` | `(xs: indexed_collection<T>, predicate: (T) any -> boolean) -> indexed_collection where T` | Return the leading elements of the collection for which the predicate returns True, stopping at the first element that does not. |
 | `tally` | `Tally` | `(collection<T>) -> tuple<list<T>, list<integer>> where T` | Return a tuple with the unique elements of the collection and their respective counts. |
-| `third` | `Third` | `(xs: indexed_collection<any> \| tuple) -> any` | The third element of a collection. |
+| `third` | `Third` | `(xs: indexed_collection<any> \| tuple) -> any` | The third element of an indexed collection or tuple. |
 | — | `Triple` | `(first: T, second: U, third: V) -> tuple<T, U, V> where T, U, V` | A tuple of three elements |
 | — | `Tuple` | `(any*) -> tuple` | A fixed number of heterogeneous elements. |
 | `tupleFrom` | `TupleFrom` | `(value*) -> tuple` | Create a tuple from the elements of a collection. |
@@ -62505,9 +63312,9 @@ The [Arithmetic reference](/reference/arithmetic/) has the full description and 
 | `log10` | `Log10` | `(broadcastable<number>) -> number` | Base-10 Logarithm |
 | `log2` | `Log2` | `(broadcastable<number>) -> number` | Base-2 Logarithm |
 | `machineEpsilon` | `MachineEpsilon` | constant `real` = `2.220446049250313e-16` | The difference between 1 and the next larger floating point number (machine epsilon). |
-| `max` | `Max` | `(value*) -> number` | Maximum of two or more numbers. |
+| `max` | `Max` | `(value*) -> number` | Maximum of the supplied values, or NaN when there are none. |
 | `measurement` | `Measurement` | `(value: value, uncertainty: value) -> measurement` | A nominal value carrying a 1σ absolute uncertainty. |
-| `min` | `Min` | `(value+) -> number` | Minimum of two or more numbers. |
+| `min` | `Min` | `(value*) -> number` | Minimum of the supplied values, or NaN when there are none. |
 | — | `Mod` | `(broadcastable<real>, broadcastable<real>, real?) -> real` | Modulo: the remainder of the floored division of x by y. |
 | — | `Multiply` | `(broadcastable<number>*) -> number` | Product of two or more values. |
 | — | `NaN` | constant `number` = `NaN` | Not a Number, the result of a floating-point operation that is undefined or unrepresentable, such as 0.0/0.0, or of an exact form with no value, such as 0/0. |
@@ -62516,7 +63323,7 @@ The [Arithmetic reference](/reference/arithmetic/) has the full description and 
 | `numerator` | `Numerator` | `(broadcastable<number>) -> nothing \| number` | Numerator of an expression |
 | `numeratorDenominator` | `NumeratorDenominator` | `(broadcastable<number>) -> nothing \| tuple<number, number>` | Sequence of Numerator and Denominator of an expression |
 | — | `PlusMinus` | `(value, value) -> list` | Plus or Minus |
-| `polyGamma` | `PolyGamma` | `(order: broadcastable<integer>, broadcastable<complex \| infinity>) -> number` | Polygamma function, the n-th derivative of the digamma function |
+| `polyGamma` | `PolyGamma` | `(order: broadcastable<integer>, broadcastable<complex \| infinity>) -> number` | The n-th derivative of the digamma function for n ≥ 0. |
 | `positiveInfinity` | `PositiveInfinity` | constant `+oo` = `+oo` | Positive infinity (+∞). |
 | — | `Power` | `(broadcastable<complex \| infinity>, broadcastable<complex \| signed_infinity>) -> number` | Exponentiation: raise a base to a power. |
 | — | `PreDecrement` | `(broadcastable<number>) -> number` | Decrement a number by one. |
@@ -62687,8 +63494,8 @@ The [Number theory reference](/reference/number-theory/) has the full descriptio
 
 | Epsil | MathJSON | Signature | Summary |
 |:------|:---------|:----------|:--------|
-| `algebraicNumberNorm` | `AlgebraicNumberNorm` | `(number) -> number` | The norm of a over ℚ in the field ℚ(a): (−1)ᵈ times its minimal polynomial’s constant term over its leading one. |
-| `algebraicNumberTrace` | `AlgebraicNumberTrace` | `(number) -> number` | The trace of a over ℚ in the field ℚ(a): minus its minimal polynomial’s second coefficient over its leading one. |
+| `algebraicNumberNorm` | `AlgebraicNumberNorm` | `(broadcastable<number>) -> number` | The norm of a over ℚ in the field ℚ(a): (−1)ᵈ times its minimal polynomial’s constant term over its leading one. |
+| `algebraicNumberTrace` | `AlgebraicNumberTrace` | `(broadcastable<number>) -> number` | The trace of a over ℚ in the field ℚ(a): minus its minimal polynomial’s second coefficient over its leading one. |
 | `bernoulliB` | `BernoulliB` | `(broadcastable<integer>) -> rational` | Return the nth Bernoulli number Bₙ as an exact rational, using the convention B₁ = -1/2. |
 | `carmichaelLambda` | `CarmichaelLambda` | `(broadcastable<integer>) -> integer` | Return the Carmichael function λ(n) (the reduced totient): the smallest positive integer `m` such that `a^m ≡ 1 (mod n)` for every `a` coprime to `n`. |
 | `catalanNumber` | `CatalanNumber` | `(broadcastable<real>) -> number` | Return the nth Catalan number `C(n) = (2n)! / ((n+1)! · n!)`: 1, 1, 2, 5, 14, 42, … Defined for `n ≥ 0`. |
@@ -62732,9 +63539,9 @@ The [Number theory reference](/reference/number-theory/) has the full descriptio
 | `nextPrime` | `NextPrime` | `(n: broadcastable<real>, k: broadcastable<integer>?) -> integer` | Return the smallest prime greater than `n`. |
 | `notDivides` | `NotDivides` | `(broadcastable<integer>, broadcastable<integer>) -> boolean` | `notDivides(a, b)` returns `True` if `a` does not divide `b`, corresponding to the notation `a ∤ b`. |
 | `nthPrime` | `NthPrime` | `(broadcastable<integer>) -> integer` | Return the nth prime number (1-based): `nthPrime(1)` is 2, `nthPrime(2)` is 3, … |
-| `numberFieldDiscriminant` | `NumberFieldDiscriminant` | `(number) -> integer` | The discriminant of the field ℚ(a): of its ring of integers. |
-| `numberFieldIntegralBasis` | `NumberFieldIntegralBasis` | `(number) -> list<number>` | A ℤ-basis of the ring of integers of ℚ(a), written on the powers of the generator read (the radical or root a is written in), as Wolfram writes it. |
-| `numberFieldSignature` | `NumberFieldSignature` | `(number) -> list<integer>` | The signature (r₁, r₂) of ℚ(a): its real embeddings and its pairs of complex ones. |
+| `numberFieldDiscriminant` | `NumberFieldDiscriminant` | `(broadcastable<number>) -> integer` | The discriminant of the field ℚ(a): of its ring of integers. |
+| `numberFieldIntegralBasis` | `NumberFieldIntegralBasis` | `(broadcastable<number>) -> list<number>` | A ℤ-basis of the ring of integers of ℚ(a), written on the powers of the generator read (the radical or root a is written in), as Wolfram writes it. |
+| `numberFieldSignature` | `NumberFieldSignature` | `(broadcastable<number>) -> list<integer>` | The signature (r₁, r₂) of ℚ(a): its real embeddings and its pairs of complex ones. |
 | `partitionsP` | `PartitionsP` | `(broadcastable<integer>) -> integer` | `partitionsP` is an alias for `nPartition`, which is the preferred name. |
 | `partitionsQ` | `PartitionsQ` | `(broadcastable<integer>) -> integer` | Number of partitions of n into distinct parts (equivalently, into odd parts), q(n); it is 0 for n &lt; 0. |
 | `polynomialRoot` | `PolynomialRoot` | `(polynomial: any, variable: any, index: integer?) -> number` | The root of the polynomial p in the variable x (bound, as in Wolfram's Root[Function[x, p], k]). |
@@ -62776,6 +63583,7 @@ The [Special functions reference](/reference/special-functions/) has the full de
 | `ellipticF` | `EllipticF` | `(phi: broadcastable<complex \| infinity>, m: broadcastable<complex \| infinity>) -> number` | Incomplete elliptic integral of the first kind F(φ\|m) (amplitude first, parameter convention m = k², as in Mathematica). |
 | `ellipticK` | `EllipticK` | `(broadcastable<complex \| infinity>) -> number` | Complete elliptic integral of the first kind K(m), parameter convention m = k². |
 | `ellipticPi` | `EllipticPi` | `(broadcastable<complex \| infinity>, broadcastable<complex \| infinity>, broadcastable<complex \| infinity>?) -> number` | Elliptic integral of the third kind: complete Π(n\|m) with two arguments, incomplete Π(n; φ\|m) with three (characteristic first, amplitude second, parameter convention m = k², as in Mathematica). |
+| `expIntegralE` | `ExpIntegralE` | `(n: broadcastable<complex \| infinity>, z: broadcastable<complex \| infinity>) -> number` | Generalized exponential integral Eₙ(z) = ∫₁^∞ exp(−zt) t^(−n) dt for positive real z. |
 | `expIntegralEi` | `ExpIntegralEi` | `(broadcastable<complex \| infinity>) -> number` | Exponential integral Ei(x) = PV ∫_&#123;−∞&#125;^x eᵗ/t dt. |
 | `hermiteH` | `HermiteH` | `(degree: broadcastable<real>, x: broadcastable<complex>) -> number` | Hermite polynomial Hₙ(x) of the physicists' convention, with H₀ = 1, H₁ = 2x and Hₙ₊₁ = 2x Hₙ − 2n Hₙ₋₁. |
 | `hypergeometric1F1` | `Hypergeometric1F1` | `(a: broadcastable<complex \| infinity>, b: broadcastable<complex \| infinity>, z: broadcastable<complex \| infinity>) -> number` | Kummer confluent hypergeometric function ₁F₁(a; b; z) = M(a, b, z). |
@@ -62907,7 +63715,7 @@ The [Units reference](/reference/units/) has the full description and the exampl
 | `quantity` | `Quantity` | `(magnitude: value, unit: value) -> quantity` | A value paired with a physical unit |
 | `quantityMagnitude` | `QuantityMagnitude` | `(value) -> value` | Extract the numeric value from a quantity |
 | `quantityUnit` | `QuantityUnit` | `(value) -> value` | Extract the unit from a quantity |
-| `unitConvert` | `UnitConvert` | `(quantity: value, unit: value) -> value` | Convert a quantity to a different compatible unit |
+| `unitConvert` | `UnitConvert` | `(quantity: value, unit: value?) -> value` | Convert a quantity to a specified unit or its preferred metric unit |
 | `unitDimension` | `UnitDimension` | `(value) -> value` | Return the dimension vector of a unit |
 | `unitSimplify` | `UnitSimplify` | `(value) -> value` | Simplify a quantity unit to a named derived unit if possible |
 
@@ -63228,11 +64036,27 @@ toUpperCase("abc"[1])
 // ➔ "A"
 ```
 
-A string literal can include the value of an expression with `\(…)`:
+An operation on one string maps over a list of strings: `characters`,
+`graphemeClusters`, `toUpperCase`, `toLowerCase`, `caseFold`, `trim`,
+`trimStart`, `trimEnd`, `unicodeScalars`, `utf8` and `utf16`. A string is
+never split into its characters by this mapping, and the characters to remove
+of `trim` stay one set:
+
+```epsil
+toUpperCase(["ab", "cd"])
+// ➔ ["AB", "CD"]
+```
+
+```epsil
+trim(["-a+", "+b-"], ["-", "+"])
+// ➔ ["a", "b"]
+```
+
+A string literal can include the value of an expression with `{…}`:
 
 ```epsil
 let n = 7
-"n = \(n)"
+"n = {n}"
 // ➔ "n = 7"
 ```
 
@@ -63946,7 +64770,7 @@ Return information about an expression as a dictionary: its kind (symbol, consta
 
 ```epsil
 about(pi)
-// ➔ {"name" -> "Pi", "kind" -> "constant", "type" -> "real<3.141592653589793..3.141592653589794>", "description" -> "The constant π ≈ 3.14159, the ratio of a circle's circumference to its diameter.", "examples" -> ["N(Pi)","Cos(Pi)"], "wikidata" -> "Q167"}
+// ➔ {"name": "Pi", "kind": "constant", "type": "real<3.141592653589793..3.141592653589794>", "description": "The constant π ≈ 3.14159, the ratio of a circle's circumference to its diameter.", "examples": ["N(Pi)","Cos(Pi)"], "wikidata": "Q167"}
 ```
 
 The dictionary has these keys, when they apply:
@@ -64007,7 +64831,7 @@ angle(A, B, C)
 Attach metadata or style annotations to an expression.
 
 ```epsil
-Annotated(x^2, {"color" -> "blue"})
+Annotated(x^2, {"color": "blue"})
 // ➔ x^2
 ```
 
@@ -64715,7 +65539,7 @@ The `canonical` option of `ce.parse()` and `ce.expr()` takes the same forms.
 
 ### caseFold
 
-`(character | string) -> string`
+`(broadcastable<character | string>) -> string`
 
 - argument 1 — The text to fold. Sample: `"Straße"`.
 
@@ -64829,7 +65653,7 @@ written in this form too.
 
 ### characters
 
-`(character | string) -> list<character>`
+`(broadcastable<character | string>) -> list<character>`
 
 - argument 1 — The text to split; an empty string gives `[]`. Sample: `"héllo"`.
 
@@ -65414,8 +66238,8 @@ MathJSON `FindRoot` · `(equations: any, params: any, options: dictionary?) -> d
 
 - `equations` — An equation, a residual expression read as `= 0`, or a list of either. Sample: `x^2 - 2`.
 - `params` — The list of parameter specs: a symbol, `(a, a0)` with a start value, or `(a, a0, lo, hi)` with bounds. Sample: `[(x, 1)]`.
-- `options` — The options of the search; an unknown key is an error. Sample: `{global -> {x -> [0, 2]}}`.
-  - `global` (`dictionary<list<real>>`) — The parameters (at most two) to search over a range `[lo, hi]` or `[lo, hi, step]` for the lowest sum of squared residuals. Sample: `{x -> [0, 2]}`.
+- `options` — The options of the search; an unknown key is an error. Sample: `{global: {x: [0, 2]}}`.
+  - `global` (`dictionary<list<real>>`) — The parameters (at most two) to search over a range `[lo, hi]` or `[lo, hi, step]` for the lowest sum of squared residuals. Sample: `{x: [0, 2]}`.
 
 FindRoot(equations, params): numerically find parameter values that zero the residuals. `equations` is an equation (`lhs == rhs`), a bare residual expression (read as `= 0`), or a list of either. `params` is a list of specs (a bare symbol, `(a, a0)`, or `(a, a0, lo, hi)` with box constraints), matching `findFit`. Returns a record &#123;parameters, converged, stationary, residualNorm, iterations&#125;.
 
@@ -65427,7 +66251,7 @@ When the residual is above `tolerance`, the residual itself must confirm the Jac
 
 ```epsil
 findRoot(x^2 - 2, [(x, 1)])
-// ➔ {"parameters" -> {"x" -> 1.4142135624638652}, "converged" -> true, "residualNorm" -> 2.567368539985182e-10, "iterations" -> 4, "stationary" -> true}
+// ➔ {"parameters": {"x": 1.4142135624638652}, "converged": true, "residualNorm": 2.567368539985182e-10, "iterations": 4, "stationary": true}
 ```
 
 ### Function
@@ -65605,7 +66429,7 @@ are dropped in LaTeX. Wildcards in LaTeX are `\_` and `\operatorname{\_2}`:
 
 ### graphemeClusters
 
-MathJSON `GraphemeClusters` · `(character | string) -> list<character>`
+MathJSON `GraphemeClusters` · `(broadcastable<character | string>) -> list<character>`
 
 - argument 1 — The text to split; an empty string gives `[]`. Sample: `"héllo"`.
 
@@ -66697,7 +67521,7 @@ scale(5, shift: 1)
 
 `(protocol: string, member: string, arguments: any*) -> unknown`
 
-Invoke a protocol member on a value — the lowering of a QUALIFIED protocol call (`Comparable.compare(x, y)` in Epsil, whose parse, a `MemberCall` on the protocol name, canonicalizes to `apply(field(Comparable, "compare"), x, y)`). The first two operands name the protocol and the member; the rest are the call arguments. Dispatch is dynamic and restricted to the named protocol: the most specific conformance implementation for the runtime type of the first argument is invoked. Several equally specific implementations are `protocol-call-ambiguous`; none is `protocol-implementation-missing`; an argument whose type cannot decide the question leaves the call symbolic.
+Invoke a protocol member on a value — the lowering of a QUALIFIED protocol call (`Comparable.compare(x, y)` or `x.(Comparable.compare)(y)` in Epsil, and `apply(field(Comparable, "compare"), x, y)`, which canonicalize to `ProtocolMember("Comparable", "compare", x, y)`). The first two operands name the protocol and the member; the rest are the call arguments. Dispatch is dynamic and restricted to the named protocol: the most specific conformance implementation for the runtime type of the first argument is invoked. Several equally specific implementations are `protocol-call-ambiguous`; none is `protocol-implementation-missing`; an argument whose type cannot decide the question leaves the call symbolic.
 
 ```epsil
 protocol Negatable { function negated(self: Self) -> Self }
@@ -67000,6 +67824,8 @@ simplify(sqrt(x^2), x > 0)
 Solve(equation, unknown): the list of solutions of an equation for the unknown. The equation may be an `Equal` expression or a bare expression (read as `= 0`), e.g. `solve(x^2 - 1 == 0, x)` or `solve(x^2 - 1, x)`.
 
 The unknown may be omitted: it defaults to the equation's single free variable, or to `x` when there are several and one of them is `x`.
+
+When no unknown can be chosen, Solve stays unevaluated.
 
 If a host function returns an error while reducing a coefficient, Solve stays unevaluated. An empty list means there are no solutions.
 
@@ -67322,9 +68148,9 @@ stringCompare("\u{E000}", "\u{1F600}")
 `(any, format: string?) -> string`
 
 - argument 1 — The value to convert; with no format, an integer or a list of integers is read as Unicode scalar values. Sample: `65`.
-- `format` — The format: `"default"`, `"unicode-scalars"`, `"utf-8"` or `"utf-16"`. Sample: `"utf-8"`.
+- `format` — The format: `"default"`, `"unicode-scalars"`, `"utf-8"` or `"utf-16"`; another name is an `expected-value` error. Sample: `"utf-8"`.
 
-StringFrom(value, format?): create a string from `value`. With no format, a number or a list of numbers is read as Unicode scalar values (`stringFrom(65)` is `"A"`), and any other value is printed (`stringFrom(True)` is `"True"`). The formats are `"default"` (print the value), `"unicode-scalars"`, `"utf-8"` and `"utf-16"`.
+StringFrom(value, format?): create a string from `value`. With no format, a number or a list of numbers is read as Unicode scalar values (`stringFrom(65)` is `"A"`), and any other value is printed (`stringFrom(True)` is `"True"`). The formats are `"default"` (print the value), `"unicode-scalars"`, `"utf-8"` and `"utf-16"`; another format name is an `expected-value` error.
 
 ```epsil
 stringFrom(65)
@@ -67826,7 +68652,7 @@ replaceAll(x^2 + x, to(x, 3))
 
 ### toLowerCase
 
-MathJSON `ToLowerCase` · `(character | string) -> string`
+MathJSON `ToLowerCase` · `(broadcastable<character | string>) -> string`
 
 - argument 1 — The string to convert. Sample: `"Hello World"`.
 
@@ -67839,7 +68665,7 @@ toLowerCase("Hello World")
 
 ### toUpperCase
 
-`(character | string) -> string`
+`(broadcastable<character | string>) -> string`
 
 - argument 1 — The string to convert. Sample: `"straße"`.
 
@@ -67906,7 +68732,7 @@ triangle(A, B, C)
 
 ### trim
 
-`(character | string, chars: (character | collection<character | string> | string)?) -> string`
+`(broadcastable<character | string>, chars: (character | collection<character | string> | string)?) -> string`
 
 - argument 1 — The string to trim. Sample: `"  hi  "`.
 - `chars` — The characters to remove at both ends, as a character, a string or a collection of them; by default, whitespace. Sample: `"-"`.
@@ -67964,7 +68790,7 @@ To remove a literal prefix or suffix, test it with
 
 ### trimEnd
 
-MathJSON `TrimEnd` · `(character | string, chars: (character | collection<character | string> | string)?) -> string`
+MathJSON `TrimEnd` · `(broadcastable<character | string>, chars: (character | collection<character | string> | string)?) -> string`
 
 - argument 1 — The string to trim. Sample: `"  hi  "`.
 - `chars` — The characters to remove at the end, as a character, a string or a collection of them; by default, whitespace. Sample: `"-"`.
@@ -67980,7 +68806,7 @@ trimEnd("hi!!", "!")
 
 ### trimStart
 
-MathJSON `TrimStart` · `(character | string, chars: (character | collection<character | string> | string)?) -> string`
+MathJSON `TrimStart` · `(broadcastable<character | string>, chars: (character | collection<character | string> | string)?) -> string`
 
 - argument 1 — The string to trim. Sample: `"  hi  "`.
 - `chars` — The characters to remove at the start, as a character, a string or a collection of them; by default, whitespace. Sample: `"-"`.
@@ -68094,7 +68920,7 @@ Prevent an expression from being evaluated
 
 ### unicodeScalars
 
-`(character | string) -> list<integer>`
+`(broadcastable<character | string>) -> list<integer>`
 
 - argument 1 — The string to decompose. Sample: `"A😀"`.
 
@@ -68139,7 +68965,7 @@ See also [`utf8`](#utf8), [`utf16`](#utf16) and
 
 ### utf16
 
-`(character | string) -> list<integer>`
+`(broadcastable<character | string>) -> list<integer>`
 
 - argument 1 — The string to encode. Sample: `"A😀"`.
 
@@ -68177,7 +69003,7 @@ See also [`utf8`](#utf8), [`unicodeScalars`](#unicodescalars) and
 
 ### utf8
 
-`(character | string) -> list<integer>`
+`(broadcastable<character | string>) -> list<integer>`
 
 - argument 1 — The string to encode. Sample: `"A€"`.
 
@@ -69577,12 +70403,12 @@ Source: https://epsil.dev/reference/logic/
 A proposition can name a condition on data or stand for a truth value.
 The question you ask determines how to test it.
 
-**Does this value pass?** Combine comparisons with `&&` for “and”, `||`
-for “or” and a prefix `!` for “not”.
+**Does this value pass?** Combine comparisons with `and` and `or`.
+Use `not` to negate a condition.
 
 ```epsil
 let n = 7
-n > 0 && n < 10
+n > 0 and n < 10
 // ➔ true
 ```
 
@@ -69601,7 +70427,7 @@ to test every assignment. The formula below holds only when `p` is true
 and `q` is false.
 
 ```epsil
-[isSatisfiable(p && !q), isTautology(p && !q)]
+[isSatisfiable(p and not q), isTautology(p and not q)]
 // ➔ [true,false]
 ```
 
@@ -70132,19 +70958,19 @@ implies(False, x)
 
 `(boolean) -> boolean`
 
-- argument 1 — The boolean expression; with more than 20 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `p && !q`.
+- argument 1 — The boolean expression; with more than 20 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `p and not q`.
 
 Return `True` when some assignment of truth values to the variables of a boolean expression makes it true, `False` otherwise.
 
 The search tries every assignment: O(2^n) for n variables, at most 20 variables.
 
 ```epsil
-isSatisfiable(And(p, Not(p)))
+isSatisfiable(p and not p)
 // ➔ false
 ```
 
 ```epsil
-isSatisfiable(And(p, Or(q, Not(p))))
+isSatisfiable(p and (q or not p))
 // ➔ true
 ```
 
@@ -70181,19 +71007,19 @@ A contradiction is not satisfiable; a tautology is.
 
 `(boolean) -> boolean`
 
-- argument 1 — The boolean expression; with more than 20 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `p || !p`.
+- argument 1 — The boolean expression; with more than 20 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `p or not p`.
 
 Return `True` when a boolean expression is true for every assignment of truth values to its variables, `False` otherwise.
 
 The search tries every assignment: O(2^n) for n variables, at most 20 variables.
 
 ```epsil
-isTautology(Or(p, Not(p)))
+isTautology(p or not p)
 // ➔ true
 ```
 
 ```epsil
-isTautology(Or(p, q))
+isTautology(p or q)
 // ➔ false
 ```
 
@@ -70232,9 +71058,9 @@ MathJSON `IsTrue` · `(any) -> boolean`
 
 Return True if the argument evaluates to True, and False otherwise.
 
-A test that is neither True nor False, such as `x == 0` for an `x` with no value, gives False, so `filter(xs, t => Not(isTrue(t == 0)))` keeps every element that is not known to be 0.
+A test that is neither True nor False, such as `x == 0` for an `x` with no value, gives False, so `filter(xs, t => not isTrue(t == 0))` keeps every element that is not known to be 0.
 
-For "not known to be false", write `Not(isTrue(Not(p)))`.
+For "not known to be false", write `not isTrue(not p)`.
 
 ```epsil
 isTrue(1 + 1 == 2)
@@ -70270,14 +71096,14 @@ kroneckerDelta(2, 3)
 
 `(boolean) -> boolean`
 
-- argument 1 — The boolean expression to minimize; with more than 12 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `(a || b) && (a || !b)`.
+- argument 1 — The boolean expression to minimize; with more than 12 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `(a or b) and (a or not b)`.
 
 Return a minimal conjunctive normal form (CNF) of a boolean expression: an AND of ORs of its prime implicates with the fewest clauses (for a large expression, the search for the fewest can stop at a budget and give a few more).
 
 Uses the Quine-McCluskey algorithm, at most 12 variables.
 
 ```epsil
-minimalCNF(And(Or(a, b), Or(a, Not(b))))
+minimalCNF((a or b) and (a or not b))
 // ➔ a
 ```
 
@@ -70308,15 +71134,15 @@ minimalCNF(xor(A, B))
 
 `(boolean) -> boolean`
 
-- argument 1 — The boolean expression to minimize; with more than 12 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `(a && b) || (a && !b) || (!a && b)`.
+- argument 1 — The boolean expression to minimize; with more than 12 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `(a and b) or (a and not b) or (not a and b)`.
 
 Return a minimal disjunctive normal form (DNF) of a boolean expression: an OR of ANDs of its prime implicants with the fewest terms (for a large expression, the search for the fewest can stop at a budget and give a few more).
 
 Uses the Quine-McCluskey algorithm, at most 12 variables.
 
 ```epsil
-minimalDNF(Or(And(a, b), And(a, Not(b)), And(Not(a), b)))
-// ➔ b || a
+minimalDNF((a and b) or (a and not b) or (not a and b))
+// ➔ b or a
 ```
 
 `minimalDNF` finds the prime implicants of the expression and selects a
@@ -70492,15 +71318,15 @@ declares.
 
 `(boolean) -> list`
 
-- argument 1 — The boolean expression; with more than 12 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `(a && b) || (a && !b)`.
+- argument 1 — The boolean expression; with more than 12 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `(a and b) or (a and not b)`.
 
 Return the list of the prime implicants of a boolean expression: the minimal conjunctions of literals that imply it.
 
 Uses the Quine-McCluskey algorithm, at most 12 variables.
 
 ```epsil
-primeImplicants(Or(And(a, b), And(Not(a), c), And(b, c)))
-// ➔ [!a && c,b && c,a && b]
+primeImplicants((a and b) or (not a and c) or (b and c))
+// ➔ [not a and c,b and c,a and b]
 ```
 
 #### Prime implicants and minimal normal forms
@@ -70546,15 +71372,15 @@ primeImplicants(A && !A)
 
 `(boolean) -> list`
 
-- argument 1 — The boolean expression; with more than 12 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `a && b`.
+- argument 1 — The boolean expression; with more than 12 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `a and b`.
 
 Return the list of the prime implicates of a boolean expression: the minimal disjunctions of literals that it implies.
 
 Uses the Quine-McCluskey algorithm, at most 12 variables.
 
 ```epsil
-primeImplicates(And(Or(a, b), Or(Not(a), c)))
-// ➔ [a || b,b || c,!a || c]
+primeImplicates((a or b) and (not a or c))
+// ➔ [a or b,b or c,not a or c]
 ```
 
 A **prime implicate** of an expression is a disjunction of literals that
@@ -70587,18 +71413,18 @@ primeImplicates(xor(A, B))
 
 `(boolean) -> boolean`
 
-- argument 1 — The boolean expression to convert. Sample: `(a && b) || c`.
+- argument 1 — The boolean expression to convert. Sample: `(a and b) or c`.
 
 Convert a boolean expression to conjunctive normal form (CNF), an AND of ORs.
 
 ```epsil
-toCNF(Or(And(a, b), c))
-// ➔ (a || c) && (b || c)
+toCNF((a and b) or c)
+// ➔ (a or c) and (b or c)
 ```
 
 ```epsil
 toCNF(implies(p, q))
-// ➔ !p || q
+// ➔ not p or q
 ```
 
 #### Normal forms
@@ -70648,13 +71474,13 @@ The result is not always the shortest CNF: see
 
 `(boolean) -> boolean`
 
-- argument 1 — The boolean expression to convert. Sample: `(a || b) && c`.
+- argument 1 — The boolean expression to convert. Sample: `(a or b) and c`.
 
 Convert a boolean expression to disjunctive normal form (DNF), an OR of ANDs.
 
 ```epsil
-toDNF(And(Or(a, b), c))
-// ➔ a && c || b && c
+toDNF((a or b) and c)
+// ➔ a and c or b and c
 ```
 
 `toDNF` applies:
@@ -70699,7 +71525,7 @@ The boolean truth value true.
 
 `(boolean) -> list`
 
-- argument 1 — The boolean expression; with more than 10 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `p && q`.
+- argument 1 — The boolean expression; with more than 10 variables, or with an operand that is not a symbol or a connective (a comparison such as `x > 0`), the result stays unevaluated. Sample: `p and q`.
 
 Return the truth table of a boolean expression, as a list of rows.
 
@@ -70708,7 +71534,7 @@ The first row holds the names of the variables and `"Result"`; each other row ho
 O(2^n) rows for n variables, at most 10 variables.
 
 ```epsil
-truthTable(And(p, q))
+truthTable(p and q)
 // ➔ [["p","q","Result"],[false,false,false],[false,true,false],[true,false,false],[true,true,true]]
 ```
 
@@ -70779,7 +71605,7 @@ element types.
 | list         | `[1, 2, 3]`            | Elements in order, read by index. Duplicates are allowed.  |
 | set          | `set(1, 2, 3)`         | Unique elements, not in order.                              |
 | tuple        | `(1, "a")`             | A fixed number of elements, each with its own type.         |
-| dictionary   | `{"a" -> 1, "b" -> 2}` | Key-value pairs. The keys are strings.                      |
+| dictionary   | `{"a": 1, "b": 2}` | Key-value pairs. The keys are strings.                      |
 | range        | `1..10`                | Numbers from a start to an end, with an optional step.      |
 | string       | `"hello"`              | The characters of the text, in order.                       |
 
@@ -70841,7 +71667,7 @@ finite collection: `-1` is the last element, `-2` the element before it.
 ```
 
 ```epsil
-{a -> 1, b -> 2}["b"]
+{a: 1, b: 2}["b"]
 // ➔ 2
 ```
 
@@ -70982,8 +71808,8 @@ with a fixed set of known keys has a record type, such as
 such as `vector<integer^3>`.
 
 ```epsil
-(type([1, 2, 3]), type(set(1, 2)), type((1, "a")), type({x -> 1}))
-// ➔ (TypeFrom("vector<integer^3>"), TypeFrom("set<integer>"), TypeFrom("tuple<integer, string>"), TypeFrom("record{x: integer}"))
+(type([1, 2, 3]), type(set(1, 2)), type((1, "a")), type({x: 1}))
+// ➔ (TypeFrom("vector<integer^3>"), TypeFrom("set<integer>"), TypeFrom("tuple<integer, string>"), TypeFrom("record\{x: integer\}"))
 ```
 
 When the elements have different types, the element type is their union:
@@ -71979,8 +72805,8 @@ deleteAt([1, 2, 3, 4], 2)
 ```
 
 ```epsil
-deleteAt({a -> 1, b -> "x"}, "b")
-// ➔ {"a" -> 1}
+deleteAt({a: 1, b: "x"}, "b")
+// ➔ {"a": 1}
 ```
 
 The collection is not changed. An index out of range, or a symbol, leaves
@@ -72022,10 +72848,10 @@ type(deleteAt({a -> 1, b -> "x"}, "b"))
 
 `(tuple<string, unknown>*) -> dictionary`
 
-A collection of key -&gt; value entries with string keys (`{x -> 1, y -> 2}` in Epsil).
+A collection of entries with string keys (`{x: 1, y: 2}` in Epsil).
 
 ```epsil
-{"a" -> 1, "b" -> 2}["b"]
+{"a": 1, "b": 2}["b"]
 // ➔ 2
 ```
 
@@ -72039,7 +72865,7 @@ Create a dictionary from the elements of a collection of (key, value) pairs.
 
 ```epsil
 dictionaryFrom([("a", 1), ("b", 2)])
-// ➔ {"a" -> 1, "b" -> 2}
+// ➔ {"a": 1, "b": 2}
 ```
 
 The collection must be a finite collection of `(key, value)` pairs, each key
@@ -72360,7 +73186,7 @@ The set of all real numbers, including infinities.
 
 `(value: any, field: string) -> unknown`
 
-- `value` — The record, the dictionary, or the value of a nominal type with named fields. Sample: `{x -> 1, y -> 2}`.
+- `value` — The record, the dictionary, or the value of a nominal type with named fields. Sample: `{x: 1, y: 2}`.
 - `field` — The name of the field. Sample: `"y"`.
 
 Return the named field of a value: `p.x` in Epsil.
@@ -72374,7 +73200,7 @@ A field name that is not in a record/named-tuple definition is a static defect (
 Record types are closed: on an operand of a record type, a field name that the type does not list is refused when the expression is boxed (`unknown-field`). An optional field (`b: string?`) that the value leaves out reads as the absent value of its type: `missing`, or `NaN` for a numeric field.
 
 ```epsil
-{x -> 1, y -> 2}.y
+{x: 1, y: 2}.y
 // ➔ 2
 ```
 
@@ -72512,7 +73338,9 @@ Coalesce(find([5, 2, 10, 18], _ > 100), 0)
 - `xs` — The list or string. Sample: `[7, 8, 9]`.
 - `default` — The result for an empty collection; without it, an empty collection gives the absent value of its elements, `NaN` for numbers and `Missing` otherwise. Sample: `0`.
 
-The first element of a collection.
+The first element of an indexed collection or tuple.
+
+The call stays unevaluated while the source could still resolve to an indexed collection or tuple.
 
 ```epsil
 first([7, 8, 9])
@@ -72635,7 +73463,7 @@ Partition the collection into a dictionary of lists based on the key returned by
 
 ```epsil
 groupBy(["apple", "fig", "pear", "kiwi"], length)
-// ➔ {"3" -> ["fig"], "4" -> ["pear","kiwi"], "5" -> ["apple"]}
+// ➔ {"3": ["fig"], "4": ["pear","kiwi"], "5": ["apple"]}
 ```
 
 The keys of a dictionary are strings, so the key that the function returns
@@ -73046,19 +73874,19 @@ A key/value pair
 
 ```epsil
 Dictionary(KeyValuePair("a", 1), KeyValuePair("b", 2))
-// ➔ {"a" -> 1, "b" -> 2}
+// ➔ {"a": 1, "b": 2}
 ```
 
 ### keys
 
 `(dictionary<any>) -> list<string>`
 
-- argument 1 — The dictionary whose keys are listed. Sample: `{"a" -> 1, "b" -> 2}`.
+- argument 1 — The dictionary whose keys are listed. Sample: `{"a": 1, "b": 2}`.
 
 Return a list of the keys of a dictionary.
 
 ```epsil
-keys({"a" -> 1, "b" -> 2})
+keys({"a": 1, "b": 2})
 // ➔ ["a","b"]
 ```
 
@@ -73088,7 +73916,9 @@ keys({"b" -> 1, "a" -> 2})
 - `xs` — The collection or string. Sample: `[7, 8, 9]`.
 - `default` — The value returned when the collection is empty; without it, an empty collection gives the absent value of its elements, `NaN` for numbers and `Missing` otherwise. Sample: `0`.
 
-The last element of a collection.
+The last element of an indexed collection or tuple.
+
+The call stays unevaluated while the source could still resolve to an indexed collection or tuple.
 
 ```epsil
 last([7, 8, 9])
@@ -73713,7 +74543,7 @@ The set of all non-positive real numbers.
 Test whether a value is not an element of a collection.
 
 ```epsil
-4 !in set(1, 2, 3)
+4 not in set(1, 2, 3)
 // ➔ true
 ```
 
@@ -74528,8 +75358,8 @@ replaceAt([[1, 2], [3, 4]], 2, 1, 9)
 ```
 
 ```epsil
-replaceAt({a -> 1}, "b", 2)
-// ➔ {"a" -> 1, "b" -> 2}
+replaceAt({a: 1}, "b", 2)
+// ➔ {"a": 1, "b": 2}
 ```
 
 The collection is not changed. An index out of range, or a symbol, at any
@@ -74904,7 +75734,9 @@ scan([1, 2, 3, 4], (a, b) => a + b, 100)
 
 - `xs` — The collection; one with fewer than two elements gives `Missing`, or `NaN` when its elements are numbers. Sample: `[7, 8, 9]`.
 
-The second element of a collection.
+The second element of an indexed collection or tuple.
+
+The call stays unevaluated while the source could still resolve to an indexed collection or tuple.
 
 ```epsil
 second([7, 8, 9])
@@ -75574,7 +76406,9 @@ tally([5, 2, 10, 18, 5, 2, 5])
 
 - `xs` — The collection; one with fewer than three elements gives `Missing`, or `NaN` when its elements are numbers. Sample: `[7, 8, 9]`.
 
-The third element of a collection.
+The third element of an indexed collection or tuple.
+
+The call stays unevaluated while the source could still resolve to an indexed collection or tuple.
 
 ```epsil
 third([7, 8, 9])
@@ -75710,12 +76544,12 @@ unique("abcab")
 
 `(dictionary<any>) -> list`
 
-- argument 1 — The dictionary whose values are listed, in the order of its entries. Sample: `{"a" -> 1, "b" -> 2}`.
+- argument 1 — The dictionary whose values are listed, in the order of its entries. Sample: `{"a": 1, "b": 2}`.
 
 Return a list of the values of a dictionary.
 
 ```epsil
-values({"a" -> 1, "b" -> 2})
+values({"a": 1, "b": 2})
 // ➔ [1,2]
 ```
 
@@ -75862,7 +76696,7 @@ its space.
 
 ```epsil
 let c = rgb(1, 0, 0)
-(c.update({g -> 0.5}), c.update({alpha -> 0.5}), c.update({l -> 0.8}).hex)
+(c.update({g: 0.5}), c.update({alpha: 0.5}), c.update({l: 0.8}).hex)
 // ➔ (Rgb(1, 0.5, 0), Rgb(1, 0, 0, 0.5), "#ff9989")
 ```
 
@@ -75898,7 +76732,7 @@ look almost alike.
 are also the library functions `colorMatches(c, d, tolerance)` and
 `colorUpdate(c, {…})`. They work on a color also when your program declares
 a protocol function named `matches` or `update` for its own types: in a
-function whose parameter has no type, `c => c.update({alpha -> 0.5})` reaches
+function whose parameter has no type, `c => c.update({alpha: 0.5})` reaches
 the member of a color for a color, and the protocol function for a value of
 one of your types.
 
@@ -76456,17 +77290,17 @@ colorToString(oklch(0.7, 0.15, 30), "oklch")
 MathJSON `ColorUpdate` · `(color: color, channels: dictionary) -> color`
 
 - `color` — The color to copy. Sample: `rgb(1, 0, 0)`.
-- `channels` — The channels to replace and their values: `{l -> 0.8}`, `{r -> 0, b -> 1}`, `{alpha -> 0.5}`. Sample: `{l -> 0.8}`.
+- `channels` — The channels to replace and their values: `{l: 0.8}`, `{r: 0, b: 1}`, `{alpha: 0.5}`. Sample: `{l: 0.8}`.
 
 A copy of a color with some channels replaced. The keys of the dictionary are of one model: `r`, `g`, `b` (sRGB, the result is an Rgb color) or `l`, `c`, `h` (OKLCh, the result is an Oklch color); `alpha` goes with either, or alone, and then the result is in the color space of the color. Keys of the two models together are an `expected-value` error, a key that is not a channel is an `unknown-field` error, and a value that is not a number is an `incompatible-type` error
 
 ```epsil
-colorUpdate(rgb(1, 0, 0), {l -> 0.8})
+colorUpdate(rgb(1, 0, 0), {l: 0.8})
 // ➔ Oklch(0.8, 0.25768330773615683, 29.2338851923426)
 ```
 
 ```epsil
-colorUpdate(rgb(1, 0, 0), {alpha -> 0.5})
+colorUpdate(rgb(1, 0, 0), {alpha: 0.5})
 // ➔ Rgb(1, 0, 0, 0.5)
 ```
 
@@ -76971,7 +77805,7 @@ The record holds `match`, `range`, `groups` and `names`; the result is `nothing`
 
 ```epsil
 stringMatch("abc123def", regExp("[0-9]+"))
-// ➔ {"match" -> "123", "range" -> Range(4, 6), "groups" -> [], "names" -> {->}}
+// ➔ {"match": "123", "range": Range(4, 6), "groups": [], "names": {}}
 ```
 
 | Field | Value |
@@ -77040,7 +77874,7 @@ Each record has the same shape as `stringMatch`.
 
 ```epsil
 stringMatchAll("a1b22c333", regExp("[0-9]+"))
-// ➔ [{"match" -> "1", "range" -> Range(2, 2), "groups" -> [], "names" -> {->}},{"match" -> "22", "range" -> Range(4, 5), "groups" -> [], "names" -> {->}},{"match" -> "333", "range" -> Range(7, 9), "groups" -> [], "names" -> {->}}]
+// ➔ [{"match": "1", "range": Range(2, 2), "groups": [], "names": {}},{"match": "22", "range": Range(4, 5), "groups": [], "names": {}},{"match": "333", "range": Range(7, 9), "groups": [], "names": {}}]
 ```
 
 ```epsil
@@ -79927,7 +80761,7 @@ N(machineEpsilon)
 
 - arguments 1, … — A number, or a collection or an interval whose elements are compared; with no argument the result is NaN. Sample: `3`.
 
-Maximum of two or more numbers.
+Maximum of the supplied values, or NaN when there are none.
 
 ```epsil
 [max(3, 7, 2), max([3, 7, 2])]
@@ -79994,11 +80828,11 @@ N(measurement(5, 0.2) * measurement(3, 0.4))
 
 ### min
 
-`(value+) -> number`
+`(value*) -> number`
 
-- arguments 1, … — A number, or a collection or an interval whose elements are compared. Sample: `3`.
+- arguments 1, … — A number, or a collection or an interval whose elements are compared; with no argument the result is NaN. Sample: `3`.
 
-Minimum of two or more numbers.
+Minimum of the supplied values, or NaN when there are none.
 
 ```epsil
 [min(3, 7, 2), min([3, 7, 2])]
@@ -80225,7 +81059,7 @@ MathJSON `PolyGamma` · `(order: broadcastable<integer>, broadcastable<complex |
 - `order` — The order m of the derivative, 0 for the digamma function; a call with one argument is the digamma of that argument. Sample: `1`.
 - argument 2 — The argument; the function has poles at 0 and at the negative integers. Sample: `2`.
 
-Polygamma function, the n-th derivative of the digamma function
+The n-th derivative of the digamma function for n ≥ 0. Order −1 gives LogGamma. Orders −2 through −5 integrate LogGamma repeatedly from zero on the positive real axis.
 
 ```epsil
 N(polyGamma(2, 1))
@@ -83146,6 +83980,10 @@ functions and their compositions. Some of the patterns:
 - **Powers of sine and cosine.** `c sin(u)^m cos(u)^n`, with a linear `u` and
   integers `m` and `n`, by the odd-power substitution, or by the reduction
   formulas when both powers are even.
+- **An even power of x times a root of `c + d x²`.** `x^m (c + d x²)^(n+1/2)`,
+  with an even `m ≥ 0` and an integer `n ≥ 0`, by a reduction that ends at
+  `arcsin`, `arsinh` or `ln(sqrt(d) x + sqrt(c + d x²))`:
+  $\int x^2\sqrt{1-x^2} \, dx = \frac{x^3}{4}\sqrt{1-x^2} - \frac{x}{8}\sqrt{1-x^2} + \frac{1}{8}\arcsin x$.
 
 ```epsil
 [integrate(1/(x * ln(x)), x), integrate(3/(x * ln(x)), x)]
@@ -84338,7 +85176,7 @@ In LaTeX: `\operatorname{Factor}(x^2-2, x, \sqrt{2})`.
 
 - `polynomials` — The generators of the ideal. Sample: `[x^2 + y^2 - 1, x - y]`.
 - `variables` — The variables of the polynomials, from the largest to the smallest in the monomial order; any other symbol makes the expression stay unevaluated. Sample: `[x, y]`.
-- `options` — A dictionary with the keys `order`, the monomial order `"grevlex"` (graded reverse lexicographic, the default) or `"lex"` (lexicographic), and `modulus`, `0` for the rationals (the default) or a prime `p` for the integers modulo `p`. Sample: `{order -> "lex"}`.
+- `options` — A dictionary with the keys `order`, the monomial order `"grevlex"` (graded reverse lexicographic, the default) or `"lex"` (lexicographic), and `modulus`, `0` for the rationals (the default) or a prime `p` for the integers modulo `p`. Sample: `{order: "lex"}`.
 
 Return the reduced Gröbner basis of the ideal generated by a list of polynomials, as a list of polynomials sorted by decreasing leading monomial.
 
@@ -84354,12 +85192,12 @@ groebnerBasis([x^2 + y^2 - 1, x - y], [x, y])
 ```
 
 ```epsil
-groebnerBasis([x^2 + y + z - 1, x + y^2 + z - 1, x + y + z^2 - 1], [x, y, z], {order -> "lex"})
+groebnerBasis([x^2 + y + z - 1, x + y^2 + z - 1, x + y + z^2 - 1], [x, y, z], {order: "lex"})
 // ➔ [z^2 + x + y - 1,y^2 - z^2 - y + z,z^4 + 2y * z^2 - z^2,z^6 - 4z^4 + 4z^3 - z^2]
 ```
 
 ```epsil
-groebnerBasis([x^2 + 1, x*y - 1], [x, y], {modulus -> 5})
+groebnerBasis([x^2 + 1, x*y - 1], [x, y], {modulus: 5})
 // ➔ [y^2 + 1,x + y]
 ```
 
@@ -84546,7 +85384,7 @@ piecewiseExpand(max(x, y))
 
 ```epsil
 piecewiseExpand(heaviside(x) + max(x, 1))
-// ➔ Which(0 <= x - 1 && x < 0, x, 0 <= x - 1 && 0 < x, x + 1, 0 <= x - 1, x + 1/2, x < 0, 1, 0 < x, 2, true, 3/2)
+// ➔ Which(0 <= x - 1 and x < 0, x, 0 <= x - 1 and 0 < x, x + 1, 0 <= x - 1, x + 1/2, x < 0, 1, 0 < x, 2, true, 3/2)
 ```
 
 ### polynomial
@@ -85550,7 +86388,7 @@ category.
 
 ### algebraicNumberNorm
 
-`(number) -> number`
+`(broadcastable<number>) -> number`
 
 - argument 1 — The algebraic number, a polynomial in one generator (a radical of a rational, `i`, the golden ratio or a `PolynomialRoot`); another value stays unevaluated. Sample: `1 + sqrt(2)`.
 
@@ -85585,7 +86423,7 @@ N(algebraicNumberNorm(1/2 + root(2, 3)))
 
 ### algebraicNumberTrace
 
-`(number) -> number`
+`(broadcastable<number>) -> number`
 
 - argument 1 — The algebraic number, a polynomial in one generator (a radical of a rational, `i`, the golden ratio or a `PolynomialRoot`); another value stays unevaluated. Sample: `1 + sqrt(2)`.
 
@@ -87390,7 +88228,7 @@ See also: [Prime number](https://en.wikipedia.org/wiki/Prime_number).
 
 ### numberFieldDiscriminant
 
-`(number) -> integer`
+`(broadcastable<number>) -> integer`
 
 - argument 1 — The algebraic number that generates the field, a polynomial in one generator (a radical of a rational, `i`, the golden ratio or a `PolynomialRoot`); another value stays unevaluated. Sample: `sqrt(2)`.
 
@@ -87426,7 +88264,7 @@ numberFieldDiscriminant(polynomialRoot(x^4 - 2, x, 1)^2)
 
 ### numberFieldIntegralBasis
 
-`(number) -> list<number>`
+`(broadcastable<number>) -> list<number>`
 
 - argument 1 — The algebraic number that generates the field, a polynomial in one generator (a radical of a rational, `i`, the golden ratio or a `PolynomialRoot`); another value stays unevaluated. Sample: `sqrt(2)`.
 
@@ -87455,7 +88293,7 @@ numberFieldIntegralBasis(root(19, 3))
 
 ### numberFieldSignature
 
-`(number) -> list<integer>`
+`(broadcastable<number>) -> list<integer>`
 
 - argument 1 — The algebraic number that generates the field, a polynomial in one generator (a radical of a rational, `i`, the golden ratio or a `PolynomialRoot`); another value stays unevaluated. Sample: `sqrt(2)`.
 
@@ -88298,7 +89136,7 @@ Source: https://epsil.dev/reference/special-functions/
 
 # Special functions
 
-The 26 definitions of the special functions library, each with its Epsil spelling, its MathJSON name, its signature and its full description.
+The 27 definitions of the special functions library, each with its Epsil spelling, its MathJSON name, its signature and its full description.
 
 ## Infinite and NaN arguments
 
@@ -88835,6 +89673,27 @@ N(ellipticPi(1/2, pi/4, 1/2))
 // ➔ 0.919022739165696990399
 ```
 
+### expIntegralE
+
+MathJSON `ExpIntegralE` · `(n: broadcastable<complex | infinity>, z: broadcastable<complex | infinity>) -> number`
+
+- `n` — The order. Sample: `2`.
+- `z` — The argument. Sample: `1`.
+
+Generalized exponential integral Eₙ(z) = ∫₁^∞ exp(−zt) t^(−n) dt for positive real z.
+
+Numeric evaluation supports real orders at positive real arguments and integer orders on the upper edge of the negative real cut.
+
+```epsil
+expIntegralE(3, 0)
+// ➔ 1/2
+```
+
+```epsil
+N(expIntegralE(2, 1))
+// ➔ 0.148495506775922047918
+```
+
 ### expIntegralEi
 
 MathJSON `ExpIntegralEi` · `(broadcastable<complex | infinity>) -> number`
@@ -89030,7 +89889,7 @@ MathJSON `HypergeometricPFQ` · `(upper: list<complex>, lower: list<complex>, z:
 
 Generalized hypergeometric function with two parameter lists.
 
-Numeric evaluation sums the real series for positive lower parameters.
+The series accepts a real or complex argument, real upper parameters and positive real lower parameters.
 
 With one more upper than lower parameter, a nonterminating series requires |z| &lt; 1. Slower series can stay symbolic.
 
@@ -90608,7 +91467,7 @@ elements and `Range` elements.
 `(data: matrix | vector, options: dictionary?) -> list`
 
 - `data` — The data: a list of real or complex numbers, or a matrix of them (a list of rows of one length). Sample: `[1.0, 2, 3, 4]`.
-- `options` — Optional: a dictionary `{parameters -> (a, b)}`, the convention of Mathematica's `FourierParameters`. The default `(0, 1)` scales by `1/√n` with the kernel `e^(+2πi…)`; `(1, -1)` is the signal-processing convention of NumPy (no scale on the forward transform, `e^(−2πi…)`); `(-1, 1)` is the data-analysis convention. `a` is a real number and `b` is 1 or -1. Sample: `{parameters -> (1, -1)}`.
+- `options` — Optional: a dictionary `{parameters: (a, b)}`, the convention of Mathematica's `FourierParameters`. The default `(0, 1)` scales by `1/√n` with the kernel `e^(+2πi…)`; `(1, -1)` is the signal-processing convention of NumPy (no scale on the forward transform, `e^(−2πi…)`); `(-1, 1)` is the data-analysis convention. `a` is a real number and `b` is 1 or -1. Sample: `{parameters: (1, -1)}`.
 
 The discrete Fourier transform of a list of numbers, or the 2D transform (of the rows, then of the columns) of a matrix. With the default convention, `v_s = (1/√n) Σ_r u_r e^(2πi (r−1)(s−1)/n)`, as in Mathematica. Computed in machine precision by an FFT, in O(n log n) for every length; a list of exact numbers stays unevaluated unless approximated with `N`.
 
@@ -90618,7 +91477,7 @@ fourier([1.0, 2, 3, 4])
 ```
 
 ```epsil
-fourier([1.0, 2, 3, 4], {parameters -> (1, -1)})
+fourier([1.0, 2, 3, 4], {parameters: (1, -1)})
 // ➔ [10,(-2 + 2i),-2,(-2 - 2i)]
 ```
 
@@ -90875,7 +91734,7 @@ the inverse, and for a list of ranges, the reciprocal of each element.
 `(data: matrix | vector, options: dictionary?) -> list`
 
 - `data` — The data: a list of real or complex numbers, or a matrix of them (a list of rows of one length). Sample: `[5.0, -1 - i, -1, -1 + i]`.
-- `options` — Optional: a dictionary `{parameters -> (a, b)}`, the convention of Mathematica's `FourierParameters`. The default `(0, 1)` scales by `1/√n` with the kernel `e^(+2πi…)`; `(1, -1)` is the signal-processing convention of NumPy (no scale on the forward transform, `e^(−2πi…)`); `(-1, 1)` is the data-analysis convention. `a` is a real number and `b` is 1 or -1. Sample: `{parameters -> (1, -1)}`.
+- `options` — Optional: a dictionary `{parameters: (a, b)}`, the convention of Mathematica's `FourierParameters`. The default `(0, 1)` scales by `1/√n` with the kernel `e^(+2πi…)`; `(1, -1)` is the signal-processing convention of NumPy (no scale on the forward transform, `e^(−2πi…)`); `(-1, 1)` is the data-analysis convention. `a` is a real number and `b` is 1 or -1. Sample: `{parameters: (1, -1)}`.
 
 The inverse discrete Fourier transform of a list of numbers, or the 2D inverse transform of a matrix. With the default convention, `v_r = (1/√n) Σ_s u_s e^(−2πi (r−1)(s−1)/n)`, and `inverseFourier(fourier(v))` is `v`. Computed in machine precision by an FFT; a list of exact numbers stays unevaluated unless approximated with `N`.
 
@@ -92883,19 +93742,19 @@ cdf(fRatioDistribution(2, 3), 1.0)
 - `model` — The model, an expression in the variables and the parameters, or a list of models that share parameters. Sample: `a * x + b`.
 - `params` — The parameters, each a symbol, (a, a0) with the start value a0, or (a, a0, lo, hi) with bounds. Sample: `[a, b]`.
 - `vars` — The variables, a symbol or a list of symbols. Sample: `[x]`.
-- `options` — The options of the fit. Sample: `{global -> {a -> [0, 5]}}`.
-  - `global` (`dictionary<list<real>>`) — The parameters (at most two) searched over a range [lo, hi] or [lo, hi, step] for the lowest sum of squared residuals, instead of the local minimum nearest the start. Sample: `{a -> [0, 5]}`.
+- `options` — The options of the fit. Sample: `{global: {a: [0, 5]}}`.
+  - `global` (`dictionary<list<real>>`) — The parameters (at most two) searched over a range [lo, hi] or [lo, hi, step] for the lowest sum of squared residuals, instead of the local minimum nearest the start. Sample: `{a: [0, 5]}`.
 
 Nonlinear least-squares fit of a model to data. FindFit(data, model, params, vars): fit `model` (an expression in `vars` and the parameters) to `data`, a list of (x…, y) tuples or a plain list of y values. Each parameter spec is a bare symbol, (a, a0), or (a, a0, lo, hi) with box constraints. Returns a record &#123;parameters, converged, residualNorm, iterations, standardErrors, covariance, rSquared&#125;. `covariance` is the covariance matrix of the parameters, in the order of `params`: `s² (JᵀJ)⁻¹`, with `J` the Jacobian of the residuals at the returned point, `s² = Σr² / (n − p)`, `n` the number of data rows and `p` the number of free parameters. `standardErrors` has the square root of each diagonal entry, keyed by parameter name as `parameters`. `rSquared` is `1 − Σr² / Σ(y − ȳ)²`, with one mean `ȳ` over every row. A parameter held fixed by its bounds (lo = hi) has a standard error of 0; the linear approximation ignores the bounds of the other parameters, also of one at its bound. The values are computed at the returned point when the fit did not converge. The entries of `standardErrors` and `covariance` are NaN when they are not defined: when n ≤ p, when `J` is numerically rank deficient (for example, with a parameter that the model does not mention), when the fit timed out or has no residual. `rSquared` is NaN when the fit has no residual or every y is the same. `converged` is true at a stationary point of the sum of squared residuals (a minimum of the misfit, which is not zero for noisy data), and at an exact fit: every residual within the engine's tolerance of the terms its own row computes. The joint form takes a list of models and matching datasets sharing parameters. An optional fifth argument is a dictionary of options: `{global: {b: [lo, hi]}}` searches the named parameters (at most two) over the given range for the lowest sum of squared residuals instead of returning the local minimum nearest the start; `iterations` is then the total over every solver run. The search samples each parameter on a grid: a parameter that scales the phase of a periodic function of a variable (`b` in `cos(b x + c)`) gets a point in every basin of the residual, about `π / (span of x)` apart; `{global: {b: [lo, hi, step]}}` sets the step of the grid instead (when the model is linear in the other parameters; otherwise the solver runs from each point of a coarse grid of 24 points, or 6 × 6). A step on the phase `c` of `a cos(b x + c)` keeps it on the grid; without a step the phase is solved by least squares. With more than 300 data rows the grid is scanned on a stratified sample of 300 rows, and the best grid points are then solved again and refined on every row. With a kernel pool on the engine (`ce.workers`), `evaluateAsync()` scans the grid on the workers and gives the record of `evaluate()`; the solver runs stay on the calling thread. The record of `evaluateAsync()` also has `route`: "pool" when the workers scanned the grid, or "calling-thread" with a `reason` ("no-pool", "pool-unusable", "no-global-search", "not-separable", "not-compilable", "pool-declined", "no-points-to-ship", "step-budget", "setup-timeout"). On the calling thread `evaluateAsync()` gives the event loop a turn about every 8 ms, and it keeps the limit of a `withTimeLimit` span that encloses the call.
 
 ```epsil
 findFit([(0, 1), (1, 3), (2, 5)], a * x + b, [a, b], [x])
-// ➔ {"parameters" -> {"a" -> 1.9999999983899441, "b" -> 1.0000000020700244}, "converged" -> true, "residualNorm" -> 2.4123168032968065e-9, "iterations" -> 3, "standardErrors" -> {"a" -> 1.7057655699814258e-9, "b" -> 2.202133881690689e-9}, "covariance" -> [[2.9096361797340587e-18,-2.9096361797340587e-18],[-2.9096361797340587e-18,4.849393632890102e-18]], "rSquared" -> 1}
+// ➔ {"parameters": {"a": 1.9999999983899441, "b": 1.0000000020700244}, "converged": true, "residualNorm": 2.4123168032968065e-9, "iterations": 3, "standardErrors": {"a": 1.7057655699814258e-9, "b": 2.202133881690689e-9}, "covariance": [[2.9096361797340587e-18,-2.9096361797340587e-18],[-2.9096361797340587e-18,4.849393632890102e-18]], "rSquared": 1}
 ```
 
 ```epsil
 findFit([1, 3, 5], a * x + b, [(a, 1), b], [x])
-// ➔ {"parameters" -> {"a" -> 1.9999999999572358, "b" -> -0.9999999999076185}, "converged" -> true, "residualNorm" -> 6.163184317732835e-11, "iterations" -> 4, "standardErrors" -> {"a" -> 4.358029424771468e-11, "b" -> 9.414419552658487e-11}, "covariance" -> [[1.8992420467173935e-21,-3.798484093434787e-21],[-3.798484093434787e-21,8.863129551347842e-21]], "rSquared" -> 1}
+// ➔ {"parameters": {"a": 1.9999999999572358, "b": -0.9999999999076185}, "converged": true, "residualNorm": 6.163184317732835e-11, "iterations": 4, "standardErrors": {"a": 4.358029424771468e-11, "b": 9.414419552658487e-11}, "covariance": [[1.8992420467173935e-21,-3.798484093434787e-21],[-3.798484093434787e-21,8.863129551347842e-21]], "rSquared": 1}
 ```
 
 The **nonlinear least-squares fit** of a model to data. The result is a
@@ -93877,9 +94736,243 @@ unitConvert(36 km/h, "m/s")
 // ➔ 10 m/s
 ```
 
-Use `quantity` for a computed magnitude or a unit whose spelling is a
-keyword. For instance, `quantity(2, "in")` gives two inches. The word
-`in` in `2 in [1, 2]` still tests membership.
+## Unit names and abbreviations
+
+Use `inch` or `inches` after a number. The word `in` in `2 in [1, 2]`
+still tests membership. You can also use an alias as a target unit.
+
+```epsil
+unitConvert(2 feet, inches)
+// ➔ 24 in
+```
+
+```epsil
+unitConvert(60 mph, "km/h")
+// ➔ 96.56064 km/h
+```
+
+```epsil
+unitConvert(1 rpm, "deg/s")
+// ➔ 6 deg/s
+```
+
+| Input spelling | Canonical unit |
+| --- | --- |
+| `inch` or `inches`, `foot` or `feet`, `yard`, `mile` | `in`, `ft`, `yd`, `mi` |
+| `meter`, `metre`, `centimeter`, `centimetre`, `kilometer`, `kilometre` | `m`, `cm`, `km` |
+| `liter`, `litre`, `l`, `ml` | `L` for litres and `mL` for millilitres |
+| `gallon`, `quart`, `pint`, `cups` | `gal`, `qt`, `pt`, `cup` (US volume) |
+| `ounce`, `pound`, `gram`, `kilogram` | `oz`, `lb`, `g`, `kg` |
+| `second`, `minute`, `hour`, `day`, `week` | `s`, `min`, `h`, `d`, `wk` |
+| `degree`, `dollar`, `cents` | `deg`, `USD`, `cent` |
+| `mph`, `rpm` | `mi/h`, `turn/min` |
+
+The English names accept singular and plural forms. Spellings are
+case-sensitive. Write `miles/hour` or `mph` for miles per hour. A power
+on `mph` or `rpm` applies to the entire rate. The formatter preserves
+your spelling and the result uses canonical symbols.
+
+## Temperature differences
+
+Use `degC`, `degF` or `K` for a temperature reading. Use `deltaK` or
+`deltaF` for a change in temperature. The spellings `deltaC`, `deltaT`,
+`Δ°C` and `ΔK` mean `deltaK`. The spelling `Δ°F` means `deltaF`.
+
+Subtracting two readings gives a difference on the first reading's
+scale. Adding or subtracting a difference keeps the reading's unit.
+Only the size of a degree matters for a difference.
+
+```epsil
+68 degF - 10 degC
+// ➔ 18 deltaF
+```
+
+```epsil
+20 degC + 5 deltaF
+// ➔ 205/9 degC
+```
+
+```epsil
+unitConvert(10 deltaC, deltaF)
+// ➔ 18 deltaF
+```
+
+Adding readings on offset scales still gives a sum in kelvin.
+For conversion, `K` can describe a reading or a difference. Use
+`deltaK` to keep a difference explicit. Converting it directly to
+`degC` or `degF` gives an error.
+
+## Information and data rates
+
+One byte (`B`) is eight bits (`bit`). You can also write `byte`,
+`bytes` and `bits`. Case matters. `Mb` means `Mbit`, while `MB`
+means a million bytes. Decimal multiples start at `k` (1000) and
+binary multiples start at `Ki` (1024). Use `MiB` for 1024² bytes.
+
+```epsil
+unitConvert(1 MiB, MB)
+// ➔ 1.048576 MB
+```
+
+```epsil
+unitConvert(100 Mbit/s, "MB/s")
+// ➔ 12.5 MB/s
+```
+
+```epsil
+1 GiB / (128 MiB/s)
+// ➔ 8 s
+```
+
+Information is the ninth exponent of every dimension vector, after
+currency. A data rate therefore has a different dimension from frequency.
+
+```epsil
+unitDimension("MiB/s")
+// ➔ [0,0,-1,0,0,0,0,0,1]
+```
+
+## Radians and daltons
+
+Radians (`rad`) and daltons (`Da`) accept SI prefixes. Case matters.
+For example, `mrad` means milliradians and `Mrad` means megaradians.
+
+```epsil
+unitConvert(1000 mrad, rad)
+// ➔ 1 rad
+```
+
+Trigonometric functions scale prefixed angles to radians. Here the angle
+is exactly π/2 radians.
+
+```epsil
+sin(quantity(500 * pi, mrad))
+// ➔ 1
+```
+
+Use `kDa` for kilodaltons, a unit of mass.
+
+```epsil
+unitConvert(1 kDa, Da)
+// ➔ 1000 Da
+```
+
+## US and imperial volume
+
+Use `flOzUS` for a US fluid ounce. The symbol `oz` measures mass.
+The names `gal` and `gallon` mean the US liquid gallon. Use `galImp`
+for the imperial gallon.
+
+```epsil
+unitConvert(128 flOzUS, gal)
+// ➔ 1 gal
+```
+
+```epsil
+unitConvert(1 galImp, L)
+// ➔ 4.54609 L
+```
+
+## Force and mass
+
+Use `lbf` (pound-force) and `kgf` (kilogram-force) for the weight of one
+pound or one kilogram under standard gravity. Use `lb` and `kg` for mass.
+
+```epsil
+unitConvert(1 lbf, N)
+// ➔ 4.4482216152605 N
+```
+
+```epsil
+unitConvert(1 kgf, N)
+// ➔ 9.80665 N
+```
+
+For pounds-force per square inch, use `inch` in a literal because `in`
+tests membership.
+
+```epsil
+unitConvert(1 lbf/inch^2, psi)
+// ➔ 1 psi
+```
+
+## Energy and electric charge
+
+A watt-hour (`Wh`) measures energy. An ampere-hour (`Ah`) measures electric
+charge. Both take SI prefixes, and case matters. A milliwatt-hour is
+`mWh`, while a megawatt-hour is `MWh`.
+
+```epsil
+unitConvert(1 MWh, "kWh")
+// ➔ 1000 kWh
+```
+
+```epsil
+unitConvert(2500 mAh, Ah)
+// ➔ 2.5 Ah
+```
+
+To compute energy from charge at a constant voltage, multiply by the
+voltage before converting to watt-hours.
+
+```epsil
+unitConvert(2500 mAh * 4 V, Wh)
+// ➔ 10 Wh
+```
+
+## Choosing a conversion target
+
+Omit the second argument of `unitConvert` to use the preferred metric
+unit. The source unit determines the target, so a distance in miles
+always converts to kilometres, even for a symbolic distance.
+
+```epsil
+unitConvert(5 mi)
+// ➔ 8.04672 km
+```
+
+```epsil
+unitConvert(60 mph)
+// ➔ 96.56064 km/h
+```
+
+Give a target to override the default.
+
+```epsil
+unitConvert(5 mi, m)
+// ➔ 8046.72 m
+```
+
+| Source unit | Default target |
+| --- | --- |
+| `in` (inch) | `cm` |
+| `ft`, `yd` | `m` |
+| `mi`, `nmi` | `km` |
+| `kn`, `mi/h` (mph) | `km/h` |
+| `acre` | `ha` |
+| `oz` | `g` |
+| `lb` | `kg` |
+| `gal`, `galImp`, `qt` | `L` |
+| `pt`, `cup`, `flOzUS`, `tbsp`, `tsp` | `mL` |
+| `lbf`, `kgf` | `N` |
+| `psi`, `atm`, `mmHg` | `kPa` |
+| `hp` | `kW` |
+| `cal`, `kcal` | `J`, `kJ` respectively |
+| `degF` | `degC` |
+| `deltaF` | `deltaK` |
+
+In a product, quotient or power, each factor keeps its exponent.
+For example, `ft/s` becomes `m/s` and `ft^2` becomes `m^2`.
+Other registered units keep their spelling, including `km` and `h`.
+Supply a target for currency, compound units containing `degF` or `kn`,
+and ratios whose target factors would cancel completely, such as `ft/yd`.
+An unknown unit has no default.
+
+## Unit arguments
+
+Use `quantity` for a computed magnitude. In a unit argument, a local
+binding takes precedence over an alias. A quoted unit such as `"inches"`
+or a literal such as `2 inches` works even with a variable named `inches`.
 
 A unit is a name such as `m`, `km` or `h`, or a product, quotient or power
 of names. Each unit operand of `quantity`, `unitConvert`, `isCompatibleUnit`
@@ -93917,8 +95010,8 @@ quantity(1, lb)
 // ➔ 1 lb
 ```
 
-The vector of `unitDimension` has eight exponents: the seven SI base
-dimensions, in the order of the table below, and a currency dimension.
+Every `unitDimension` vector has nine exponents. The first seven follow
+the SI base units below. Currency comes eighth and information ninth.
 
 ### SI base units
 
@@ -94049,8 +95142,12 @@ isError(unitConvert(quantity(2, ug), g))
 | `bar`     | Pressure    | 10^5 Pa              |
 | `cal`     | Energy      | 4.184 J              |
 | `kWh`     | Energy      | 3.6e6 J              |
-| `degC`    | Temperature | K - 273.15           |
-| `degF`    | Temperature | (K - 459.67) x 5/9   |
+| `degC`    | Temperature | (x + 273.15) K       |
+| `degF`    | Temperature | (x + 459.67) × 5/9 K |
+| `deltaK`  | Temperature difference | 1 K |
+| `deltaF`  | Temperature difference | 5/9 K |
+| `bit`     | Information | Base unit of information |
+| `B`       | Information | 8 bit |
 | `USD`     | Currency    | (currency dimension) |
 | `cent`    | Currency    | 0.01 USD             |
 
@@ -94059,12 +95156,32 @@ isError(unitConvert(quantity(2, ug), g))
 `gal`, `qt`, `pt` and `cup` are the US liquid measures. `USD` and `cent` are
 the only units of the currency dimension.
 
-`degC` and `degF` convert with an offset and a scale, not with a scale
-alone. `unitConvert` applies both:
+In the temperature formulas, *x* is the reading in `degC` or `degF`.
+Converting a reading to kelvin accounts for the zero of its scale.
 
 ```epsil
 [unitConvert(quantity(100, degC), K), unitConvert(quantity(212, degF), degC)]
 // ➔ [373.15 K,100 degC]
+```
+
+A difference uses only the size of a degree. The aliases `deltaC`,
+`deltaT`, `Δ°C` and `ΔK` all resolve to `deltaK`. Use `deltaF` or `Δ°F`
+for a difference in Fahrenheit degrees.
+
+### Bits, bytes and transfer rates
+
+Write `bit` or `bits` for bits and `B`, `byte` or `bytes` for bytes.
+Case matters. `Mb` is short for `Mbit` (megabit), while `MB` means
+megabyte. Decimal multiples start at `k` and increase by factors of
+1000. Binary multiples start at `Ki` and increase by factors of 1024.
+
+```epsil
+[unitConvert(1 MB, B), unitConvert(1 MiB, B)]
+// ➔ [1000000 B,1048576 B]
+unitConvert(100 Mbit/s, "MB/s")
+// ➔ 12.5 MB/s
+1 GiB / (128 MiB/s)
+// ➔ 8 s
 ```
 
 ### Angular units
@@ -94238,15 +95355,24 @@ isCompatibleUnit("km", "s")
 // ➔ false
 ```
 
-Two units are compatible when they have the same dimension vector (see
-[`unitDimension`](#unitdimension)). The units are unit symbols or compound
-units, written as names or as strings.
+Two units are compatible if they can be converted to one another.
+They must have the same [dimension vector](#unitdimension). A data rate
+and a frequency differ in the information exponent. Even with equal
+dimensions, a temperature difference cannot convert directly to a
+Celsius or Fahrenheit reading, and a logarithmic level cannot convert
+to a percentage.
 
 ```epsil
 [isCompatibleUnit(m, km), isCompatibleUnit(m, s), isCompatibleUnit(J, eV)]
 // ➔ [true,false,true]
 isCompatibleUnit(m/s, km/h)
 // ➔ true
+isCompatibleUnit("Mbit/s", Hz)
+// ➔ false
+[isCompatibleUnit(deltaK, deltaF), isCompatibleUnit(deltaK, degF)]
+// ➔ [true,false]
+[isCompatibleUnit(K, degC), isCompatibleUnit(K, deltaK)]
+// ➔ [true,true]
 ```
 
 <MathJson name="IsCompatibleUnit">
@@ -94292,8 +95418,8 @@ quantity(1, "kg/(m*s^2)")
 
 #### Arithmetic on quantities
 
-A sum or a difference of quantities of the same dimension is expressed in
-the unit with the largest scale factor. A sum or a difference of quantities
+Except for temperature readings, a sum or difference uses the unit with
+the largest scale factor. A sum or a difference of quantities
 of different dimensions is an `incompatible-type` error.
 
 ```epsil
@@ -94303,6 +95429,20 @@ quantity(1, km) - quantity(1, m)
 // ➔ 0.999 km
 quantity(5, m) + quantity(3, s)
 // ➔ error: Expected `m`, got `s`
+```
+
+Subtracting two temperature readings gives `deltaF` when the first
+reading is in `degF` and `deltaK` for Celsius or kelvin. Adding or
+subtracting a difference keeps the reading's scale. Adding two readings
+involving `degC` or `degF` gives their sum in kelvin.
+
+```epsil
+30 degC - 20 degC
+// ➔ 10 deltaK
+68 degF - 10 degC
+// ➔ 18 deltaF
+20 degC + 5 deltaF
+// ➔ 205/9 degC
 ```
 
 A product or a quotient combines the units. A unit symbol that appears in
@@ -94326,7 +95466,7 @@ magnitude:
 // ➔ [9 m^2,6 m,3 m]
 ```
 
-Quantities of the same dimension compare by their values in a common unit:
+Quantities with compatible units compare by their values in a common unit.
 
 ```epsil
 [quantity(100, cm) == quantity(1, m), quantity(10, m) > quantity(5, ft)]
@@ -94440,12 +95580,17 @@ quantityUnit(quantity(9.8, m/s^2))
 
 ### unitConvert
 
-`(quantity: value, unit: value) -> value`
+`(quantity: value, unit: value?) -> value`
 
 - `quantity` — The quantity to convert. Sample: `quantity(5, km)`.
-- `unit` — The target unit, a unit name or a string such as `"km/h"`; a unit of another dimension is an error. Sample: `"m"`.
+- `unit` — A compatible target unit such as `m` or `"km/h"`. Omit it to use the preferred metric unit for the source, for example `km` for `mi`. Sample: `"m"`.
 
-Convert a quantity to a different compatible unit
+Convert a quantity to a specified unit or its preferred metric unit
+
+```epsil
+unitConvert(quantity(5, mi))
+// ➔ 8.04672 km
+```
 
 ```epsil
 unitConvert(quantity(5, km), m)
@@ -94457,10 +95602,24 @@ unitConvert(quantity(1, h), "min")
 // ➔ 60 min
 ```
 
-The target unit is a unit symbol or a compound unit, written as a name or
+Omit the target to use the [preferred metric unit](#choosing-a-conversion-target).
+The source unit determines the result unit, even when the magnitude is
+symbolic. In a compound unit, each factor converts separately.
+
+```epsil
+unitConvert(quantity(x, mi))
+// ➔ 1.609344 * x km
+unitConvert(60 mph)
+// ➔ 96.56064 km/h
+```
+
+An explicit target is a unit symbol or a compound unit, written as a name or
 as a string (see [Supported units](#supported-units)). A conversion to a unit of
-another dimension is an `incompatible-type` error. The temperature units
-`degC`, `degF` and `K` convert with an offset.
+another dimension is an `incompatible-type` error. A conversion between a temperature
+difference and a reading in `degC` or `degF` also gives this error.
+Kelvin (`K`) can represent either a reading or a difference. Use
+`deltaK` to keep a difference explicit. It is the default target for
+`deltaF`.
 
 ```epsil
 unitConvert(quantity(1500, m), km)
@@ -94469,12 +95628,17 @@ unitConvert(quantity(36, km/h), m/s)
 // ➔ 10 m/s
 unitConvert(quantity(100, degC), degF)
 // ➔ 212 degF
+unitConvert(18 deltaF)
+// ➔ 10 deltaK
+unitConvert(1 deltaF, deltaK)
+// ➔ 5/9 deltaK
 isError(unitConvert(quantity(5, m), s))
 // ➔ true
 ```
 
 An exact magnitude stays exact when the conversion multiplies it by an
-integer. Otherwise the magnitude of the result is a float. A unit with an
+integer. Temperature differences also preserve exact fractional scale
+factors. Other conversions give a floating-point magnitude. A unit with an
 exact scale converts by its exact factor, so 12 in is exactly 1 ft. A
 complex magnitude keeps its imaginary part:
 
@@ -94489,15 +95653,19 @@ unitConvert(quantity(180, deg), rad)
 
 <MathJson name="UnitConvert">
 
-`["UnitConvert", quantity, unit]`. The target unit is not evaluated.
+Use `["UnitConvert", quantity]` for the preferred metric unit or
+`["UnitConvert", quantity, unit]` to specify a target. Only the quantity
+is evaluated.
 
 ```json example
+["UnitConvert", ["Quantity", 5, "mi"]]
+// ➔ ["Quantity", 8.04672, "km"]
 ["UnitConvert", ["Quantity", 1500, "m"], "km"]
 // ➔ ["Quantity", 1.5, "km"]
 ["UnitConvert", ["Quantity", 36, ["Divide", "km", "h"]], ["Divide", "m", "s"]]
-// ➔ ["Quantity", 10, ["Divide", "m", "s"]]
+// ➔ ["Quantity", {"num": "10.0"}, ["Divide", "m", "s"]]
 ["UnitConvert", ["Quantity", 5, "m"], "s"]
-// ➔ ["Error", "'incompatible-type'"]
+// ➔ ["Error", ["ErrorCode", "'incompatible-type'", "'s'", "'m'"]]
 ```
 
 </MathJson>
@@ -94506,30 +95674,34 @@ unitConvert(quantity(180, deg), rad)
 
 `(value) -> value`
 
-- argument 1 — The unit, a unit name or a string such as `"km/h"`; the result lists its exponents of length, mass, time, current, temperature, amount, luminous intensity and currency. Sample: `"N"`.
+- argument 1 — The unit, a unit name or a string such as `"km/h"`; the result lists its exponents of length, mass, time, current, temperature, amount, luminous intensity, currency and information. Sample: `"N"`.
 
 Return the dimension vector of a unit
 
 ```epsil
 unitDimension(N)
-// ➔ [1,1,-2,0,0,0,0,0]
+// ➔ [1,1,-2,0,0,0,0,0,0]
 ```
 
 ```epsil
 unitDimension("km/h")
-// ➔ [1,0,-1,0,0,0,0,0]
+// ➔ [1,0,-1,0,0,0,0,0,0]
 ```
 
-The dimension vector has eight exponents:
-`[length, mass, time, current, temperature, amount, luminosity, currency]`.
+The nine exponents always appear in this order.
+
+`[length, mass, time, current, temperature, amount, luminosity, currency, information]`
+
 The first seven are the SI base dimensions. The unit is a unit symbol or a
 compound unit, written as a name or as a string.
 
 ```epsil
 [unitDimension(m), unitDimension(N), unitDimension(V)]
-// ➔ [[1,0,0,0,0,0,0,0],[1,1,-2,0,0,0,0,0],[2,1,-3,-1,0,0,0,0]]
+// ➔ [[1,0,0,0,0,0,0,0,0],[1,1,-2,0,0,0,0,0,0],[2,1,-3,-1,0,0,0,0,0]]
 [unitDimension(m/s^2), unitDimension(rad), unitDimension(USD)]
-// ➔ [[1,0,-2,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,1]]
+// ➔ [[1,0,-2,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,1,0]]
+unitDimension("MiB/s")
+// ➔ [0,0,-1,0,0,0,0,0,1]
 ```
 
 <MathJson name="UnitDimension">
@@ -94538,7 +95710,7 @@ compound unit, written as a name or as a string.
 
 ```json example
 ["UnitDimension", "V"]
-// ➔ ["List", 2, 1, -3, -1, 0, 0, 0, 0]
+// ➔ ["List", 2, 1, -3, -1, 0, 0, 0, 0, 0]
 ```
 
 </MathJson>
@@ -94978,7 +96150,7 @@ style has no options:
   lists or tuples of them) fills each line instead. When the last argument of
   a call is a list or a function with a body, and the call up to it fits, it
   opens on the line of the call: `map(isValid, [` … `])`,
-  `any(xs, x => do {` … `})`.
+  `any(xs, x => {` … `})`.
 - A long right side of `=` moves to the next line when it fits there whole;
   otherwise it breaks inside its brackets.
 - A chain of operators that does not fit breaks before each operator, so each
@@ -94990,7 +96162,7 @@ style has no options:
   they stand apart from the body.
 - A body with one statement is on one line when it fits; a body with several
   statements has one statement per line. `else` follows `}` on the same line.
-  A dictionary is written tight against its braces (`{a -> 1}`), a body with a
+  A dictionary is written tight against its braces (`{a: 1}`), a body with a
   space inside them (`{ x + 1 }`).
 - Comments at the end of consecutive lines are aligned. A comment is never
   re-wrapped. At most one blank line separates two statements.
@@ -95000,16 +96172,16 @@ For example:
 ```shell
 $ cat sample.epsil
 let table = [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
-if abs(e[1] - k) < 1e-6 && abs(e[2] - x) < 1e-6 && abs(e[3] - y) < 1e-6 && abs(e[4] - z) < 1e-6 { good = false }
+if abs(e[1] - k) < 1e-6 and abs(e[2] - x) < 1e-6 and abs(e[3] - y) < 1e-6 and abs(e[4] - z) < 1e-6 { good = false }
 $ npx epsil format sample.epsil
 let table = [
   (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
   (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
 ]
 if abs(e[1] - k) < 1e-6
-    && abs(e[2] - x) < 1e-6
-    && abs(e[3] - y) < 1e-6
-    && abs(e[4] - z) < 1e-6 {
+    and abs(e[2] - x) < 1e-6
+    and abs(e[3] - y) < 1e-6
+    and abs(e[4] - z) < 1e-6 {
   good = false
 }
 ```
@@ -95057,16 +96229,30 @@ let n = Length(xs)
 String(n)
 $ npx epsil fix sample.epsil
 let xs = [3, 1, 4]
-let ok = 1 in xs && !isEmpty(xs)
+let ok = 1 in xs and not isEmpty(xs)
 1..5 |> map(_, k => k % 3)
 let n = length(xs)
 String(n)
 ```
 
+The idiomatic formatter also writes logical operators as words, uses
+shorthand for repeated names in dictionaries (`{color: color}` becomes
+`{color}`), and drops `do` directly after an arrow.
+Plain `epsil format` keeps the original spelling.
+
+When migrating an older program, replace `\(name)` with `{name}` in strings
+and change dictionary entries such as `{color -> "red"}` to `{color: "red"}`
+before running `epsil fix`. Check strings that already contain
+braces. An ordinary string such as `"x^{n}"` now evaluates `n`. For the
+literal text, use `#"x^{n}"#`. Also check functions and cases that return
+dictionaries, especially `() => {}`. Put parentheses around the dictionary
+to keep the old meaning, as in `() => ({})`. The formatter cannot infer which
+meaning you intended.
+
 A call is rewritten only when the program keeps its meaning: after each
 rewrite, the program is parsed again, with its library names resolved as when
 it runs, and it must give the same MathJSON as before. Otherwise the call stays
-as written. `String(n)` stays, because `"\(n)"` is a different expression
+as written. `String(n)` stays, because `"{n}"` is a different expression
 with the same value; `Typed(x, "integer")` stays, because `x` would lose its
 type; `Range(a, b)` becomes `a..b` only when `a` and `b` are integers with
 `a ≤ b`, because with no step `Range(5, 1)` counts down and `5..1` is empty;
@@ -95821,8 +97007,9 @@ g(x) + f(2)
   `let n: integer = 4`, `f(x: real) -> real = x^2`. Parameter types are
   enforced at call time.
 - **Collections**: list `[1, 2, 3]`, set `set(1, 2, 3)`, tuple `(1, 2)`,
-  dictionary `{one -> 1, two -> 2}`, empty dictionary `{}` (`{1, 2, 3}` is
-  an error: write `set(1, 2, 3)`). Access dictionaries with `d["key"]`; identifier-shaped keys also
+  dictionary `{one: 1, two: 2}`, empty dictionary `{}` (`{1, 2, 3}` is
+  an error: write `set(1, 2, 3)`). In literals, `{color}` means `{color: color}`
+  and `{[key]: value}` evaluates `key` to a string. Access dictionaries with `d["key"]`; identifier-shaped keys also
   have the shorthand `d.key`. Tuples index like lists (`p[1]` is the first
   component); a matrix (list of lists)
   indexes as `m[2, 1]` or `m[2][1]`.
@@ -95845,14 +97032,14 @@ g(x) + f(2)
   writes anything, so `(a, b) := (b, a)` swaps. It must be `:=` — a
   statement-leading `(a, b) = …` is a comparison, and is diagnosed.
 - **Block in expression position**: `do { … }` (a bare `{ … }` in expression
-  position is always a set/dictionary literal).
+  position is a dictionary, except after `=>` where it opens a block).
 - **LaTeX islands**: `$\frac{1}{2}$` splices parsed LaTeX into the expression
   (available in the CLI and any host that injects a LaTeX parser).
 
 **Operator precedence**, loosest → tightest: `:=` · `=>` · `??` (coalesce) ·
-`|>` (pipe) · `->` (key-value) · `a if c else b` (conditional) · `||` · `&&` ·
+`|>` (pipe) · `->` (key-value) · `a if c else b` (conditional) · `or` · `and` · `not` ·
 comparisons
-`== != < <= > >= === in !in is` (chainable: `1 < 2 < 3`) · `..` (range) ·
+`== != < <= > >= === in not in is is not` (chainable: `1 < 2 < 3`) · `..` (range) ·
 `+ -` · `* / %` · unary `- !` · `^`/`**` (right-associative) · postfix `!`.
 Calls `f(x)` and indexing `xs[i]` bind tightest of all. A bare `=` has no
 fixed tier: it binds like `:=` when it assigns and like `==` when it compares.
@@ -95878,15 +97065,15 @@ actually happens → write instead:**
 | `print(x)` | Inert unknown call; nothing prints | The program's value is its **last statement** |
 | `len(xs)` | Inert + did-you-mean | `length(xs)` |
 | `s[0]` / `len(s)` on a string | Works — a string is a collection of its characters (grapheme clusters), 1-based | `s[1]`, `length(s)` |
-| `"a" + "b"` | Error values inside an `Add` | `"\(a) and \(b)"` interpolation, or `join(a, b)` |
+| `"a" + "b"` | Error values inside an `Add` | `"{a} and {b}"` interpolation, or `join(a, b)` |
 | `xs[2] = 9` | Works, as a rebinding: `xs = replaceAt(xs, 2, 9)`. Collections are immutable values, so another name that holds the old list keeps it | *(nothing to change)* |
 | `d["k"] = 9` | Works, as a rebinding: `d = replaceAt(d, "k", 9)` adds the entry or replaces its value. Each write copies the dictionary | *(nothing to change)* |
 | A buffer written in place (`bytearray`, a NumPy array) | A list is rebuilt at each element write | An array: `let a = arrayFrom(repeat(0, n), "integer<0..255>")`, then `a[i] = v` stores in place, and every name that holds `a` sees it. Not a collection: `sum(listFrom(a))` ([Arrays](/evaluation/#arrays)) |
-| `and` / `or` / `not` | Parse diagnostics (reserved words) | `&&`, `\|\|`, `!` |
+| `and` / `or` / `not` | Work as in Python | `and`, `or`, `not` |
 | `x**0.5` habits: `x^1/2` | Parses as `(x^1)/2` — precedence, not a root | `sqrt(x)` or `x^(1/2)` |
 | `math.floor`, `np.mean` | No namespaces; the library needs no import | Everything is global: `floor`, `mean`, `sin`, … |
 | `for` loop building a value | Loops are for **effect**; their value is `nothing` | Accumulate into a `let`, or use `map`/`filter`/`reduce` |
-| f-strings / template literals | Backtick is the verbatim-symbol quote; `${}` invalid | `"x is \(x)"` works in any string |
+| f-strings / template literals | Backtick is the verbatim-symbol quote; `${}` invalid | `"x is {x}"` works in any string |
 
 Comfortable habits that **do** transfer: `**` is an accepted alias of `^`
 (both right-associative, `2^3^2` → `512`); `%` is `Mod` with the sign
@@ -95970,11 +97157,11 @@ More pairs:
 |:--|:--|
 | builds the list of the squares of 1…10 | `(1..10)^2` |
 | adds `1/k` for `k` from 1 to 10 | `sum(1 / (1..10))` |
-| counts the primes `p ≤ 100` with `p % 4 == 1` | `count(1..100, p => isPrime(p) && Mod(p, 4) == 1)` |
+| counts the primes `p ≤ 100` with `p % 4 == 1` | `count(1..100, p => isPrime(p) and Mod(p, 4) == 1)` |
 | keeps the multiples of 3 up to 20 | `filter(1..20, k => Mod(k, 3) == 0)` |
 
 ```epsil
-(sum(1 / (1..10)), count(1..100, p => isPrime(p) && Mod(p, 4) == 1))
+(sum(1 / (1..10)), count(1..100, p => isPrime(p) and Mod(p, 4) == 1))
 // ➔ (7381/2520, 11)
 ```
 
@@ -95988,7 +97175,7 @@ Exactness and numeric approximation:
 ```epsil
 let exact = 1/3 + 1/6      // stays the exact rational 1/2
 let sym = sqrt(2) * sqrt(2) // symbolic radicals reduce exactly
-"\(exact), \(sym), \(N(pi, 10))"
+"{exact}, {sym}, {N(pi, 10)}"
 // ➔ "1/2, 2, 3.141592654"
 ```
 
@@ -96070,7 +97257,7 @@ Dictionaries (string keys; dot access is shorthand for identifier-shaped
 keys):
 
 ```epsil
-let d: dictionary<number> = {one -> 1, two -> 2}
+let d: dictionary<number> = {one: 1, two: 2}
 (d.two, d["two"], isMissing(d.missing), Coalesce(d.missing, 0))
 // ➔ (2, 2, true, 0)
 ```
@@ -96097,7 +97284,7 @@ search by concept with `epsil doc <keywords>`.
   default), `String(x)`, `join(a, b)` to concatenate strings,
   `StringJoin(xs, sep?)` to join ONE list with an optional separator (a
   string subject is a type error, so `stringJoin("ab", "cd")` is refused —
-  use `join` or `"\(a)\(b)"` to concatenate, and
+  use `join` or `"{a}{b}"` to concatenate, and
   `stringJoin(characters(s), sep)` for the characters of `s`).
   Substring search is `rangeOf(s, needle)` (a span, or `missing`),
   `containsSequence`, `startsWith`, `endsWith` — `c in s` is *character*
@@ -96176,15 +97363,15 @@ sort([3, 1, 4, 1, 5], (a, b) => a > b)
   `let G = sin(x); integrate(G, x)` is `-cos(x)`. The `x` in the value is
   the variable of `D`. A sum or a product does not read it: its index does
   not reach into the value of another variable.
-- **Interpolating a collection broadcasts**: `"\(expr)"` with a list-valued
+- **Interpolating a collection broadcasts**: `"{expr}"` with a list-valued
   `expr` maps the string over the elements, yielding a *list of strings*
-  (`"n = \([1, 2])"` → `["n = 1", "n = 2"]`), not one string containing the
+  (`"n = {[1, 2]}"` → `["n = 1", "n = 2"]`), not one string containing the
   list. Interpolate scalars only.
 - **Only the last statement's value is returned.** An error value in an
   earlier statement also emits a `runtime-error` diagnostic so it can't vanish
   silently.
 - **Boolean inference is sticky**: using a bare undeclared symbol as a
-  boolean operand (`&&`/`||`/`!`) types it `boolean` for the engine's
+  boolean operand (`and`/`or`/`not`) types it `boolean` for the engine's
   lifetime; a later numeric use of the same symbol errors.
 - **`3!^2` is a diagnostic** — the lexer reads `!^` as one operator token.
   Space it: `3! ^ 2`.
@@ -96575,6 +97762,21 @@ writes (or of the value of a statement that writes no name), counted over
 nested lists and tuples; over it, the statement gets
 `Error(message, "element-limit")` and no later statement runs.
 
+The limits of a run bound the run only. A function that the program defines
+and that the host calls after the run (an answer check applied to the answer
+of a reader) runs with no limit. Call it in a span:
+`ce.withAllocationLimit({ elements, label }, fn)` bounds the elements of the
+collections that `fn` makes, and throws a `CancellationError` with the cause
+`"allocation-limit"` over the limit; `ce.withTimeLimit` and
+`ce.withStepBudget` bound its time and its steps.
+
+```ts
+const check = executeEpsil(ce, source, { allocationLimit: 1_000_000 }).value;
+ce.withAllocationLimit({ elements: 1_000_000, label: 'check' }, () =>
+  ce.function('Apply', [check, answer]).evaluate()
+);
+```
+
 A host that runs a program it did not write (an answer check, a tool of an
 assistant) can keep the writes of the run in a scope of its own with the
 option `containWrites`. The program reads the names of the scopes around it,
@@ -96810,7 +98012,7 @@ a cell returned, use `applyEpsilAsync(ce, fn, args, options?)`. It takes the
 for the statements of the function only, with no statement for the call:
 
 ```ts
-executeEpsil(ce, "let a = 0\nlet cb = t => do {\n  a = a + t\n  a\n}", {
+executeEpsil(ce, "let a = 0\nlet cb = t => {\n  a = a + t\n  a\n}", {
   url: "cell",
 });
 const callback = ce.box("cb").evaluate();
@@ -96884,12 +98086,12 @@ of `withRandomSeed`. The body of a shorthand function (`any(L, _1 > 1)`) is
 listed as a statement that can pause.
 
 ```ts
-const source = `let ys = map(k => do { let t = k + 1; t * 2 }, 1..3)
+const source = `let ys = map(k => { let t = k + 1; t * 2 }, 1..3)
 withRandomSeed(7, do { let d = random(1..6); d * 10 })
 sum(ys)`;
 for (const s of epsilDebugStatements(ce, source))
   console.log(s.canPause, source.slice(...s.range));
-// ➔ true let ys = map(k => do { let t = k + 1; t * 2 }, 1..3)
+// ➔ true let ys = map(k => { let t = k + 1; t * 2 }, 1..3)
 // ➔ false let t = k + 1
 // ➔ false t * 2
 // ➔ true withRandomSeed(7, do { let d = random(1..6); d * 10 })
@@ -97147,16 +98349,16 @@ At a key of a record literal whose expected type is a record type, also
 through an alias (the value of a typed `let` or `const`, an argument, the
 value of a field of a record literal), the items are the fields that the
 literal does not write yet, in the order of the type with the optional fields
-last, and no other name. Each is inserted as `name -> ` (as `name` before an
-`->`), with its type as `detail`, and a `?` for an optional field. After
-`x -> ` the expected type is the type of the field `x`. A nominal type does
+last, and no other name. Each is inserted as `name: ` (as `name` before a
+`:`), with its type as `detail`, and a `?` for an optional field. After
+`x: ` the expected type is the type of the field `x`. A nominal type does
 not admit a literal, so its fields are not offered.
 
 ```ts
-const source = "const p: record{x: real, y: real, label: string?} = {x -> 1, ";
+const source = "const p: record{x: real, y: real, label: string?} = {x: 1, ";
 const result = epsilCompletions(ce, source, source.length);
 result.items.map((i) => [i.label, i.insertText, i.detail]);
-// ➔ [["y", "y -> ", "real"], ["label", "label -> ", "string?"]]
+// ➔ [["y", "y: ", "real"], ["label", "label: ", "string?"]]
 ```
 
 At a case pattern of a `match` whose subject is of a sum type of the source
@@ -97221,7 +98423,7 @@ and its `sample`, from the `parameters` of a library definition or the
 `@param` and `@sample` tags of a `///` comment. In a dictionary literal
 written as an argument whose parameter documents its keys (`@key`), the items
 at a key are the keys that the literal does not write yet, and no other name:
-each inserts `key -> `, with a snippet whose field holds the sample of the
+each inserts `key: `, with a snippet whose field holds the sample of the
 key (an empty field when it has none). A documented dictionary type alias
 also supplies keys. The expected type follows tuple slots, list elements,
 and record fields to the literal. In the value of a key whose type is a
@@ -97235,8 +98437,8 @@ const source =
   "function plot(series, options = {}) { series }\n" +
   "plot(sin, {";
 epsilCompletions(ce, source, source.length).items.map((i) => i.snippet);
-// ➔ ["grid -> ${1}${0}", "theme -> ${1}${0}"]
-const value = source + "theme -> ";
+// ➔ ["grid: ${1}${0}", "theme: ${1}${0}"]
+const value = source + "theme: ";
 epsilCompletions(ce, value, value.length).items.slice(0, 2).map((i) => i.label);
 // ➔ ['"light"', '"dark"']
 ```
@@ -97425,7 +98627,7 @@ also reaches the named-argument item of completion (`count: `). A positional arg
 argument resolve to the same parameter. The `examples` of the result are
 those of the callee. When the offset is in a dictionary literal in the
 active argument, `activeKey` is the documented key whose name or value
-contains the offset (`plot(s, {grid -> ▮` gives `"grid"`). For a documented
+contains the offset (`plot(s, {grid: ▮` gives `"grid"`). For a documented
 type alias inside the argument, the active parameter's `keys` describe
 that dictionary. A name that matches no documented key gives no
 `activeKey`.
@@ -97437,7 +98639,7 @@ that dictionary. A name that matches no documented key gives no
 the "Show Info" and "Go to Definition" commands of an editor. Both give
 `null` when the offset is not on a name: in the text of a string, a comment
 or a LaTeX island, on a number, between two statements. A name in an
-interpolation hole of a string (`"\(x + 1)"`) is code. The name is the name
+interpolation hole of a string (`"{x + 1}"`) is code. The name is the name
 that contains the offset or ends at it. Go to Definition and Rename resolve
 an early read of a shadowing local to its declaration in the block. The
 diagnostic for reading it before initialization still applies.
@@ -97604,8 +98806,9 @@ formatEpsil("let   total=1+2", { cursor: 11 });
 
 ### Fixing
 
-`fixEpsil(source, options?)` rewrites each call written in its MathJSON
-spelling to its Epsil spelling, then formats the result with `formatEpsil()`;
+`fixEpsil(source, options?)` uses the preferred Epsil spellings for calls,
+logic, dictionary shorthand and arrow bodies. It formats the
+result with `formatEpsil()`.
 `epsil fix` runs it (see [Fixing a Program](/cli/#fixing-a-program)).
 
 ```js
@@ -97613,12 +98816,12 @@ import { ComputeEngine, fixEpsil } from "@cortex-js/compute-engine/epsil";
 
 const ce = new ComputeEngine();
 fixEpsil("And(p, Not(q))", { ce });
-// ➔ { ok: true, text: "p && !q\n", changed: true, fixes: 2 }
+// ➔ { ok: true, text: "p and not q\n", changed: true, fixes: 2 }
 ```
 
 A rewrite is kept only when the program, parsed again, gives the same MathJSON
-as before; otherwise the call stays as written. `fixes` counts the calls
-rewritten. The result otherwise has the shape of the result of `formatEpsil()`,
+as before; otherwise the call stays as written. `fixes` counts all
+rewrites. The result otherwise has the shape of the result of `formatEpsil()`,
 `warnings` included, and a program with a syntax error gives
 `{ ok: false, diagnostics }`. The statements between `// epsil-format: off`
 and `// epsil-format: on` are left as written.
@@ -97642,7 +98845,7 @@ those of `typeNames`: a program whose annotations name a type of `typeNames`
 keeps its loops as written. `epsilIdioms()` lists these rewrites
 when `ce` is given.
 
-`epsilIdioms(source, options?)` lists the calls that `fixEpsil()` would
+`epsilIdioms(source, options?)` lists the expressions that `fixEpsil()` would
 rewrite, each checked alone against the source, with its offsets and its
 replacement. An editor offers each one as a rewrite. Each call costs a parse
 of the whole program, so an editor passes the option `range`, the offsets of
@@ -97702,7 +98905,7 @@ The styles are `@lezer/highlight` tag names, plus three names of its own:
 | `bool` | `true`, `false`, `True`, `False` |
 | `atom` | `NaN`, `Infinity`, `oo`, `Nothing`, `Missing`, … and the glyph constants `π`, `ℝ`, `∞`, … |
 | `number`, `operator`, `paren`, `squareBracket`, `brace`, `separator` | numbers, operators (with superscripts, subscripts and the glyphs `∫ ∑ ∏`), brackets, `,` and `;` |
-| `string`, `escape` | a string; its escape sequences and the `\(` and `)` of an interpolation, whose inner code has the styles of code |
+| `string`, `escape` | a string; its escape sequences and the `{` and `}` of an interpolation, whose inner code has the styles of code |
 | `comment`, `docComment` | `//` and nested `/* */` comments; `///` and `/** */` doc comments |
 | `meta` | a `#pragma` and the `#!` line |
 | `namespace` | `std` in `std::name` |
@@ -97745,7 +98948,7 @@ they show individual statements or nested expressions inside the outer
 | `[a, b]` | `List` |
 | `set(a, b)` | `["set", …]`, a call; library name resolution gives `Set` |
 | `(a, b)` | `Tuple` |
-| `{k -> v}` | `Dictionary` + `KeyValuePair` |
+| `{k: v}` | `Dictionary` + `KeyValuePair` |
 | `a -> b` | `KeyValuePair` |
 | `a..b` | `Range`, with the step 1 |
 | `f(x)` (bare symbol callee) | `["f", "x"]` |
@@ -97755,7 +98958,7 @@ they show individual statements or nested expressions inside the outer
 | `...p` | `Spread` |
 | `a \|> b` | `Pipe` |
 | `x in xs`, `x is real` | `Element` |
-| `"a\(b)c"` | `String` |
+| `"a{b}c"` | `String` |
 | `Sequence(1, 2, 3)` | `Sequence` |
 
 Note that `MapsTo` — the name the operator table uses for `=>` — is internal
@@ -98205,7 +99408,7 @@ match xs {
 
 ```epsil
 match p {
-  {x -> px, y -> py} => px + py
+  {x: px, y: py} => px + py
 }
 ```
 
@@ -98498,7 +99701,7 @@ A dictionary is a `Dictionary` of `KeyValuePair`s, and an unquoted key becomes
 a string key. The empty dictionary, `{}`, lowers to `["Dictionary"]`:
 
 ```epsil
-{ one -> 1, two -> 2 }
+{ one: 1, two: 2 }
 ```
 
 ```json
@@ -98506,6 +99709,11 @@ a string key. The empty dictionary, `{}`, lowers to `["Dictionary"]`:
   ["KeyValuePair", {"str": "one"}, 1],
   ["KeyValuePair", {"str": "two"}, 2]]
 ```
+
+A shorthand entry such as `{width}` lowers to the same pair as
+`{width: width}`. A computed entry `{[key]: value}` spreads a one-pair
+dictionary built by `DictionaryFrom(List(Tuple(key, value)))`. Both
+expressions are evaluated, including a key that is a bare symbol.
 
 A call whose callee is a bare symbol uses that symbol as the head; any other
 callee goes through `Apply`. Indexing lowers to `At`, field access to `Field`,
@@ -98534,7 +99742,7 @@ An interpolated string is a `String` whose operands alternate between literal
 text and the interpolated expressions:
 
 ```epsil
-"The solution is \(x)"
+"The solution is {x}"
 ```
 
 ```json
@@ -98689,7 +99897,7 @@ Source: https://epsil.dev/compute-engine/guides/integration-rules/
 The **Integration Rules** library is an optional add-on that extends the
 Compute Engine's symbolic integration with a large rule set ported from
 [Rubi](https://rulebasedintegration.org/), the Rule-Based Integration project.
-The bundle includes 6,579 rules for algebraic, exponential, logarithmic,
+The bundle includes 6,645 rules for algebraic, exponential, logarithmic,
 trigonometric, hyperbolic and selected special functions.
 
 It is an opt-in module: if you don't import it, it adds **zero bytes** to your
@@ -98724,16 +99932,79 @@ ce.parse("\\int \\frac{\\sqrt{1+x}}{x}\\,dx").evaluate().latex;
 ```
 
 The bundle includes Chapters 1–3 and 5–7, the sine, tangent and secant
-sections of Chapter 4, and selected error function and polylogarithm rules
-from Chapter 8. The integrator also reduces some polynomial multiples of
-trigonometric and hyperbolic ratios with a common linear argument.
+sections of Chapter 4, selected rules from Sections 8.1–8.6 and the
+polylogarithm rules from Section 8.8. Supported cases include the square
+of an error function with a linear argument and the product of a squared
+sine or cosine with the logarithm of the same function.
 
-The quotients `Erf(b x)/x` and `Erfi(b x)/x` give antiderivatives in terms of
-`HypergeometricPFQ(upper, lower, z)`. The parameters are two lists. Numeric
-evaluation uses the real series with positive lower parameters. When the
-upper list has one more element than the lower list, the nonterminating
-series requires `|z| < 1`. Unsupported and slowly converging cases can stay
-symbolic.
+The integrator can handle affine arguments and some polynomial multiples
+of the Fresnel, exponential, logarithmic, trigonometric and hyperbolic
+integral functions.
+
+For the upper incomplete gamma function, the library handles selected
+products of `Gamma(n, a + b x)` with powers of `c + d x`, including
+quotients. For example, `Gamma(1, 2x)/x` integrates to `-Gamma(0, 2x)`.
+It also handles logarithmic arguments of the form $d(a + b \ln(c x^n))$.
+Supply known integer orders before integrating. The general symbolic
+formula for a quotient can have poles at nonpositive integer orders.
+
+For `LogGamma`, `Ln(Gamma(...))`, `Digamma`, `Trigamma` and `PolyGamma`
+with affine arguments, the library handles polynomial weights of the
+form $(c + d x)^m$ for integers $0 \le m \le 8$. It keeps the branch
+difference between `Ln(Gamma(z))` and `LogGamma(z)`. Supply an integer
+order for `PolyGamma` when evaluating the answer numerically.
+
+An antiderivative of `LogGamma` can use `LogBarnesG`. Higher repeated
+integrals can contain `PolyGamma` with negative integer orders. For
+orders −2 through −5 and positive real arguments, `.N()` evaluates
+one through four successive integrals of `LogGamma` from zero.
+For example, `PolyGamma(-2, 3)` stays exact under `.evaluate()` and
+has numerical value approximately `1.143109960733909`.
+
+The decimal algorithm supports arguments up to 1024 and up to 160 working
+digits, including the 10 extra digits used for exact rational arguments.
+Beyond these limits the expression stays symbolic. Machine
+precision uses numerical quadrature and can handle larger arguments
+when the result fits in a double. Orders below −5 remain symbolic.
+
+The library integrates squares of `ExpIntegralEi(a + b x)` and products
+with exponentials and selected powers of $x$. For example,
+`exp(2x) ExpIntegralEi(2x)/x` integrates to `ExpIntegralEi(2x)^2/2`.
+It also handles logarithmic arguments of the form $d(a + b \ln(c x^n))$.
+These formulas apply locally on intervals where the functions are defined.
+
+For the generalized exponential integral, increasing the order by one
+gives an antiderivative up to a constant factor. For example,
+`ExpIntegralE(2, 2x)` integrates to `-ExpIntegralE(3, 2x)/2`.
+
+The substitution $w = W(z)$, with $z = w e^w$, handles selected powers
+of Lambert W, polynomial multiples and quotients by $1+w$. For example,
+`1/(1 + LambertW(x))` integrates to `exp(LambertW(x))`. A specified
+integer branch stays fixed throughout the substitution.
+
+For symbolic exponents, let $w = W(a x^n)$ with $n \ne 0$. The library
+handles products $x^m(cw)^p$ and quotients by $1+w$. It keeps the scaled
+power intact to preserve its branch. For example, with $w = W(x)$,
+
+$$
+\int \frac{w^p}{x}\,dx = \frac{w^p}{p} + \frac{w\,w^p}{p+1}
+\qquad (p \ne 0,-1).
+$$
+
+Symbolic results assume generic parameter values. With $q=(m+1)/n$,
+the Kummer formula contains $1/q$ or $1/(p+q)$ and can have poles when
+$p+q$ is a nonpositive integer. If a parameter choice makes a denominator
+zero or a special function singular, substitute the values into the
+integrand first. The integrator handles several of these cases separately.
+
+A quotient such as `SinIntegral(2x)/x` can produce a pair of generalized
+hypergeometric functions with complex arguments, even for real x.
+
+`HypergeometricPFQ(upper, lower, z)` takes two parameter lists. Its
+numerical series accepts real upper parameters, positive real lower
+parameters and a real or complex z. With one more upper parameter than
+lower parameters, a nonterminating series requires |z| < 1. Unsupported
+or slowly converging cases can stay symbolic.
 
 ## How It Works
 
@@ -100554,93 +101825,93 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-bessel-hypergeometric
 
 # Bessel and hypergeometric functions
 
-Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **115 identities** for bessel and hypergeometric functions.
+Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **128 identities** for bessel and hypergeometric functions.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
 
 - [Airy functions](#airy-functions) (9)
-- [Bessel functions](#bessel-functions) (57)
-- [Confluent hypergeometric functions](#confluent-hypergeometric-functions) (11)
-- [Coulomb wave functions](#coulomb-wave-functions) (10)
+- [Bessel functions](#bessel-functions) (58)
+- [Confluent hypergeometric functions](#confluent-hypergeometric-functions) (13)
+- [Coulomb wave functions](#coulomb-wave-functions) (20)
 - [Error functions](#error-functions) (12)
 - [Gauss hypergeometric function](#gauss-hypergeometric-function) (16)
 
 ## Airy functions
 
-$$\operatorname{Ai}(z)=\operatorname{Ai}(0)\mathrm{Hypergeometric0F1}(\frac{2}{3}, \frac{z^3}{9})+zz\mapsto\operatorname{Ai}(z)^{\prime}(0)\mathrm{Hypergeometric0F1}(\frac{4}{3}, \frac{z^3}{9})$$
+$$\operatorname{Ai}(z)=\operatorname{Ai}(0)\operatorname{Hypergeometric0F1}(\frac{2}{3}, \frac{z^3}{9})+z\times(z\mapsto\operatorname{Ai}(z))^{\prime}(0)\operatorname{Hypergeometric0F1}(\frac{4}{3}, \frac{z^3}{9})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric0F1** — Confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`01bbb6` · Fungrim entry ↗](https://fungrim.org/entry/01bbb6)
 
 ---
 
-$$z\mapsto\operatorname{Ai}(z)^{\prime}(z)=z\mapsto\operatorname{Ai}(z)^{\prime}(0)\mathrm{Hypergeometric0F1}(\frac{1}{3}, \frac{z^3}{9})+\frac{1}{2}(z^2\operatorname{Ai}(0)\mathrm{Hypergeometric0F1}(\frac{5}{3}, \frac{z^3}{9}))$$
+$$(z\mapsto\operatorname{Ai}(z))^{\prime}(z)=(z\mapsto\operatorname{Ai}(z))^{\prime}(0)\operatorname{Hypergeometric0F1}(\frac{1}{3}, \frac{z^3}{9})+\frac{z^2}{2}\operatorname{Ai}(0)\operatorname{Hypergeometric0F1}(\frac{5}{3}, \frac{z^3}{9})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric0F1** — Confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`20e530` · Fungrim entry ↗](https://fungrim.org/entry/20e530)
 
 ---
 
-$$z\mapsto\operatorname{Bi}(z)^{\prime}(z)=z\mapsto\operatorname{Bi}(z)^{\prime}(0)\mathrm{Hypergeometric0F1}(\frac{1}{3}, \frac{z^3}{9})+\frac{1}{2}(z^2\operatorname{Bi}(0)\mathrm{Hypergeometric0F1}(\frac{5}{3}, \frac{z^3}{9}))$$
+$$(z\mapsto\operatorname{Bi}(z))^{\prime}(z)=(z\mapsto\operatorname{Bi}(z))^{\prime}(0)\operatorname{Hypergeometric0F1}(\frac{1}{3}, \frac{z^3}{9})+\frac{z^2}{2}\operatorname{Bi}(0)\operatorname{Hypergeometric0F1}(\frac{5}{3}, \frac{z^3}{9})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric0F1** — Confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`4d65e5` · Fungrim entry ↗](https://fungrim.org/entry/4d65e5)
 
 ---
 
-$$z\mapsto C\operatorname{Ai}(z)+D_{var}\operatorname{Bi}(z)^{\doubleprime}(z)-z\times(C\operatorname{Ai}(z)+D_{var}\operatorname{Bi}(z))=0$$
+$$(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z))^{\doubleprime}(z)-z\times(C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z))=0$$
 
-**Holds when** $z\in\C\land C\in\C\land D_{var}\in\C$.
+**Holds when** $z\in\mathbb{C}\land C\in\mathbb{C}\land D_{\mathrm{var}}\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`51b241` · Fungrim entry ↗](https://fungrim.org/entry/51b241)
 
 ---
 
-$$z\mapsto\operatorname{Bi}(z)^{\doubleprime}(z)=z\operatorname{Bi}(z)$$
+$$(z\mapsto\operatorname{Bi}(z))^{\doubleprime}(z)=z\operatorname{Bi}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`70ec9f` · Fungrim entry ↗](https://fungrim.org/entry/70ec9f)
 
 ---
 
-$$z\mapsto\operatorname{Ai}(z)^{\doubleprime}(z)=z\operatorname{Ai}(z)$$
+$$(z\mapsto\operatorname{Ai}(z))^{\doubleprime}(z)=z\operatorname{Ai}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`b2e9d0` · Fungrim entry ↗](https://fungrim.org/entry/b2e9d0)
 
 ---
 
-$$\operatorname{Bi}(z)=\operatorname{Bi}(0)\mathrm{Hypergeometric0F1}(\frac{2}{3}, \frac{z^3}{9})+zz\mapsto\operatorname{Bi}(z)^{\prime}(0)\mathrm{Hypergeometric0F1}(\frac{4}{3}, \frac{z^3}{9})$$
+$$\operatorname{Bi}(z)=\operatorname{Bi}(0)\operatorname{Hypergeometric0F1}(\frac{2}{3}, \frac{z^3}{9})+z\times(z\mapsto\operatorname{Bi}(z))^{\prime}(0)\operatorname{Hypergeometric0F1}(\frac{4}{3}, \frac{z^3}{9})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric0F1** — Confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`bd319e` · Fungrim entry ↗](https://fungrim.org/entry/bd319e)
 
 ---
 
-$$\operatorname{Ai}(z)z\mapsto\operatorname{Bi}(z)^{\prime}(z)-z\mapsto\operatorname{Ai}(z)^{\prime}(z)\operatorname{Bi}(z)=\frac{1}{\pi}$$
+$$\operatorname{Ai}(z)(z\mapsto\operatorname{Bi}(z))^{\prime}(z)-(z\mapsto\operatorname{Ai}(z))^{\prime}(z)\operatorname{Bi}(z)=\frac{1}{\pi}$$
 
 Used by the Compute Engine for simplification.
 [`de9800` · Fungrim entry ↗](https://fungrim.org/entry/de9800)
 
 ---
 
-$$z\mapsto C\operatorname{Ai}(z)+D_{var}\operatorname{Bi}(z)^{\prime}(z)=zz\mapsto C\operatorname{Ai}(z)+D_{var}\operatorname{Bi}(z)^{\prime}(z)+(n-2)z\mapsto C\operatorname{Ai}(z)+D_{var}\operatorname{Bi}(z)^{\prime}(z)$$
+$$(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z))^{(n)}(z)=z\times(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z))^{(n-2)}(z)+(n-2)(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z))^{(n-3)}(z)$$
 
-**Holds when** $z\in\C\land n\in3..\infty\land C\in\C\land D_{var}\in\C$.
+**Holds when** $z\in\mathbb{C}\land n\in3..\infty\land C\in\mathbb{C}\land D_{\mathrm{var}}\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`eadca2` · Fungrim entry ↗](https://fungrim.org/entry/eadca2)
 
@@ -100648,34 +101919,34 @@ Used by the Compute Engine for simplification.
 
 ## Bessel functions
 
-$$\operatorname{K}_{\frac{3}{2}}(z)=\sqrt{\frac{\pi z}{2}}\exp(-z)(\frac{1}{z}+\frac{1}{z^2})$$
+$$\operatorname{K}_{\frac{3}{2}}(z)=\sqrt{\frac{\pi z}{2}}\exponentialE^{-z}(\frac{1}{z}+\frac{1}{z^2})$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`0c09cc` · Fungrim entry ↗](https://fungrim.org/entry/0c09cc)
 
 ---
 
-$$\operatorname{J}_{\frac{1}{2}}(z)=\frac{1}{z}(\sqrt{\frac{2z}{\pi}}\sin(z))$$
+$$\operatorname{J}_{\frac{1}{2}}(z)=\sqrt{\frac{2z}{\pi}}\frac{\sin(z)}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`121b21` · Fungrim entry ↗](https://fungrim.org/entry/121b21)
 
 ---
 
-$$\operatorname{J}_{\nu}(z)=\frac{\exp(-(\imaginaryI((\pi(2\nu+1))/4-z)))\mathrm{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, -(2\imaginaryI z))+\exp(\imaginaryI((\pi(2\nu+1))/4-z))\mathrm{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, 2\imaginaryI z)}{\sqrt{2\pi z}}$$
+$$\operatorname{J}_{\nu}(z)=\frac{\exponentialE^{-(\imaginaryI((\pi(2\nu+1))/4-z))}\operatorname{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, -(2\imaginaryI z))+\exponentialE^{\imaginaryI((\pi(2\nu+1))/4-z)}\operatorname{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, 2\imaginaryI z)}{\sqrt{2\pi z}}$$
 
-**Holds when** $\nu\in\C\land z\in\C\land\Re(z)\gt0$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\land\Re(z)\gt0$.
 **Symbols:** **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`127f05` · Fungrim entry ↗](https://fungrim.org/entry/127f05)
 
 ---
 
-$$((r^2+4r)-n^2+4)z\mapsto\operatorname{J}_{n}(z)^{\prime}(0)+(r+1)(r+2)z\mapsto\operatorname{J}_{n}(z)^{\prime}(0)=0$$
+$$((r^2+4r)-n^2+4)(z\mapsto\operatorname{J}_{n}(z))^{(r+2)}(0)+(r+1)(r+2)(z\mapsto\operatorname{J}_{n}(z))^{(r)}(0)=0$$
 
-**Holds when** $n\in\Z\land r\in\N$.
+**Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`15ac84` · Fungrim entry ↗](https://fungrim.org/entry/15ac84)
 
@@ -100683,15 +101954,15 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{I}_{n}(z)=\frac{\operatorname{J}_{n}(\imaginaryI z)}{\imaginaryI^{n}}$$
 
-**Holds when** $n\in\Z\land z\in\C$.
+**Holds when** $n\in\mathbb{Z}\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`15bbb1` · Fungrim entry ↗](https://fungrim.org/entry/15bbb1)
 
 ---
 
-$$\mathrm{HankelH2}(\nu, z)=\operatorname{J}_{\nu}(z)-\imaginaryI\operatorname{Y}_{\nu}(z)$$
+$$\operatorname{HankelH2}(\nu, z)=\operatorname{J}_{\nu}(z)-\imaginaryI\operatorname{Y}_{\nu}(z)$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **HankelH2** — Hankel function of the second kind.
 Used by the Compute Engine for simplification.
 [`1dce21` · Fungrim entry ↗](https://fungrim.org/entry/1dce21)
@@ -100700,48 +101971,48 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{Y}_{\nu}(z)=\frac{\cos(\pi\nu)\operatorname{J}_{\nu}(z)-\operatorname{J}_{-\nu}(z)}{\sin(\pi\nu)}$$
 
-**Holds when** $\nu\in\C\setminus\Z\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\setminus\mathbb{Z}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`2a4195` · Fungrim entry ↗](https://fungrim.org/entry/2a4195)
 
 ---
 
-$$\operatorname{J}_{\nu}(z)=\frac{z^{\nu}((\imaginaryI z)^{-(1/2)-\nu}\exp(\imaginaryI z)\mathrm{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, -(2\imaginaryI z))+(-(\imaginaryI z))^{-(1/2)-\nu}\exp(-(\imaginaryI z))\mathrm{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, 2\imaginaryI z))}{\sqrt{2\pi}}$$
+$$\operatorname{J}_{\nu}(z)=\frac{z^{\nu}}{\sqrt{2\pi}}((\imaginaryI z)^{-1/2-\nu}\exponentialE^{\imaginaryI z}\operatorname{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, -(2\imaginaryI z))+(-(\imaginaryI z))^{-1/2-\nu}\exponentialE^{-(\imaginaryI z)}\operatorname{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, 2\imaginaryI z))$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`32e162` · Fungrim entry ↗](https://fungrim.org/entry/32e162)
 
 ---
 
-$$z\mapsto\operatorname{Y}_{\nu}(z)^{\prime}(z)=\frac{1}{2}(\operatorname{Y}_{\nu-1}(z)-\operatorname{Y}_{\nu+1}(z))$$
+$$(z\mapsto\operatorname{Y}_{\nu}(z))^{\prime}(z)=\frac{1}{2}(\operatorname{Y}_{\nu-1}(z)-\operatorname{Y}_{\nu+1}(z))$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`40aeb6` · Fungrim entry ↗](https://fungrim.org/entry/40aeb6)
 
 ---
 
-$$\operatorname{K}_{\frac{1}{3}}(z)=\frac{\sqrt{3}\pi\operatorname{Ai}({(3z)/2^{1/3}}^2)}{\sqrt[3]{\frac{3z}{2}}}$$
+$$\operatorname{K}_{\frac{1}{3}}(z)=\frac{\sqrt{3}\pi}{\sqrt[3]{\frac{3z}{2}}}\operatorname{Ai}((((3z)/2)^{1/3})^2)$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`49d754` · Fungrim entry ↗](https://fungrim.org/entry/49d754)
 
 ---
 
-$$\operatorname{Y}_{\frac{1}{2}}(z)=-(\frac{1}{z}(\sqrt{\frac{2z}{\pi}}\cos(z)))$$
+$$\operatorname{Y}_{\frac{1}{2}}(z)=-(\sqrt{\frac{2z}{\pi}}\frac{\cos(z)}{z})$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`4dfd41` · Fungrim entry ↗](https://fungrim.org/entry/4dfd41)
 
 ---
 
-$$\operatorname{I}_{\nu}(z)=\frac{z\times(\operatorname{I}_{\nu-1}(z)-\operatorname{I}_{\nu+1}(z))}{2\nu}$$
+$$\operatorname{I}_{\nu}(z)=\frac{z}{2\nu}(\operatorname{I}_{\nu-1}(z)-\operatorname{I}_{\nu+1}(z))$$
 
-**Holds when** $\nu\in\Z\setminus\lbrace0\rbrace\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\setminus\lbrace0\rbrace\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{Z}\setminus\lbrace0\rbrace\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\setminus\lbrace0\rbrace\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`4fb391` · Fungrim entry ↗](https://fungrim.org/entry/4fb391)
 
@@ -100749,55 +102020,55 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{J}_{-n}(z)=(-1)^{n}\operatorname{J}_{n}(z)$$
 
-**Holds when** $n\in\Z\land z\in\C$.
+**Holds when** $n\in\mathbb{Z}\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`54bce2` · Fungrim entry ↗](https://fungrim.org/entry/54bce2)
 
 ---
 
-$$\operatorname{Y}_{-(\frac{1}{2})}(z)=\frac{1}{z}(\sqrt{\frac{2z}{\pi}}\sin(z))$$
+$$\operatorname{Y}_{-\frac{1}{2}}(z)=\sqrt{\frac{2z}{\pi}}\frac{\sin(z)}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`5679f2` · Fungrim entry ↗](https://fungrim.org/entry/5679f2)
 
 ---
 
-$$z\mapsto\operatorname{I}_{\nu}(z)^{\prime}(z)=\frac{1}{2}(\operatorname{I}_{\nu-1}(z)+\operatorname{I}_{\nu+1}(z))$$
+$$(z\mapsto\operatorname{I}_{\nu}(z))^{\prime}(z)=\frac{1}{2}(\operatorname{I}_{\nu-1}(z)+\operatorname{I}_{\nu+1}(z))$$
 
-**Holds when** $\nu\in\Z\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{Z}\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`58d91f` · Fungrim entry ↗](https://fungrim.org/entry/58d91f)
 
 ---
 
-$$z\mapsto\operatorname{J}_{\nu}(z)^{\prime}(z)=\frac{1}{2}(\operatorname{J}_{\nu-1}(z)-\operatorname{J}_{\nu+1}(z))$$
+$$(z\mapsto\operatorname{J}_{\nu}(z))^{\prime}(z)=\frac{1}{2}(\operatorname{J}_{\nu-1}(z)-\operatorname{J}_{\nu+1}(z))$$
 
-**Holds when** $\nu\in\Z\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{Z}\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`5aceb9` · Fungrim entry ↗](https://fungrim.org/entry/5aceb9)
 
 ---
 
-$$\operatorname{I}_{-(\frac{1}{2})}(z)=\frac{1}{z}(\sqrt{\frac{2z}{\pi}}\cosh(z))$$
+$$\operatorname{I}_{-\frac{1}{2}}(z)=\sqrt{\frac{2z}{\pi}}\frac{\cosh(z)}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`5d9c43` · Fungrim entry ↗](https://fungrim.org/entry/5d9c43)
 
 ---
 
-$$\operatorname{J}_{-(\frac{1}{2})}(z)=\frac{1}{z}(\sqrt{\frac{2z}{\pi}}\cos(z))$$
+$$\operatorname{J}_{-\frac{1}{2}}(z)=\sqrt{\frac{2z}{\pi}}\frac{\cos(z)}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`621a9b` · Fungrim entry ↗](https://fungrim.org/entry/621a9b)
 
 ---
 
-$$z^2z\mapsto\operatorname{Y}_{\nu}(z)^{\doubleprime}(z)+zz\mapsto\operatorname{Y}_{\nu}(z)^{\prime}(z)+(z^2-\nu^2)\operatorname{Y}_{\nu}(z)=0$$
+$$z^2(z\mapsto\operatorname{Y}_{\nu}(z))^{\doubleprime}(z)+z\times(z\mapsto\operatorname{Y}_{\nu}(z))^{\prime}(z)+(z^2-\nu^2)\operatorname{Y}_{\nu}(z)=0$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`62f23c` · Fungrim entry ↗](https://fungrim.org/entry/62f23c)
 
@@ -100805,74 +102076,74 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{I}_{\frac{3}{2}}(z)=\sqrt{\frac{2z}{\pi}}(\frac{\cosh(z)}{z}-\frac{\sinh(z)}{z^2})$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`65647f` · Fungrim entry ↗](https://fungrim.org/entry/65647f)
 
 ---
 
-$$\operatorname{J}_{-(\frac{1}{3})}(z)=\frac{3\operatorname{Ai}(-{(3z)/2^{1/3}}^2)+\sqrt{3}\operatorname{Bi}(-{(3z)/2^{1/3}}^2)}{2\sqrt[3]{\frac{3z}{2}}}$$
+$$\operatorname{J}_{-\frac{1}{3}}(z)=\frac{3\operatorname{Ai}(-(((3z)/2)^{1/3})^2)+\sqrt{3}\operatorname{Bi}(-(((3z)/2)^{1/3})^2)}{2\sqrt[3]{\frac{3z}{2}}}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`685892` · Fungrim entry ↗](https://fungrim.org/entry/685892)
 
 ---
 
-$$\mathrm{HankelH1}(\nu, z)=\operatorname{J}_{\nu}(z)+\imaginaryI\operatorname{Y}_{\nu}(z)$$
+$$\operatorname{HankelH1}(\nu, z)=\operatorname{J}_{\nu}(z)+\imaginaryI\operatorname{Y}_{\nu}(z)$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **HankelH1** — Hankel function of the first kind.
 Used by the Compute Engine for simplification.
 [`6a6a09` · Fungrim entry ↗](https://fungrim.org/entry/6a6a09)
 
 ---
 
-$$(\frac{z^2(r^2+7r+12)z\mapsto\operatorname{K}_{\nu}(z)^{\prime}(z)}{(r+4)!}+\frac{z\times(2r^2+11r+15)z\mapsto\operatorname{K}_{\nu}(z)^{\prime}(z)}{(r+3)!}+\frac{(r\times(r+4)-z^2-\nu^2+4)z\mapsto\operatorname{K}_{\nu}(z)^{\prime}(z)}{(r+2)!})-\frac{2zz\mapsto\operatorname{K}_{\nu}(z)^{\prime}(z)}{(r+1)!}-\frac{1}{r!}(z\mapsto\operatorname{K}_{\nu}(z)^{\prime}(z))=0$$
+$$(z^2(r^2+7r+12)\frac{(z\mapsto\operatorname{K}_{\nu}(z))^{(r+4)}(z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{(z\mapsto\operatorname{K}_{\nu}(z))^{(r+3)}(z)}{(r+3)!}+(r\times(r+4)-z^2-\nu^2+4)\frac{(z\mapsto\operatorname{K}_{\nu}(z))^{(r+2)}(z)}{(r+2)!})-2z\frac{(z\mapsto\operatorname{K}_{\nu}(z))^{(r+1)}(z)}{(r+1)!}-\frac{1}{r!}(z\mapsto\operatorname{K}_{\nu}(z))^{(r)}(z)=0$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace\land r\in\N$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`7377c8` · Fungrim entry ↗](https://fungrim.org/entry/7377c8)
 
 ---
 
-$$\operatorname{K}_{-(\frac{1}{2})}(z)=\frac{1}{z}(\sqrt{\frac{\pi z}{2}}\exp(-z))$$
+$$\operatorname{K}_{-\frac{1}{2}}(z)=\sqrt{\frac{\pi z}{2}}\frac{\exponentialE^{-z}}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`7ac286` · Fungrim entry ↗](https://fungrim.org/entry/7ac286)
 
 ---
 
-$$\operatorname{I}_{\nu}(z)=\frac{1}{\pi}(\int_{0}^{\pi}\!\exp(z\cos(t))\cos(\nu t)\, \mathrm{d}t)-\frac{1}{\pi}(\sin(\pi\nu)\int_{0}^{\infty}\!\exp(-(z\cosh(t))-\nu t)\, \mathrm{d}t)$$
+$$\operatorname{I}_{\nu}(z)=\frac{1}{\pi}\int_{0}^{\pi}\!\exponentialE^{z\cos(t)}\cos(\nu t)\, \differentialD t-\frac{\sin(\pi\nu)}{\pi}\int_{0}^{\infty}\!\exponentialE^{-(z\cosh(t))-\nu t}\, \differentialD t$$
 
-**Holds when** $\nu\in\C\land z\in\C\land\Re(z)\gt0$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\land\Re(z)\gt0$.
 Used by the Compute Engine for simplification.
 [`7ae3ed` · Fungrim entry ↗](https://fungrim.org/entry/7ae3ed)
 
 ---
 
-$$\operatorname{K}_{\nu}(z)=\frac{\exp(-z)\mathrm{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, 2z)}{\sqrt{\frac{2z}{\pi}}}$$
+$$\operatorname{K}_{\nu}(z)=\frac{\exponentialE^{-z}}{\sqrt{\frac{2z}{\pi}}}\operatorname{HypergeometricUStar}(\nu+\frac{1}{2}, 2\nu+1, 2z)$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`7efe21` · Fungrim entry ↗](https://fungrim.org/entry/7efe21)
 
 ---
 
-$$\operatorname{I}_{\nu}(z)=\frac{z}{2}^{\nu}\mathrm{Hypergeometric0F1Regularized}(\nu+1, \frac{z^2}{4})$$
+$$\operatorname{I}_{\nu}(z)=(\frac{z}{2})^{\nu}\operatorname{Hypergeometric0F1Regularized}(\nu+1, \frac{z^2}{4})$$
 
-**Holds when** $\nu\in\N\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{N}\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **Hypergeometric0F1Regularized** — Regularized confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`81eec6` · Fungrim entry ↗](https://fungrim.org/entry/81eec6)
 
 ---
 
-$$z\mapsto\operatorname{K}_{0}(z)^{\prime}(z)=-\operatorname{K}_{1}(z)$$
+$$(z\mapsto\operatorname{K}_{0}(z))^{\prime}(z)=-\operatorname{K}_{1}(z)$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`81ffcd` · Fungrim entry ↗](https://fungrim.org/entry/81ffcd)
 
@@ -100880,64 +102151,72 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{Y}_{\frac{3}{2}}(z)=-(\sqrt{\frac{2z}{\pi}}(\frac{\cos(z)}{z^2}+\frac{\sin(z)}{z}))$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`8472cc` · Fungrim entry ↗](https://fungrim.org/entry/8472cc)
 
 ---
 
-$$z\mapsto\operatorname{Y}_{0}(z)^{\prime}(z)=-\operatorname{Y}_{1}(z)$$
+$$\operatorname{I}_{\nu}(z)=\frac{z^{\nu}}{(\imaginaryI z)^{\nu}}\operatorname{J}_{\nu}(\imaginaryI z)$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\land(z\ne0\lor\nu=0)$.
+Used by the Compute Engine for simplification.
+[`86bc7d` · Fungrim entry ↗](https://fungrim.org/entry/86bc7d)
+
+---
+
+$$(z\mapsto\operatorname{Y}_{0}(z))^{\prime}(z)=-\operatorname{Y}_{1}(z)$$
+
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`8b6264` · Fungrim entry ↗](https://fungrim.org/entry/8b6264)
 
 ---
 
-$$(z^2z\mapsto\operatorname{I}_{\nu}(z)^{\doubleprime}(z)+zz\mapsto\operatorname{I}_{\nu}(z)^{\prime}(z))-(z^2+\nu^2)\operatorname{I}_{\nu}(z)=0$$
+$$(z^2(z\mapsto\operatorname{I}_{\nu}(z))^{\doubleprime}(z)+z\times(z\mapsto\operatorname{I}_{\nu}(z))^{\prime}(z))-(z^2+\nu^2)\operatorname{I}_{\nu}(z)=0$$
 
-**Holds when** $\nu\in\Z\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{Z}\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`95e561` · Fungrim entry ↗](https://fungrim.org/entry/95e561)
 
 ---
 
-$$\operatorname{K}_{\nu}(z)=\frac{\pi(\frac{\mathrm{Hypergeometric0F1Regularized}(1-\nu, z^2/4)}{z/2^{\nu}}-z/2^{\nu}\mathrm{Hypergeometric0F1Regularized}(1+\nu, z^2/4))}{2\sin(\pi\nu)}$$
+$$\operatorname{K}_{\nu}(z)=\frac{\pi}{2\sin(\pi\nu)}(\frac{\operatorname{Hypergeometric0F1Regularized}(1-\nu, z^2/4)}{(z/2)^{\nu}}-(\frac{z}{2})^{\nu}\operatorname{Hypergeometric0F1Regularized}(1+\nu, \frac{z^2}{4}))$$
 
-**Holds when** $\nu\in\C\setminus\Z\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\setminus\mathbb{Z}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **Hypergeometric0F1Regularized** — Regularized confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`98703d` · Fungrim entry ↗](https://fungrim.org/entry/98703d)
 
 ---
 
-$$\operatorname{J}_{\nu}(z)=\frac{\frac{z}{2}^{\nu}\exp(-(\imaginaryI z))\mathrm{Hypergeometric1F1}(\nu+\frac{1}{2}, 2\nu+1, 2\imaginaryI z)}{\Gamma(\nu+1)}$$
+$$\operatorname{J}_{\nu}(z)=(\frac{z}{2})^{\nu}\frac{\exponentialE^{-(\imaginaryI z)}}{\Gamma(\nu+1)}\operatorname{Hypergeometric1F1}(\nu+\frac{1}{2}, 2\nu+1, 2\imaginaryI z)$$
 
-**Holds when** $\nu\in\N\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\land\nu\notin-\infty..(-1)\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{N}\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land\nu\notin-\infty..(-1)\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`9ad254` · Fungrim entry ↗](https://fungrim.org/entry/9ad254)
 
 ---
 
-$$\frac{z^2(r^2+7r+12)z\mapsto\operatorname{J}_{\nu}(z)^{\prime}(z)}{(r+4)!}+\frac{z\times(2r^2+11r+15)z\mapsto\operatorname{J}_{\nu}(z)^{\prime}(z)}{(r+3)!}+\frac{((r\times(r+4)+z^2)-\nu^2+4)z\mapsto\operatorname{J}_{\nu}(z)^{\prime}(z)}{(r+2)!}+\frac{2zz\mapsto\operatorname{J}_{\nu}(z)^{\prime}(z)}{(r+1)!}+\frac{1}{r!}(z\mapsto\operatorname{J}_{\nu}(z)^{\prime}(z))=0$$
+$$z^2(r^2+7r+12)\frac{(z\mapsto\operatorname{J}_{\nu}(z))^{(r+4)}(z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{(z\mapsto\operatorname{J}_{\nu}(z))^{(r+3)}(z)}{(r+3)!}+((r\times(r+4)+z^2)-\nu^2+4)\frac{(z\mapsto\operatorname{J}_{\nu}(z))^{(r+2)}(z)}{(r+2)!}+2z\frac{(z\mapsto\operatorname{J}_{\nu}(z))^{(r+1)}(z)}{(r+1)!}+\frac{1}{r!}(z\mapsto\operatorname{J}_{\nu}(z))^{(r)}(z)=0$$
 
-**Holds when** $\nu\in\Z\land z\in\C\land r\in\N$ &nbsp;_or_&nbsp; $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace\land r\in\N$.
+**Holds when** $\nu\in\mathbb{Z}\land z\in\mathbb{C}\land r\in\mathbb{N}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`9b2f38` · Fungrim entry ↗](https://fungrim.org/entry/9b2f38)
 
 ---
 
-$$\operatorname{K}_{\nu}(z)=-(\frac{z\times(\operatorname{K}_{\nu-1}(z)-\operatorname{K}_{\nu+1}(z))}{2\nu})$$
+$$\operatorname{K}_{\nu}(z)=-(\frac{z}{2\nu}(\operatorname{K}_{\nu-1}(z)-\operatorname{K}_{\nu+1}(z)))$$
 
-**Holds when** $\nu\in\Z\setminus\lbrace0\rbrace\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\setminus\lbrace0\rbrace\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{Z}\setminus\lbrace0\rbrace\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\setminus\lbrace0\rbrace\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`9d98f8` · Fungrim entry ↗](https://fungrim.org/entry/9d98f8)
 
 ---
 
-$$z\mapsto\operatorname{K}_{\nu}(z)^{\prime}(z)=-(\frac{1}{2}(\operatorname{K}_{\nu-1}(z)+\operatorname{K}_{\nu+1}(z)))$$
+$$(z\mapsto\operatorname{K}_{\nu}(z))^{\prime}(z)=-\frac{1}{2}(\operatorname{K}_{\nu-1}(z)+\operatorname{K}_{\nu+1}(z))$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`a0ff0b` · Fungrim entry ↗](https://fungrim.org/entry/a0ff0b)
 
@@ -100945,23 +102224,23 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{J}_{\frac{3}{2}}(z)=\sqrt{\frac{2z}{\pi}}(\frac{\sin(z)}{z^2}-\frac{\cos(z)}{z})$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`a2a294` · Fungrim entry ↗](https://fungrim.org/entry/a2a294)
 
 ---
 
-$$\operatorname{I}_{\frac{1}{2}}(z)=\frac{1}{z}(\sqrt{\frac{2z}{\pi}}\sinh(z))$$
+$$\operatorname{I}_{\frac{1}{2}}(z)=\sqrt{\frac{2z}{\pi}}\frac{\sinh(z)}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`a59981` · Fungrim entry ↗](https://fungrim.org/entry/a59981)
 
 ---
 
-$$z^2z\mapsto\operatorname{J}_{\nu}(z)^{\doubleprime}(z)+zz\mapsto\operatorname{J}_{\nu}(z)^{\prime}(z)+(z^2-\nu^2)\operatorname{J}_{\nu}(z)=0$$
+$$z^2(z\mapsto\operatorname{J}_{\nu}(z))^{\doubleprime}(z)+z\times(z\mapsto\operatorname{J}_{\nu}(z))^{\prime}(z)+(z^2-\nu^2)\operatorname{J}_{\nu}(z)=0$$
 
-**Holds when** $\nu\in\Z\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{Z}\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`ad9caa` · Fungrim entry ↗](https://fungrim.org/entry/ad9caa)
 
@@ -100969,72 +102248,72 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{I}_{-n}(z)=\operatorname{I}_{n}(z)$$
 
-**Holds when** $n\in\Z\land z\in\C$.
-Used by the Compute Engine for expansion.
+**Holds when** $n\in\mathbb{Z}\land z\in\mathbb{C}$.
+Used by the Compute Engine for simplification.
 [`afbd22` · Fungrim entry ↗](https://fungrim.org/entry/afbd22)
 
 ---
 
-$$\operatorname{Y}_{\nu}(z)=\frac{\cos(\pi\nu)z/2^{\nu}\mathrm{Hypergeometric0F1Regularized}(\nu+1, -(z^2/4))-\frac{\mathrm{Hypergeometric0F1Regularized}(1-\nu, -(z^2/4))}{z/2^{\nu}}}{\sin(\pi\nu)}$$
+$$\operatorname{Y}_{\nu}(z)=\frac{\cos(\pi\nu)(z/2)^{\nu}\operatorname{Hypergeometric0F1Regularized}(\nu+1, -z^2/4)-\frac{\operatorname{Hypergeometric0F1Regularized}(1-\nu, -z^2/4)}{(z/2)^{\nu}}}{\sin(\pi\nu)}$$
 
-**Holds when** $\nu\in\C\setminus\Z\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\setminus\mathbb{Z}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **Hypergeometric0F1Regularized** — Regularized confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`b049dc` · Fungrim entry ↗](https://fungrim.org/entry/b049dc)
 
 ---
 
-$$\operatorname{Y}_{\nu}(z)=\frac{z\times(\operatorname{Y}_{\nu-1}(z)+\operatorname{Y}_{\nu+1}(z))}{2\nu}$$
+$$\operatorname{Y}_{\nu}(z)=\frac{z}{2\nu}(\operatorname{Y}_{\nu-1}(z)+\operatorname{Y}_{\nu+1}(z))$$
 
-**Holds when** $\nu\in\Z\setminus\lbrace0\rbrace\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\setminus\lbrace0\rbrace\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{Z}\setminus\lbrace0\rbrace\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\setminus\lbrace0\rbrace\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`b6d600` · Fungrim entry ↗](https://fungrim.org/entry/b6d600)
 
 ---
 
-$$z\mapsto\operatorname{I}_{0}(z)^{\prime}(z)=\operatorname{I}_{1}(z)$$
+$$(z\mapsto\operatorname{I}_{0}(z))^{\prime}(z)=\operatorname{I}_{1}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`c0247f` · Fungrim entry ↗](https://fungrim.org/entry/c0247f)
 
 ---
 
-$$\operatorname{K}_{\frac{2}{3}}(z)=-(\frac{\sqrt{3}\pi w\mapsto\operatorname{Ai}(w)^{\prime}({(3z)/2^{1/3}}^2)}{{(3z)/2^{1/3}}^2})$$
+$$\operatorname{K}_{\frac{2}{3}}(z)=-(\frac{\sqrt{3}\pi}{(((3z)/2)^{1/3})^2}(w\mapsto\operatorname{Ai}(w))^{\prime}((((3z)/2)^{1/3})^2))$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`c362e8` · Fungrim entry ↗](https://fungrim.org/entry/c362e8)
 
 ---
 
-$$\operatorname{J}_{\nu}(z)=\frac{1}{\pi}(\int_{0}^{\pi}\!\cos(\nu t-z\sin(t))\, \mathrm{d}t)-\frac{1}{\pi}(\sin(\pi\nu)\int_{0}^{\infty}\!\exp(-(z\sinh(t))-\nu t)\, \mathrm{d}t)$$
+$$\operatorname{J}_{\nu}(z)=\frac{1}{\pi}\int_{0}^{\pi}\!\cos(\nu t-z\sin(t))\, \differentialD t-\frac{\sin(\pi\nu)}{\pi}\int_{0}^{\infty}\!\exponentialE^{-(z\sinh(t))-\nu t}\, \differentialD t$$
 
-**Holds when** $\nu\in\C\land z\in\C\land\Re(z)\gt0$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\land\Re(z)\gt0$.
 Used by the Compute Engine for simplification.
 [`cac83e` · Fungrim entry ↗](https://fungrim.org/entry/cac83e)
 
 ---
 
-$$\operatorname{K}_{\frac{1}{2}}(z)=\frac{1}{z}(\sqrt{\frac{\pi z}{2}}\exp(-z))$$
+$$\operatorname{K}_{\frac{1}{2}}(z)=\sqrt{\frac{\pi z}{2}}\frac{\exponentialE^{-z}}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`d1f5c5` · Fungrim entry ↗](https://fungrim.org/entry/d1f5c5)
 
 ---
 
-$$\operatorname{J}_{\frac{1}{3}}(z)=\frac{3\operatorname{Ai}(-{(3z)/2^{1/3}}^2)-\sqrt{3}\operatorname{Bi}(-{(3z)/2^{1/3}}^2)}{2\sqrt[3]{\frac{3z}{2}}}$$
+$$\operatorname{J}_{\frac{1}{3}}(z)=\frac{3\operatorname{Ai}(-(((3z)/2)^{1/3})^2)-\sqrt{3}\operatorname{Bi}(-(((3z)/2)^{1/3})^2)}{2\sqrt[3]{\frac{3z}{2}}}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`d39c46` · Fungrim entry ↗](https://fungrim.org/entry/d39c46)
 
 ---
 
-$$\operatorname{J}_{\nu}(z)=\frac{z\times(\operatorname{J}_{\nu-1}(z)+\operatorname{J}_{\nu+1}(z))}{2\nu}$$
+$$\operatorname{J}_{\nu}(z)=\frac{z}{2\nu}(\operatorname{J}_{\nu-1}(z)+\operatorname{J}_{\nu+1}(z))$$
 
-**Holds when** $\nu\in\Z\setminus\lbrace0\rbrace\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\setminus\lbrace0\rbrace\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{Z}\setminus\lbrace0\rbrace\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\setminus\lbrace0\rbrace\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`d56914` · Fungrim entry ↗](https://fungrim.org/entry/d56914)
 
@@ -101042,72 +102321,72 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{Y}_{n}(z)=-\frac{2}{\pi}(\imaginaryI^{n}\operatorname{K}_{n}(\imaginaryI z)+(\ln(\imaginaryI z)-\ln(z))\operatorname{J}_{n}(z))$$
 
-**Holds when** $n\in\Z\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $n\in\mathbb{Z}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`d5b7e8` · Fungrim entry ↗](https://fungrim.org/entry/d5b7e8)
 
 ---
 
-$$(\frac{z^2(r^2+7r+12)z\mapsto\operatorname{I}_{\nu}(z)^{\prime}(z)}{(r+4)!}+\frac{z\times(2r^2+11r+15)z\mapsto\operatorname{I}_{\nu}(z)^{\prime}(z)}{(r+3)!}+\frac{(r\times(r+4)-z^2-\nu^2+4)z\mapsto\operatorname{I}_{\nu}(z)^{\prime}(z)}{(r+2)!})-\frac{2zz\mapsto\operatorname{I}_{\nu}(z)^{\prime}(z)}{(r+1)!}-\frac{1}{r!}(z\mapsto\operatorname{I}_{\nu}(z)^{\prime}(z))=0$$
+$$(z^2(r^2+7r+12)\frac{(z\mapsto\operatorname{I}_{\nu}(z))^{(r+4)}(z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{(z\mapsto\operatorname{I}_{\nu}(z))^{(r+3)}(z)}{(r+3)!}+(r\times(r+4)-z^2-\nu^2+4)\frac{(z\mapsto\operatorname{I}_{\nu}(z))^{(r+2)}(z)}{(r+2)!})-2z\frac{(z\mapsto\operatorname{I}_{\nu}(z))^{(r+1)}(z)}{(r+1)!}-\frac{1}{r!}(z\mapsto\operatorname{I}_{\nu}(z))^{(r)}(z)=0$$
 
-**Holds when** $\nu\in\Z\land z\in\C\land r\in\N$ &nbsp;_or_&nbsp; $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace\land r\in\N$.
+**Holds when** $\nu\in\mathbb{Z}\land z\in\mathbb{C}\land r\in\mathbb{N}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`e233b0` · Fungrim entry ↗](https://fungrim.org/entry/e233b0)
 
 ---
 
-$$\operatorname{J}_{\frac{2}{3}}(z)=\frac{3w\mapsto\operatorname{Ai}(w)^{\prime}(-{(3z)/2^{1/3}}^2)+\sqrt{3}w\mapsto\operatorname{Bi}(w)^{\prime}(-{(3z)/2^{1/3}}^2)}{2{(3z)/2^{1/3}}^2}$$
+$$\operatorname{J}_{\frac{2}{3}}(z)=\frac{3(w\mapsto\operatorname{Ai}(w))^{\prime}(-(((3z)/2)^{1/3})^2)+\sqrt{3}(w\mapsto\operatorname{Bi}(w))^{\prime}(-(((3z)/2)^{1/3})^2)}{2(((3z)/2)^{1/3})^2}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`e72e96` · Fungrim entry ↗](https://fungrim.org/entry/e72e96)
 
 ---
 
-$$\frac{z^2(r^2+7r+12)z\mapsto\operatorname{Y}_{\nu}(z)^{\prime}(z)}{(r+4)!}+\frac{z\times(2r^2+11r+15)z\mapsto\operatorname{Y}_{\nu}(z)^{\prime}(z)}{(r+3)!}+\frac{((r\times(r+4)+z^2)-\nu^2+4)z\mapsto\operatorname{Y}_{\nu}(z)^{\prime}(z)}{(r+2)!}+\frac{2zz\mapsto\operatorname{Y}_{\nu}(z)^{\prime}(z)}{(r+1)!}+\frac{1}{r!}(z\mapsto\operatorname{Y}_{\nu}(z)^{\prime}(z))=0$$
+$$z^2(r^2+7r+12)\frac{(z\mapsto\operatorname{Y}_{\nu}(z))^{(r+4)}(z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{(z\mapsto\operatorname{Y}_{\nu}(z))^{(r+3)}(z)}{(r+3)!}+((r\times(r+4)+z^2)-\nu^2+4)\frac{(z\mapsto\operatorname{Y}_{\nu}(z))^{(r+2)}(z)}{(r+2)!}+2z\frac{(z\mapsto\operatorname{Y}_{\nu}(z))^{(r+1)}(z)}{(r+1)!}+\frac{1}{r!}(z\mapsto\operatorname{Y}_{\nu}(z))^{(r)}(z)=0$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace\land r\in\N$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`e85dee` · Fungrim entry ↗](https://fungrim.org/entry/e85dee)
 
 ---
 
-$$\operatorname{J}_{\nu}(z)=\frac{z}{2}^{\nu}\mathrm{Hypergeometric0F1Regularized}(\nu+1, -(\frac{z^2}{4}))$$
+$$\operatorname{J}_{\nu}(z)=(\frac{z}{2})^{\nu}\operatorname{Hypergeometric0F1Regularized}(\nu+1, -\frac{z^2}{4})$$
 
-**Holds when** $\nu\in\N\land z\in\C$ &nbsp;_or_&nbsp; $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{N}\land z\in\mathbb{C}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **Hypergeometric0F1Regularized** — Regularized confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`ecd36f` · Fungrim entry ↗](https://fungrim.org/entry/ecd36f)
 
 ---
 
-$$z\mapsto\operatorname{J}_{0}(z)^{\prime}(z)=-\operatorname{J}_{1}(z)$$
+$$(z\mapsto\operatorname{J}_{0}(z))^{\prime}(z)=-\operatorname{J}_{1}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`f1afc0` · Fungrim entry ↗](https://fungrim.org/entry/f1afc0)
 
 ---
 
-$$((r^2+4r)-n^2+4)z\mapsto\operatorname{I}_{n}(z)^{\prime}(0)-(r+1)(r+2)z\mapsto\operatorname{I}_{n}(z)^{\prime}(0)=0$$
+$$((r^2+4r)-n^2+4)(z\mapsto\operatorname{I}_{n}(z))^{(r+2)}(0)-(r+1)(r+2)(z\mapsto\operatorname{I}_{n}(z))^{(r)}(0)=0$$
 
-**Holds when** $n\in\Z\land r\in\N$.
+**Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`f303c9` · Fungrim entry ↗](https://fungrim.org/entry/f303c9)
 
 ---
 
-$$(z^2z\mapsto\operatorname{K}_{\nu}(z)^{\doubleprime}(z)+zz\mapsto\operatorname{K}_{\nu}(z)^{\prime}(z))-(z^2+\nu^2)\operatorname{K}_{\nu}(z)=0$$
+$$(z^2(z\mapsto\operatorname{K}_{\nu}(z))^{\doubleprime}(z)+z\times(z\mapsto\operatorname{K}_{\nu}(z))^{\prime}(z))-(z^2+\nu^2)\operatorname{K}_{\nu}(z)=0$$
 
-**Holds when** $\nu\in\C\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`fd9add` · Fungrim entry ↗](https://fungrim.org/entry/fd9add)
 
 ---
 
-$$\operatorname{K}_{-(\frac{1}{3})}(z)=\frac{\sqrt{3}\pi\operatorname{Ai}({(3z)/2^{1/3}}^2)}{\sqrt[3]{\frac{3z}{2}}}$$
+$$\operatorname{K}_{-\frac{1}{3}}(z)=\frac{\sqrt{3}\pi}{\sqrt[3]{\frac{3z}{2}}}\operatorname{Ai}((((3z)/2)^{1/3})^2)$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`fda595` · Fungrim entry ↗](https://fungrim.org/entry/fda595)
 
@@ -101115,98 +102394,116 @@ Used by the Compute Engine for simplification.
 
 ## Confluent hypergeometric functions
 
-$$\mathrm{Hypergeometric0F1Regularized}(a, z)=\sqrt{z}^{1-a}\operatorname{I}_{a-1}(2\sqrt{z})$$
+$$\operatorname{Hypergeometric0F1Regularized}(a, z)=\sqrt{z}^{1-a}\operatorname{I}_{a-1}(2\sqrt{z})$$
 
-**Holds when** $a\in\C\land z\in\C\land z\ne0$.
+**Holds when** $a\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0$.
 **Symbols:** **Hypergeometric0F1Regularized** — Regularized confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`00dfd1` · Fungrim entry ↗](https://fungrim.org/entry/00dfd1)
 
 ---
 
-$$\mathrm{Hypergeometric0F1}(a, z)=\exp(-(2\sqrt{z}))\mathrm{Hypergeometric1F1}(a-\frac{1}{2}, 2a-1, 4\sqrt{z})$$
+$$(z\times(z\mapsto C\operatorname{Hypergeometric1F1Regularized}(a, b, z)+D_{\mathrm{var}}\operatorname{HypergeometricU}(a, b, z))^{\doubleprime}(z)+(b-z)(z\mapsto C\operatorname{Hypergeometric1F1Regularized}(a, b, z)+D_{\mathrm{var}}\operatorname{HypergeometricU}(a, b, z))^{\prime}(z))-a\times(C\operatorname{Hypergeometric1F1Regularized}(a, b, z)+D_{\mathrm{var}}\operatorname{HypergeometricU}(a, b, z))=0$$
 
-**Holds when** $a\in\C\land z\in\C\land2a\notin-\infty..1$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land z\in\mathbb{C}\land C\in\mathbb{C}\land D_{\mathrm{var}}\in\mathbb{C}\land(D_{\mathrm{var}}=0\lor z\ne0\lor-a\in\mathbb{N})$.
+**Symbols:** **Hypergeometric1F1Regularized** — Regularized Kummer confluent hypergeometric function; **HypergeometricU** — Tricomi confluent hypergeometric function.
+Used by the Compute Engine for simplification.
+[`06f229` · Fungrim entry ↗](https://fungrim.org/entry/06f229)
+
+---
+
+$$\operatorname{Hypergeometric0F1}(a, z)=\exponentialE^{-(2\sqrt{z})}\operatorname{Hypergeometric1F1}(a-\frac{1}{2}, 2a-1, 4\sqrt{z})$$
+
+**Holds when** $a\in\mathbb{C}\land z\in\mathbb{C}\land2a\notin-\infty..1$.
 **Symbols:** **Hypergeometric0F1** — Confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`2df3e3` · Fungrim entry ↗](https://fungrim.org/entry/2df3e3)
 
 ---
 
-$$\mathrm{Hypergeometric0F1Regularized}(a, z)=\sqrt{-z}^{1-a}\operatorname{J}_{a-1}(2\sqrt{-z})$$
+$$\operatorname{Hypergeometric0F1Regularized}(a, z)=\sqrt{-z}^{1-a}\operatorname{J}_{a-1}(2\sqrt{-z})$$
 
-**Holds when** $a\in\C\land z\in\C\land z\ne0$.
+**Holds when** $a\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0$.
 **Symbols:** **Hypergeometric0F1Regularized** — Regularized confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`325a0e` · Fungrim entry ↗](https://fungrim.org/entry/325a0e)
 
 ---
 
-$$\mathrm{HypergeometricUStar}(a, b, z)=\mathrm{Hypergeometric2F0}(a, a-b+1, -(\frac{1}{z}))$$
+$$\operatorname{HypergeometricUStar}(a, b, z)=\operatorname{Hypergeometric2F0}(a, a-b+1, -\frac{1}{z})$$
 
-**Holds when** $a\in\C\land b\in\C\land z\in\C\land z\ne0$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0$.
 **Symbols:** **Hypergeometric2F0** — Tricomi confluent hypergeometric function, alternative notation; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`4cf1e9` · Fungrim entry ↗](https://fungrim.org/entry/4cf1e9)
 
 ---
 
-$$\mathrm{HypergeometricU}(a, b, z)=\frac{\Gamma(1-b)\mathrm{Hypergeometric1F1}(a, b, z)}{\Gamma(a-b+1)}+\frac{1}{\Gamma(a)}(\Gamma(b-1)z^{1-b}\mathrm{Hypergeometric1F1}(a-b+1, 2-b, z))$$
+$$\operatorname{HypergeometricU}(a, b, z)=\frac{\Gamma(1-b)}{\Gamma(a-b+1)}\operatorname{Hypergeometric1F1}(a, b, z)+\frac{\Gamma(b-1)}{\Gamma(a)}z^{1-b}\operatorname{Hypergeometric1F1}(a-b+1, 2-b, z)$$
 
-**Holds when** $a\in\C\land b\in\C\land z\in\C\land z\ne0\land b\notin\Z$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0\land b\notin\mathbb{Z}$.
 **Symbols:** **HypergeometricU** — Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`6cf802` · Fungrim entry ↗](https://fungrim.org/entry/6cf802)
 
 ---
 
-$$\mathrm{HypergeometricU}(a, b, z)=z^{1-b}\mathrm{HypergeometricU}((1+a)-b, 2-b, z)$$
+$$\operatorname{HypergeometricU}(a, b, z)=z^{1-b}\operatorname{HypergeometricU}((1+a)-b, 2-b, z)$$
 
-**Holds when** $a\in\C\land b\in\C\land z\in\C\land z\ne0$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0$.
 **Symbols:** **HypergeometricU** — Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`9d3147` · Fungrim entry ↗](https://fungrim.org/entry/9d3147)
 
 ---
 
-$$\mathrm{Hypergeometric1F1Regularized}(a, b, z)=\exponentialE^{z}\mathrm{Hypergeometric1F1Regularized}(b-a, b, -z)$$
+$$\operatorname{Hypergeometric1F1Regularized}(a, b, z)=\exponentialE^{z}\operatorname{Hypergeometric1F1Regularized}(b-a, b, -z)$$
 
-**Holds when** $a\in\C\land b\in\C\land z\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric1F1Regularized** — Regularized Kummer confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`a047eb` · Fungrim entry ↗](https://fungrim.org/entry/a047eb)
 
 ---
 
-$$\mathrm{Hypergeometric1F1}(a, b, z)=\exponentialE^{z}\mathrm{Hypergeometric1F1}(b-a, b, -z)$$
+$$(z\times(z\mapsto C\operatorname{Hypergeometric0F1Regularized}(a, z)+D_{\mathrm{var}}z^{1-a}\operatorname{Hypergeometric0F1Regularized}(2-a, z))^{\doubleprime}(z)+a\times(z\mapsto C\operatorname{Hypergeometric0F1Regularized}(a, z)+D_{\mathrm{var}}z^{1-a}\operatorname{Hypergeometric0F1Regularized}(2-a, z))^{\prime}(z))-(C\operatorname{Hypergeometric0F1Regularized}(a, z)+D_{\mathrm{var}}z^{1-a}\operatorname{Hypergeometric0F1Regularized}(2-a, z))=0$$
 
-**Holds when** $a\in\C\land b\in\C\setminus\Z_{\le0}\land z\in\C$.
+**Holds when** $a\in\mathbb{C}\land z\in\mathbb{C}\land C\in\mathbb{C}\land D_{\mathrm{var}}\in\mathbb{C}\land(z\ne0\lor1-a\in\mathbb{N})$.
+**Symbols:** **Hypergeometric0F1Regularized** — Regularized confluent hypergeometric limit function.
+Used by the Compute Engine for simplification.
+[`bb5d67` · Fungrim entry ↗](https://fungrim.org/entry/bb5d67)
+
+---
+
+$$\operatorname{Hypergeometric1F1}(a, b, z)=\exponentialE^{z}\operatorname{Hypergeometric1F1}(b-a, b, -z)$$
+
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`be533c` · Fungrim entry ↗](https://fungrim.org/entry/be533c)
 
 ---
 
-$$\mathrm{HypergeometricUStar}(a, b, z)=z^{a}\mathrm{HypergeometricU}(a, b, z)$$
+$$\operatorname{HypergeometricUStar}(a, b, z)=z^{a}\operatorname{HypergeometricU}(a, b, z)$$
 
-**Holds when** $a\in\C\land b\in\C\land z\in\C\land z\ne0$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0$.
 **Symbols:** **HypergeometricU** — Tricomi confluent hypergeometric function; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`c8fcc7` · Fungrim entry ↗](https://fungrim.org/entry/c8fcc7)
 
 ---
 
-$$\mathrm{HypergeometricUStar}(a, b, z)=\sum_{k=0}^{n-1}\frac{\mathrm{RisingFactorial}(a, k)\mathrm{RisingFactorial}(a-b+1, k)}{k!(-z)^{k}}+\mathrm{HypergeometricUStarRemainder}(n, a, b, z)$$
+$$\operatorname{HypergeometricUStar}(a, b, z)=\sum_{k=0}^{n-1}\frac{\operatorname{RisingFactorial}(a, k)\operatorname{RisingFactorial}(a-b+1, k)}{k!(-z)^{k}}+\operatorname{HypergeometricUStarRemainder}(n, a, b, z)$$
 
-**Holds when** $a\in\C\land b\in\C\land z\in\C\land z\ne0\land n\in\N$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0\land n\in\mathbb{N}$.
 **Symbols:** **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function; **HypergeometricUStarRemainder** — Error term in asymptotic expansion of Tricomi confluent hypergeometric function; **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`d1b3b5` · Fungrim entry ↗](https://fungrim.org/entry/d1b3b5)
 
 ---
 
-$$\mathrm{Hypergeometric1F1Regularized}(a, b, z)=\frac{\frac{\mathrm{HypergeometricUStar}(a, b, z)}{(-z)^{a}}}{\Gamma(b-a)}+\frac{1}{\Gamma(a)}(z^{a-b}\exponentialE^{z}\mathrm{HypergeometricUStar}(b-a, b, -z))$$
+$$\operatorname{Hypergeometric1F1Regularized}(a, b, z)=\frac{(-z)^{-a}}{\Gamma(b-a)}\operatorname{HypergeometricUStar}(a, b, z)+(\frac{1}{\Gamma(a)}z^{a-b}\exponentialE^{z})\operatorname{HypergeometricUStar}(b-a, b, -z)$$
 
-**Holds when** $a\in\C\land b\in\C\land z\in\C\land z\ne0$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0$.
 **Symbols:** **Hypergeometric1F1Regularized** — Regularized Kummer confluent hypergeometric function; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`f7f84e` · Fungrim entry ↗](https://fungrim.org/entry/f7f84e)
@@ -101215,191 +102512,281 @@ Used by the Compute Engine for simplification.
 
 ## Coulomb wave functions
 
-$$\mathrm{CoulombF}(\ell, \eta, z)=\frac{\mathrm{CoulombH}(1, \ell, \eta, z)-\mathrm{CoulombH}(-1, \ell, \eta, z)}{2\imaginaryI}$$
+$$(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{\doubleprime}(z)=((\frac{2\eta}{z}+\frac{\ell\times(\ell+1)}{z^2})-1)(c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))$$
 
-**Holds when** $\ell\in\C\land\eta\in\C\land(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $c_1\in\mathbb{C}\land c_2\in\mathbb{C}\land\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
+**Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function.
+Used by the Compute Engine for expansion.
+[`07a654` · Fungrim entry ↗](https://fungrim.org/entry/07a654)
+
+---
+
+$$\operatorname{CoulombH}(-1, \ell, \eta, z)=\frac{\exponentialE^{\imaginaryI(z-(\ell\pi)/2+\operatorname{CoulombSigma}(\ell, \eta))}}{(2z)^{\imaginaryI\eta}}\operatorname{HypergeometricUStar}(1+\ell+\imaginaryI\eta, 2\ell+2, -(2\imaginaryI z))-2\imaginaryI\operatorname{CoulombF}(\ell, \eta, z)$$
+
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land(\Im(z)\ge0\lor\Re(z)\gt0)$.
+**Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombH** — Outgoing and ingoing Coulomb wave function; **CoulombSigma** — Coulomb wave function phase shift; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
+Used by the Compute Engine for simplification.
+[`0cc301` · Fungrim entry ↗](https://fungrim.org/entry/0cc301)
+
+---
+
+$$\operatorname{CoulombF}(\ell, \eta, z)=\frac{\operatorname{CoulombH}(1, \ell, \eta, z)-\operatorname{CoulombH}(-1, \ell, \eta, z)}{2\imaginaryI}$$
+
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombH** — Outgoing and ingoing Coulomb wave function.
 Used by the Compute Engine for simplification.
 [`192a3e` · Fungrim entry ↗](https://fungrim.org/entry/192a3e)
 
 ---
 
-$$\mathrm{CoulombF}(\ell, \eta, z)=2^{\ell}z^{\ell+1}\exp(\frac{1}{2}((\mathrm{GammaLn}(1+\ell+\imaginaryI\eta)+\mathrm{GammaLn}((1+\ell)-\imaginaryI\eta))-\pi\eta))(\frac{\exp(\imaginaryI z)\mathrm{HypergeometricUStar}(1+\ell+\imaginaryI\eta, 2\ell+2, -(2\imaginaryI z))}{(2\imaginaryI z)^{1+\ell+\imaginaryI\eta}\Gamma((1+\ell)-\imaginaryI\eta)}+\frac{\exp(-\imaginaryI z)\mathrm{HypergeometricUStar}((1+\ell)-\imaginaryI\eta, 2\ell+2, 2\imaginaryI z)}{(-(2\imaginaryI z))^{(1+\ell)-\imaginaryI\eta}\Gamma(1+\ell+\imaginaryI\eta)})$$
+$$\operatorname{CoulombF}(\ell, \eta, z)=2^{\ell}z^{\ell+1}\exponentialE^{\frac{1}{2}((\operatorname{GammaLn}(1+\ell+\imaginaryI\eta)+\operatorname{GammaLn}((1+\ell)-\imaginaryI\eta))-\pi\eta)}(\frac{\exponentialE^{\imaginaryI z}\operatorname{HypergeometricUStar}(1+\ell+\imaginaryI\eta, 2\ell+2, -(2\imaginaryI z))}{(2\imaginaryI z)^{1+\ell+\imaginaryI\eta}\Gamma((1+\ell)-\imaginaryI\eta)}+\frac{\exponentialE^{-\imaginaryI z}\operatorname{HypergeometricUStar}((1+\ell)-\imaginaryI\eta, 2\ell+2, 2\imaginaryI z)}{(-(2\imaginaryI z))^{(1+\ell)-\imaginaryI\eta}\Gamma(1+\ell+\imaginaryI\eta)})$$
 
-**Holds when** $\ell\in\C\land\eta\in\C\land(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **CoulombF** — Regular Coulomb wave function; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`1976e1` · Fungrim entry ↗](https://fungrim.org/entry/1976e1)
 
 ---
 
-$$z\mapsto\mathrm{CoulombG}(\ell, \eta, z)^{\prime}(z)=(\frac{\ell+1}{z}+\frac{\eta}{\ell+1})\mathrm{CoulombG}(\ell, \eta, z)-\frac{\sqrt{1+\ell+\imaginaryI\eta}\sqrt{(1+\ell)-\imaginaryI\eta}\mathrm{CoulombG}(\ell+1, \eta, z)}{\ell+1}$$
+$$(z\mapsto\operatorname{CoulombG}(\ell, \eta, z))^{\prime}(z)=(\frac{\ell+1}{z}+\frac{\eta}{\ell+1})\operatorname{CoulombG}(\ell, \eta, z)-\frac{\sqrt{1+\ell+\imaginaryI\eta}\sqrt{(1+\ell)-\imaginaryI\eta}}{\ell+1}\operatorname{CoulombG}(\ell+1, \eta, z)$$
 
-**Holds when** $\ell\in\C\land\ell\ne-1\land\eta\in\C\land(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})\land z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $\ell\in\mathbb{C}\land\ell\ne-1\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CoulombG** — Irregular Coulomb wave function.
 Used by the Compute Engine for simplification.
 [`2fec14` · Fungrim entry ↗](https://fungrim.org/entry/2fec14)
 
 ---
 
-$$\mathrm{CoulombC}(\ell, \eta)=\frac{2^{\ell}\exp(\frac{1}{2}((\mathrm{GammaLn}(1+\ell+\imaginaryI\eta)+\mathrm{GammaLn}((1+\ell)-\imaginaryI\eta))-\pi\eta))}{\Gamma(2\ell+2)}$$
+$$\operatorname{CoulombC}(\ell, \eta)=\frac{2^{\ell}}{\Gamma(2\ell+2)}\exponentialE^{\frac{1}{2}((\operatorname{GammaLn}(1+\ell+\imaginaryI\eta)+\operatorname{GammaLn}((1+\ell)-\imaginaryI\eta))-\pi\eta)}$$
 
-**Holds when** $\ell\in\C\land\eta\in\C\land(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})$.
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})$.
 **Symbols:** **CoulombC** — Coulomb wave function Gamow factor.
 Used by the Compute Engine for simplification.
 [`4a4739` · Fungrim entry ↗](https://fungrim.org/entry/4a4739)
 
 ---
 
-$$\mathrm{CoulombG}(\ell, \eta, z)z\mapsto\mathrm{CoulombF}(\ell, \eta, z)^{\prime}(z)-z\mapsto\mathrm{CoulombG}(\ell, \eta, z)^{\prime}(z)\mathrm{CoulombF}(\ell, \eta, z)=1$$
+$$\operatorname{CoulombG}(\ell, \eta, z)=(2z)^{\imaginaryI\eta}\exponentialE^{-(\imaginaryI(z-(\ell\pi)/2+\operatorname{CoulombSigma}(\ell, \eta)))}\operatorname{HypergeometricUStar}((1+\ell)-\imaginaryI\eta, 2\ell+2, 2\imaginaryI z)+\imaginaryI\operatorname{CoulombF}(\ell, \eta, z)$$
 
-**Holds when** $(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})\land z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land(\Im(z)\lt0\lor\Re(z)\ge0)$.
+**Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function; **CoulombSigma** — Coulomb wave function phase shift; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
+Used by the Compute Engine for simplification.
+[`69e5fb` · Fungrim entry ↗](https://fungrim.org/entry/69e5fb)
+
+---
+
+$$\operatorname{CoulombG}(\ell, \eta, z)(z\mapsto\operatorname{CoulombF}(\ell, \eta, z))^{\prime}(z)-(z\mapsto\operatorname{CoulombG}(\ell, \eta, z))^{\prime}(z)\operatorname{CoulombF}(\ell, \eta, z)=1$$
+
+**Holds when** $(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function.
 Used by the Compute Engine for simplification.
 [`74274a` · Fungrim entry ↗](https://fungrim.org/entry/74274a)
 
 ---
 
-$$\mathrm{CoulombG}(\ell, \eta, z)=\frac{1}{2}(\mathrm{CoulombH}(1, \ell, \eta, z)+\mathrm{CoulombH}(-1, \ell, \eta, z))$$
+$$\operatorname{CoulombH}(-1, \ell, \eta, z)=(2z)^{\imaginaryI\eta}\exponentialE^{-(\imaginaryI(z-(\ell\pi)/2+\operatorname{CoulombSigma}(\ell, \eta)))}\operatorname{HypergeometricUStar}((1+\ell)-\imaginaryI\eta, 2\ell+2, 2\imaginaryI z)$$
 
-**Holds when** $\ell\in\C\land\eta\in\C\land(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land(\Im(z)\lt0\lor\Re(z)\ge0)$.
+**Symbols:** **CoulombH** — Outgoing and ingoing Coulomb wave function; **CoulombSigma** — Coulomb wave function phase shift; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
+Used by the Compute Engine for simplification.
+[`781eae` · Fungrim entry ↗](https://fungrim.org/entry/781eae)
+
+---
+
+$$\operatorname{CoulombG}(\ell, \eta, z)=\frac{\exponentialE^{\imaginaryI(z-(\ell\pi)/2+\operatorname{CoulombSigma}(\ell, \eta))}}{(2z)^{\imaginaryI\eta}}\operatorname{HypergeometricUStar}(1+\ell+\imaginaryI\eta, 2\ell+2, -(2\imaginaryI z))-\imaginaryI\operatorname{CoulombF}(\ell, \eta, z)$$
+
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land(\Im(z)\ge0\lor\Re(z)\gt0)$.
+**Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function; **CoulombSigma** — Coulomb wave function phase shift; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
+Used by the Compute Engine for simplification.
+[`8027e8` · Fungrim entry ↗](https://fungrim.org/entry/8027e8)
+
+---
+
+$$\operatorname{CoulombG}(\ell, \eta, z)=\frac{1}{2}(\operatorname{CoulombH}(1, \ell, \eta, z)+\operatorname{CoulombH}(-1, \ell, \eta, z))$$
+
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **CoulombG** — Irregular Coulomb wave function; **CoulombH** — Outgoing and ingoing Coulomb wave function.
 Used by the Compute Engine for simplification.
 [`8547ab` · Fungrim entry ↗](https://fungrim.org/entry/8547ab)
 
 ---
 
-$$z\mapsto\mathrm{CoulombF}(\ell, \eta, z)^{\prime}(z)=(\frac{\ell+1}{z}+\frac{\eta}{\ell+1})\mathrm{CoulombF}(\ell, \eta, z)-\frac{\sqrt{1+\ell+\imaginaryI\eta}\sqrt{(1+\ell)-\imaginaryI\eta}\mathrm{CoulombF}(\ell+1, \eta, z)}{\ell+1}$$
+$$(z\mapsto\operatorname{CoulombF}(\ell, \eta, z))^{\prime}(z)=(\frac{\ell+1}{z}+\frac{\eta}{\ell+1})\operatorname{CoulombF}(\ell, \eta, z)-\frac{\sqrt{1+\ell+\imaginaryI\eta}\sqrt{(1+\ell)-\imaginaryI\eta}}{\ell+1}\operatorname{CoulombF}(\ell+1, \eta, z)$$
 
-**Holds when** $\ell\in\C\land\ell\ne-1\land\eta\in\C\land(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})\land z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $\ell\in\mathbb{C}\land\ell\ne-1\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CoulombF** — Regular Coulomb wave function.
 Used by the Compute Engine for simplification.
 [`a51a4b` · Fungrim entry ↗](https://fungrim.org/entry/a51a4b)
 
 ---
 
-$$\mathrm{CoulombG}(\ell, \eta, z)=\frac{\mathrm{CoulombF}(\ell, \eta, z)\cos(\mathrm{CoulombSigma}(\ell, \eta)-\mathrm{CoulombSigma}(-\ell-1, \eta)-(\ell+1/2)\pi)-\mathrm{CoulombF}(-\ell-1, \eta, z)}{\sin(\mathrm{CoulombSigma}(\ell, \eta)-\mathrm{CoulombSigma}(-\ell-1, \eta)-(\ell+1/2)\pi)}$$
+$$(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{\doubleprime}(z)+(1-\frac{2\eta}{z}-\frac{\ell\times(\ell+1)}{z^2})(c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))=0$$
 
-**Holds when** $\ell\in\C\land\eta\in\C\land2\ell\notin\Z\land1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0}\land\imaginaryI\eta-\ell\notin\Z_{\le0}\land-\ell-\imaginaryI\eta\notin\Z_{\le0}\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land c_1\in\mathbb{C}\land c_2\in\mathbb{C}$.
+**Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function.
+Used by the Compute Engine for simplification.
+[`ad8df6` · Fungrim entry ↗](https://fungrim.org/entry/ad8df6)
+
+---
+
+$$\operatorname{CoulombH}(1, \ell, \eta, z)=\frac{\exponentialE^{\imaginaryI(z-(\ell\pi)/2+\operatorname{CoulombSigma}(\ell, \eta))}}{(2z)^{\imaginaryI\eta}}\operatorname{HypergeometricUStar}(1+\ell+\imaginaryI\eta, 2\ell+2, -(2\imaginaryI z))$$
+
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land(\Im(z)\ge0\lor\Re(z)\gt0)$.
+**Symbols:** **CoulombH** — Outgoing and ingoing Coulomb wave function; **CoulombSigma** — Coulomb wave function phase shift; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
+Used by the Compute Engine for simplification.
+[`bcdfc6` · Fungrim entry ↗](https://fungrim.org/entry/bcdfc6)
+
+---
+
+$$\operatorname{CoulombG}(\ell, \eta, z)=\frac{\operatorname{CoulombF}(\ell, \eta, z)\cos(\operatorname{CoulombSigma}(\ell, \eta)-\operatorname{CoulombSigma}(-\ell-1, \eta)-(\ell+1/2)\pi)-\operatorname{CoulombF}(-\ell-1, \eta, z)}{\sin(\operatorname{CoulombSigma}(\ell, \eta)-\operatorname{CoulombSigma}(-\ell-1, \eta)-(\ell+1/2)\pi)}$$
+
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land2\ell\notin\mathbb{Z}\land1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land\imaginaryI\eta-\ell\notin\mathbb{Z}_{\le0}\land-\ell-\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function; **CoulombSigma** — Coulomb wave function phase shift.
 Used by the Compute Engine for simplification.
 [`e20938` · Fungrim entry ↗](https://fungrim.org/entry/e20938)
 
 ---
 
-$$\mathrm{CoulombG}(\ell, \eta, z)=\frac{1}{2}(\frac{\exp(\imaginaryI(z-(\ell\pi)/2+\mathrm{CoulombSigma}(\ell, \eta)))\mathrm{HypergeometricUStar}(1+\ell+\imaginaryI\eta, 2\ell+2, -(2\imaginaryI z))}{(2z)^{\imaginaryI\eta}}+(2z)^{\imaginaryI\eta}\exp(-(\imaginaryI(z-(\ell\pi)/2+\mathrm{CoulombSigma}(\ell, \eta))))\mathrm{HypergeometricUStar}((1+\ell)-\imaginaryI\eta, 2\ell+2, 2\imaginaryI z))$$
+$$\operatorname{CoulombG}(\ell, \eta, z)=\frac{1}{2}(\frac{\exponentialE^{\imaginaryI(z-(\ell\pi)/2+\operatorname{CoulombSigma}(\ell, \eta))}}{(2z)^{\imaginaryI\eta}}\operatorname{HypergeometricUStar}(1+\ell+\imaginaryI\eta, 2\ell+2, -(2\imaginaryI z))+(2z)^{\imaginaryI\eta}\exponentialE^{-(\imaginaryI(z-(\ell\pi)/2+\operatorname{CoulombSigma}(\ell, \eta)))}\operatorname{HypergeometricUStar}((1+\ell)-\imaginaryI\eta, 2\ell+2, 2\imaginaryI z))$$
 
-**Holds when** $\ell\in\C\land\eta\in\C\land(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})\land z\in\C\setminus\lbrace0\rbrace\land\Re(z)\gt0$.
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land\Re(z)\gt0$.
 **Symbols:** **CoulombG** — Irregular Coulomb wave function; **CoulombSigma** — Coulomb wave function phase shift; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`e2efbf` · Fungrim entry ↗](https://fungrim.org/entry/e2efbf)
 
 ---
 
-$$\mathrm{CoulombSigma}(\ell, \eta)=\frac{\mathrm{GammaLn}(1+\ell+\imaginaryI\eta)-\mathrm{GammaLn}((1+\ell)-\imaginaryI\eta)}{2\imaginaryI}$$
+$$\frac{(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r+4)}(z)}{(r+4)!}=\frac{-1}{z^2(r^2+7r+12)}(2(r^2+5r+6)z\frac{(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r+3)}(z)}{(r+3)!}+((r^2+3r+z^2)-2z\eta-\ell\times(\ell+1)+2)\frac{(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r+2)}(z)}{(r+2)!}+2(z-\eta)\frac{(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r+1)}(z)}{(r+1)!}+\frac{1}{r!}(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r)}(z))$$
 
-**Holds when** $\ell\in\C\land\eta\in\C\land(1+\ell+\imaginaryI\eta\notin\Z_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\Z_{\le0})$.
+**Holds when** $r\in\mathbb{N}\land c_1\in\mathbb{C}\land c_2\in\mathbb{C}\land\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
+**Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function.
+Used by the Compute Engine for simplification.
+[`eca10b` · Fungrim entry ↗](https://fungrim.org/entry/eca10b)
+
+---
+
+$$\operatorname{CoulombSigma}(\ell, \eta)=\frac{\operatorname{GammaLn}(1+\ell+\imaginaryI\eta)-\operatorname{GammaLn}((1+\ell)-\imaginaryI\eta)}{2\imaginaryI}$$
+
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})$.
 **Symbols:** **CoulombSigma** — Coulomb wave function phase shift.
 Used by the Compute Engine for simplification.
 [`ed2bf6` · Fungrim entry ↗](https://fungrim.org/entry/ed2bf6)
 
 ---
 
+$$\operatorname{CoulombH}(1, \ell, \eta, z)=(2z)^{\imaginaryI\eta}\exponentialE^{-(\imaginaryI(z-(\ell\pi)/2+\operatorname{CoulombSigma}(\ell, \eta)))}\operatorname{HypergeometricUStar}((1+\ell)-\imaginaryI\eta, 2\ell+2, 2\imaginaryI z)+2\imaginaryI\operatorname{CoulombF}(\ell, \eta, z)$$
+
+**Holds when** $\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land(\Im(z)\lt0\lor\Re(z)\ge0)$.
+**Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombH** — Outgoing and ingoing Coulomb wave function; **CoulombSigma** — Coulomb wave function phase shift; **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
+Used by the Compute Engine for simplification.
+[`f0414a` · Fungrim entry ↗](https://fungrim.org/entry/f0414a)
+
+---
+
+$$(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{\tripleprime}(z)=((\frac{2\eta}{z}+\frac{\ell\times(\ell+1)}{z^2})-1)(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{\prime}(z)-2(\frac{\eta}{z^2}+\frac{\ell\times(\ell+1)}{z^3})(c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))$$
+
+**Holds when** $c_1\in\mathbb{C}\land c_2\in\mathbb{C}\land\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
+**Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function.
+Used by the Compute Engine for simplification.
+[`faa118` · Fungrim entry ↗](https://fungrim.org/entry/faa118)
+
+---
+
 ## Error functions
 
-$$\mathrm{Erfi}(z)=-(\imaginaryI\mathrm{Erf}(\imaginaryI z))$$
+$$\operatorname{Erfi}(z)=-(\imaginaryI\operatorname{Erf}(\imaginaryI z))$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`01440f` · Fungrim entry ↗](https://fungrim.org/entry/01440f)
 
 ---
 
-$$\mathrm{Erfi}(-z)=-\mathrm{Erfi}(z)$$
+$$\operatorname{Erfi}(-z)=-\operatorname{Erfi}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`603a49` · Fungrim entry ↗](https://fungrim.org/entry/603a49)
 
 ---
 
-$$\mathrm{Erf}(z)+\mathrm{Erfc}(z)=1$$
+$$\operatorname{Erf}(z)+\operatorname{Erfc}(z)=1$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`7f355d` · Fungrim entry ↗](https://fungrim.org/entry/7f355d)
 
 ---
 
-$$\mathrm{Erf}(-z)=-\mathrm{Erf}(z)$$
+$$\operatorname{Erf}(-z)=-\operatorname{Erf}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`94db18` · Fungrim entry ↗](https://fungrim.org/entry/94db18)
 
 ---
 
-$$\mathrm{Erf}(z)=(2z\exp(-z^2)\mathrm{Hypergeometric1F1}(1, \frac{3}{2}, z^2))/\sqrt{\pi}$$
+$$\operatorname{Erf}(z)=((2z\exponentialE^{-z^2})/\sqrt{\pi})\operatorname{Hypergeometric1F1}(1, \frac{3}{2}, z^2)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`98688d` · Fungrim entry ↗](https://fungrim.org/entry/98688d)
 
 ---
 
-$$\mathrm{Erf}(z)=(2z\mathrm{Hypergeometric1F1}(\frac{1}{2}, \frac{3}{2}, -z^2))/\sqrt{\pi}$$
+$$\operatorname{Erf}(z)=\frac{2z}{\sqrt{\pi}}\operatorname{Hypergeometric1F1}(\frac{1}{2}, \frac{3}{2}, -z^2)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`abadc7` · Fungrim entry ↗](https://fungrim.org/entry/abadc7)
 
 ---
 
-$$\mathrm{Erfc}(z)=\frac{\exp(-z^2)\mathrm{HypergeometricUStar}(\frac{1}{2}, \frac{1}{2}, z^2)}{z\sqrt{\pi}}$$
+$$\operatorname{Erfc}(z)=\frac{\exponentialE^{-z^2}}{z\sqrt{\pi}}\operatorname{HypergeometricUStar}(\frac{1}{2}, \frac{1}{2}, z^2)$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 **Symbols:** **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`ae3110` · Fungrim entry ↗](https://fungrim.org/entry/ae3110)
 
 ---
 
-$$z\mapsto\mathrm{Erf}(z)^{\prime}(z)=(2\exp(-z^2))/\sqrt{\pi}$$
+$$(z\mapsto\operatorname{Erf}(z))^{\prime}(z)=\frac{2}{\sqrt{\pi}}\exponentialE^{-z^2}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`b5bd5d` · Fungrim entry ↗](https://fungrim.org/entry/b5bd5d)
 
 ---
 
-$$\mathrm{Erfc}(z)=1-\mathrm{Erf}(z)$$
+$$\operatorname{Erfc}(z)=1-\operatorname{Erf}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`bfc86e` · Fungrim entry ↗](https://fungrim.org/entry/bfc86e)
 
 ---
 
-$$\mathrm{Erf}(z)=\frac{z}{\sqrt{z^2}}-\frac{\exp(-z^2)\mathrm{HypergeometricUStar}(1/2, 1/2, z^2)}{z\sqrt{\pi}}$$
+$$\operatorname{Erf}(z)=\frac{z}{\sqrt{z^2}}-\frac{\exponentialE^{-z^2}}{z\sqrt{\pi}}\operatorname{HypergeometricUStar}(\frac{1}{2}, \frac{1}{2}, z^2)$$
 
-**Holds when** $z\in\C\land z\ne0$.
+**Holds when** $z\in\mathbb{C}\land z\ne0$.
 **Symbols:** **HypergeometricUStar** — Scaled Tricomi confluent hypergeometric function.
 Used by the Compute Engine for simplification.
 [`cb93ea` · Fungrim entry ↗](https://fungrim.org/entry/cb93ea)
 
 ---
 
-$$\mathrm{Erfc}(-z)=2-\mathrm{Erfc}(z)$$
+$$\operatorname{Erfc}(-z)=2-\operatorname{Erfc}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`ec0205` · Fungrim entry ↗](https://fungrim.org/entry/ec0205)
 
 ---
 
-$$z\mapsto\mathrm{Erf}(z)^{\prime}(z)=(2\times(-1)^{n+1}\mathrm{HermitePolynomial}(n-1, z))/\sqrt{\pi}\exp(-z^2)$$
+$$(z\mapsto\operatorname{Erf}(z))^{(n)}(z)=\frac{2}{\sqrt{\pi}}\times(-1)^{n+1}\operatorname{HermitePolynomial}(n-1, z)\exponentialE^{-z^2}$$
 
-**Holds when** $z\in\C\land n\in\N^*$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`fae9d3` · Fungrim entry ↗](https://fungrim.org/entry/fae9d3)
 
@@ -101407,137 +102794,137 @@ Used by the Compute Engine for simplification.
 
 ## Gauss hypergeometric function
 
-$$\mathrm{Hypergeometric2F1}(a, b, c, z)=\mathrm{Hypergeometric2F1}(b, a, c, z)$$
+$$\operatorname{Hypergeometric2F1}(a, b, c, z)=\operatorname{Hypergeometric2F1}(b, a, c, z)$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\setminus\Z_{\le0}\land z\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`0e0393` · Fungrim entry ↗](https://fungrim.org/entry/0e0393)
 
 ---
 
-$$\mathrm{Hypergeometric2F1}(a, b, c, 0)=1$$
+$$\operatorname{Hypergeometric2F1}(a, b, c, 0)=1$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`18d955` · Fungrim entry ↗](https://fungrim.org/entry/18d955)
 
 ---
 
-$$\mathrm{Hypergeometric2F1}(a, b, b, z)=(1-z)^{-a}$$
+$$\operatorname{Hypergeometric2F1}(a, b, b, z)=(1-z)^{-a}$$
 
-**Holds when** $a\in\C\land b\in\C\setminus\Z_{\le0}\land z\in\C\setminus\lbrace0, 1\rbrace$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land z\in\mathbb{C}\setminus\lbrace0, 1\rbrace$.
 Used by the Compute Engine for simplification.
 [`20bf69` · Fungrim entry ↗](https://fungrim.org/entry/20bf69)
 
 ---
 
-$$\frac{1}{\pi}(\sin(\pi(b-a))\mathrm{Hypergeometric2F1Regularized}(a, b, c, z))=\frac{\frac{\mathrm{Hypergeometric2F1Regularized}(a, c-b, a-b+1, 1/(1-z))}{(1-z)^{a}}}{\Gamma(b)\Gamma(c-a)}-\frac{\frac{\mathrm{Hypergeometric2F1Regularized}(b, c-a, b-a+1, 1/(1-z))}{(1-z)^{b}}}{\Gamma(a)\Gamma(c-b)}$$
+$$(\frac{1}{\pi}\sin(\pi(b-a)))\operatorname{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{(1-z)^{-a}}{\Gamma(b)\Gamma(c-a)}\operatorname{Hypergeometric2F1Regularized}(a, c-b, a-b+1, \frac{1}{1-z})-\frac{(1-z)^{-b}}{\Gamma(a)\Gamma(c-b)}\operatorname{Hypergeometric2F1Regularized}(b, c-a, b-a+1, \frac{1}{1-z})$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\land z\in\C\land z\notin\lbrack0, \infty\rparen$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\land z\in\mathbb{C}\land z\notin\lbrack0, \infty\rparen$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function.
 Used by the Compute Engine for simplification.
 [`27bc34` · Fungrim entry ↗](https://fungrim.org/entry/27bc34)
 
 ---
 
-$$\mathrm{Hypergeometric2F1}(a, b, c, z)=\overline{\mathrm{Hypergeometric2F1}(\overline{a}, \overline{b}, \overline{c}, \overline{z})}$$
+$$\operatorname{Hypergeometric2F1}(a, b, c, z)=\overline{\operatorname{Hypergeometric2F1}(\overline{a}, \overline{b}, \overline{c}, \overline{z})}$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\setminus\Z_{\le0}\land z\in\C\setminus\lbrack1, \infty\rparen$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land z\in\mathbb{C}\setminus\lbrack1, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`3d6d7e` · Fungrim entry ↗](https://fungrim.org/entry/3d6d7e)
 
 ---
 
-$$\mathrm{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{\mathrm{Hypergeometric2F1Regularized}(c-a, b, c, \frac{z}{z-1})}{(1-z)^{b}}$$
+$$\operatorname{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{\operatorname{Hypergeometric2F1Regularized}(c-a, b, c, \frac{z}{z-1})}{(1-z)^{b}}$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\land z\in\C\land z\notin\lbrack1, \infty\rparen$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\land z\in\mathbb{C}\land z\notin\lbrack1, \infty\rparen$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function.
 Used by the Compute Engine for simplification.
 [`504717` · Fungrim entry ↗](https://fungrim.org/entry/504717)
 
 ---
 
-$$\mathrm{Hypergeometric2F1Regularized}(a, b, c, z)=(1-z)^{c-a-b}\mathrm{Hypergeometric2F1Regularized}(c-a, c-b, c, z)$$
+$$\operatorname{Hypergeometric2F1Regularized}(a, b, c, z)=(1-z)^{c-a-b}\operatorname{Hypergeometric2F1Regularized}(c-a, c-b, c, z)$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\land z\in\C\land z\ne1$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\land z\in\mathbb{C}\land z\ne1$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function.
 Used by the Compute Engine for simplification.
 [`651a4a` · Fungrim entry ↗](https://fungrim.org/entry/651a4a)
 
 ---
 
-$$\mathrm{Hypergeometric2F1Regularized}(a, b, -n, z)=\frac{\mathrm{RisingFactorial}(a, n+1)\mathrm{RisingFactorial}(b, n+1)z^{n+1}\mathrm{Hypergeometric2F1}(a+n+1, b+n+1, n+2, z)}{(n+1)!}$$
+$$\operatorname{Hypergeometric2F1Regularized}(a, b, -n, z)=\frac{\operatorname{RisingFactorial}(a, n+1)\operatorname{RisingFactorial}(b, n+1)z^{n+1}}{(n+1)!}\operatorname{Hypergeometric2F1}(a+n+1, b+n+1, n+2, z)$$
 
-**Holds when** $a\in\C\land b\in\C\land n\in\N\land z\in\C\setminus\lbrace1\rbrace$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land n\in\mathbb{N}\land z\in\mathbb{C}\setminus\lbrace1\rbrace$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function; **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`65693e` · Fungrim entry ↗](https://fungrim.org/entry/65693e)
 
 ---
 
-$$\mathrm{Hypergeometric2F1}(a, b, c, 1)=\frac{\Gamma(c)\Gamma(c-a-b)}{\Gamma(c-a)\Gamma(c-b)}$$
+$$\operatorname{Hypergeometric2F1}(a, b, c, 1)=\frac{\Gamma(c)\Gamma(c-a-b)}{\Gamma(c-a)\Gamma(c-b)}$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\setminus\Z_{\le0}\land\Re(c-a-b)\gt0$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land\Re(c-a-b)\gt0$.
 Used by the Compute Engine for simplification.
 [`659ce8` · Fungrim entry ↗](https://fungrim.org/entry/659ce8)
 
 ---
 
-$$\frac{1}{\pi}(\sin(\pi(b-a))\mathrm{Hypergeometric2F1Regularized}(a, b, c, z))=\frac{\frac{\mathrm{Hypergeometric2F1Regularized}(a, a-c+1, a-b+1, 1/z)}{(-z)^{a}}}{\Gamma(b)\Gamma(c-a)}-\frac{\frac{\mathrm{Hypergeometric2F1Regularized}(b, b-c+1, b-a+1, 1/z)}{(-z)^{b}}}{\Gamma(a)\Gamma(c-b)}$$
+$$(\frac{1}{\pi}\sin(\pi(b-a)))\operatorname{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{(-z)^{-a}}{\Gamma(b)\Gamma(c-a)}\operatorname{Hypergeometric2F1Regularized}(a, a-c+1, a-b+1, \frac{1}{z})-\frac{(-z)^{-b}}{\Gamma(a)\Gamma(c-b)}\operatorname{Hypergeometric2F1Regularized}(b, b-c+1, b-a+1, \frac{1}{z})$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\land z\in\C\land z\notin\lbrack0, \infty\rparen$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\land z\in\mathbb{C}\land z\notin\lbrack0, \infty\rparen$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function.
 Used by the Compute Engine for simplification.
 [`90ac58` · Fungrim entry ↗](https://fungrim.org/entry/90ac58)
 
 ---
 
-$$\mathrm{Hypergeometric2F1}(1, 1, 2, z)=-(\frac{\ln(1-z)}{z})$$
+$$\operatorname{Hypergeometric2F1}(1, 1, 2, z)=-\frac{\ln(1-z)}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0, 1\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0, 1\rbrace$.
 Used by the Compute Engine for simplification.
 [`a85994` · Fungrim entry ↗](https://fungrim.org/entry/a85994)
 
 ---
 
-$$\mathrm{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{\mathrm{Hypergeometric2F1Regularized}(a, c-b, c, \frac{z}{z-1})}{(1-z)^{a}}$$
+$$\operatorname{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{\operatorname{Hypergeometric2F1Regularized}(a, c-b, c, \frac{z}{z-1})}{(1-z)^{a}}$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\land z\in\C\land z\notin\lbrack1, \infty\rparen$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\land z\in\mathbb{C}\land z\notin\lbrack1, \infty\rparen$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function.
 Used by the Compute Engine for simplification.
 [`b25089` · Fungrim entry ↗](https://fungrim.org/entry/b25089)
 
 ---
 
-$$\frac{1}{\pi}(\sin(\pi(c-a-b))\mathrm{Hypergeometric2F1Regularized}(a, b, c, z))=\frac{\frac{\mathrm{Hypergeometric2F1Regularized}(a, a-c+1, (a+b)-c+1, 1-1/z)}{z^{a}}}{\Gamma(c-a)\Gamma(c-b)}-\frac{z^{a-c}(1-z)^{c-a-b}\mathrm{Hypergeometric2F1Regularized}(c-a, 1-a, c-a-b+1, 1-1/z)}{\Gamma(a)\Gamma(b)}$$
+$$(\frac{1}{\pi}\sin(\pi(c-a-b)))\operatorname{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{z^{-a}}{\Gamma(c-a)\Gamma(c-b)}\operatorname{Hypergeometric2F1Regularized}(a, a-c+1, (a+b)-c+1, 1-1/z)-\frac{z^{a-c}(1-z)^{c-a-b}}{\Gamma(a)\Gamma(b)}\operatorname{Hypergeometric2F1Regularized}(c-a, 1-a, c-a-b+1, 1-1/z)$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\land z\in\C\land z\notin\lparen-\infty, 0\rbrack\land z\notin\lbrack1, \infty\rparen$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\land z\in\mathbb{C}\land z\notin\lparen-\infty, 0\rbrack\land z\notin\lbrack1, \infty\rparen$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function.
 Used by the Compute Engine for simplification.
 [`ca9123` · Fungrim entry ↗](https://fungrim.org/entry/ca9123)
 
 ---
 
-$$\frac{1}{\pi}(\sin(\pi(c-a-b))\mathrm{Hypergeometric2F1Regularized}(a, b, c, z))=\frac{\mathrm{Hypergeometric2F1Regularized}(a, b, (a+b)-c+1, 1-z)}{\Gamma(c-a)\Gamma(c-b)}-\frac{(1-z)^{c-a-b}\mathrm{Hypergeometric2F1Regularized}(c-a, c-b, c-a-b+1, 1-z)}{\Gamma(a)\Gamma(b)}$$
+$$(\frac{1}{\pi}\sin(\pi(c-a-b)))\operatorname{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{\operatorname{Hypergeometric2F1Regularized}(a, b, (a+b)-c+1, 1-z)}{\Gamma(c-a)\Gamma(c-b)}-\frac{(1-z)^{c-a-b}}{\Gamma(a)\Gamma(b)}\operatorname{Hypergeometric2F1Regularized}(c-a, c-b, c-a-b+1, 1-z)$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\land z\in\C\land z\notin\lparen-\infty, 0\rbrack\land z\notin\lbrack1, \infty\rparen$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\land z\in\mathbb{C}\land z\notin\lparen-\infty, 0\rbrack\land z\notin\lbrack1, \infty\rparen$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function.
 Used by the Compute Engine for simplification.
 [`db3eb9` · Fungrim entry ↗](https://fungrim.org/entry/db3eb9)
 
 ---
 
-$$(z\times(1-z)z\mapsto\mathrm{Hypergeometric2F1}(a, b, c, z)^{\doubleprime}(z)+(c-(a+b+1)z)z\mapsto\mathrm{Hypergeometric2F1}(a, b, c, z)^{\prime}(z))-ab\mathrm{Hypergeometric2F1}(a, b, c, z)=0$$
+$$(z\times(1-z)(z\mapsto\operatorname{Hypergeometric2F1}(a, b, c, z))^{\doubleprime}(z)+(c-(a+b+1)z)(z\mapsto\operatorname{Hypergeometric2F1}(a, b, c, z))^{\prime}(z))-ab\operatorname{Hypergeometric2F1}(a, b, c, z)=0$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\setminus\Z_{\le0}\land z\in\C\setminus\lbrack1, \infty\rparen$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land z\in\mathbb{C}\setminus\lbrack1, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`f1bd89` · Fungrim entry ↗](https://fungrim.org/entry/f1bd89)
 
 ---
 
-$$\mathrm{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{\mathrm{Hypergeometric2F1}(a, b, c, z)}{\Gamma(c)}$$
+$$\operatorname{Hypergeometric2F1Regularized}(a, b, c, z)=\frac{\operatorname{Hypergeometric2F1}(a, b, c, z)}{\Gamma(c)}$$
 
-**Holds when** $a\in\C\land b\in\C\land c\in\C\setminus\Z_{\le0}\land z\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric2F1Regularized** — Regularized Gauss hypergeometric function.
 Used by the Compute Engine for simplification.
 [`fe6e74` · Fungrim entry ↗](https://fungrim.org/entry/fe6e74)
@@ -101555,7 +102942,7 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-complex/
 Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **36 identities** for complex numbers.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
@@ -101566,24 +102953,24 @@ This page is generated from the compiled Fungrim artifact by `scripts/fungrim/ge
 
 ## Complex parts
 
-$$\arg(-\imaginaryI)=-(\frac{\pi}{2})$$
+$$\arg(-\imaginaryI)=-\frac{\pi}{2}$$
 
 Used by the Compute Engine for simplification.
 [`089f85` · Fungrim entry ↗](https://fungrim.org/entry/089f85)
 
 ---
 
-$$\mathrm{sgn}(x)=\begin{cases}1&x\gt0\\-1&x\lt0\\0&x=0\end{cases}$$
+$$\operatorname{sgn}(x)=\begin{cases}1&x\gt0\\-1&x\lt0\\0&x=0\end{cases}$$
 
-**Holds when** $x\in\R$.
+**Holds when** $x\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`18d335` · Fungrim entry ↗](https://fungrim.org/entry/18d335)
 
 ---
 
-$$\mathrm{sgn}(z)=\frac{z}{\vert z\vert}$$
+$$\operatorname{sgn}(z)=\frac{z}{\left|z\right|}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`26565c` · Fungrim entry ↗](https://fungrim.org/entry/26565c)
 
@@ -101591,48 +102978,48 @@ Used by the Compute Engine for simplification.
 
 $$\Re(z)=\frac{z+\overline{z}}{2}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`3866dc` · Fungrim entry ↗](https://fungrim.org/entry/3866dc)
 
 ---
 
-$$\vert x+y\imaginaryI\vert=\sqrt{x^2+y^2}$$
+$$\left|x+y\imaginaryI\right|=\sqrt{x^2+y^2}$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`4f0049` · Fungrim entry ↗](https://fungrim.org/entry/4f0049)
 
 ---
 
-$$\mathrm{sgn}(z)=\exp(\imaginaryI\arg(z))$$
+$$\operatorname{sgn}(z)=\exponentialE^{\imaginaryI\arg(z)}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`54340e` · Fungrim entry ↗](https://fungrim.org/entry/54340e)
 
 ---
 
-$$\mathrm{Csgn}(z)=\begin{cases}\mathrm{sgn}(\Im(z))&\Re(z)=0\\\mathrm{sgn}(\Re(z))&\top\end{cases}$$
+$$\operatorname{Csgn}(z)=\begin{cases}\operatorname{sgn}(\Im(z))&\Re(z)=0\\\operatorname{sgn}(\Re(z))&\top\end{cases}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **Csgn** — Real-valued sign function for complex numbers.
 Used by the Compute Engine for simplification.
 [`59a5d6` · Fungrim entry ↗](https://fungrim.org/entry/59a5d6)
 
 ---
 
-$$\arg(z)=-(\imaginaryI\ln(\mathrm{sgn}(z)))$$
+$$\arg(z)=-(\imaginaryI\ln(\operatorname{sgn}(z)))$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`60772e` · Fungrim entry ↗](https://fungrim.org/entry/60772e)
 
 ---
 
-$$\vert\overline{z}\vert=\vert z\vert$$
+$$\left|\overline{z}\right|=\left|z\right|$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`6a894d` · Fungrim entry ↗](https://fungrim.org/entry/6a894d)
 
@@ -101647,7 +103034,7 @@ Used by the Compute Engine for simplification.
 
 $$\arg(cz)=\arg(z)$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace\land c\in\lparen0, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace\land c\in\lparen0, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`8cac46` · Fungrim entry ↗](https://fungrim.org/entry/8cac46)
 
@@ -101655,15 +103042,15 @@ Used by the Compute Engine for simplification.
 
 $$\Re(x+y\imaginaryI)=x$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`8e6867` · Fungrim entry ↗](https://fungrim.org/entry/8e6867)
 
 ---
 
-$$\vert ab\vert=\vert a\vert\vert b\vert$$
+$$\left|ab\right|=\left|a\right|\left|b\right|$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`98efc1` · Fungrim entry ↗](https://fungrim.org/entry/98efc1)
 
@@ -101678,7 +103065,7 @@ Used by the Compute Engine for simplification.
 
 $$\overline{x+y\imaginaryI}=x-y\imaginaryI$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`acda23` · Fungrim entry ↗](https://fungrim.org/entry/acda23)
 
@@ -101686,7 +103073,7 @@ Used by the Compute Engine for simplification.
 
 $$\arg(x+y\imaginaryI)=\arctan(y, x)$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`b2a880` · Fungrim entry ↗](https://fungrim.org/entry/b2a880)
 
@@ -101694,15 +103081,15 @@ Used by the Compute Engine for simplification.
 
 $$\Im(x+y\imaginaryI)=y$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`ba6d81` · Fungrim entry ↗](https://fungrim.org/entry/ba6d81)
 
 ---
 
-$$z\overline{z}=\vert z\vert^2$$
+$$z\overline{z}=\left|z\right|^2$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`bcd22f` · Fungrim entry ↗](https://fungrim.org/entry/bcd22f)
 
@@ -101715,9 +103102,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Csgn}(z)=\frac{\sqrt{z^2}}{z}$$
+$$\operatorname{Csgn}(z)=\frac{\sqrt{z^2}}{z}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **Csgn** — Real-valued sign function for complex numbers.
 Used by the Compute Engine for simplification.
 [`e9465d` · Fungrim entry ↗](https://fungrim.org/entry/e9465d)
@@ -101726,7 +103113,7 @@ Used by the Compute Engine for simplification.
 
 $$\Im(z)=\frac{z-\overline{z}}{2\imaginaryI}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`f1a29b` · Fungrim entry ↗](https://fungrim.org/entry/f1a29b)
 
@@ -101734,25 +103121,25 @@ Used by the Compute Engine for simplification.
 
 ## Complex plane
 
-$$\mathrm{BernsteinEllipse}(\rho)=\mathrm{Map}(\theta\mapsto\frac{1}{2}(\rho\exp(\imaginaryI\theta)+\exp(-(\imaginaryI\theta))/\rho), \lbrack0, 2\pi\rparen)$$
+$$\operatorname{BernsteinEllipse}(\rho)=\operatorname{Map}(\theta\mapsto\frac{1}{2}(\rho\exponentialE^{\imaginaryI\theta}+\exponentialE^{-(\imaginaryI\theta)}/\rho), \lbrack0, 2\pi\rparen)$$
 
-**Holds when** $\rho\in\R\land\rho\gt1$.
+**Holds when** $\rho\in\mathbb{R}\land\rho\gt1$.
 Used by the Compute Engine for simplification.
 [`40baa9` · Fungrim entry ↗](https://fungrim.org/entry/40baa9)
 
 ---
 
-$$\mathrm{OpenDisk}(z, r)=\mathrm{Filter}(\C, t\mapsto\vert z-t\vert\lt r)$$
+$$\operatorname{OpenDisk}(z, r)=\operatorname{Filter}(\mathbb{C}, t\mapsto\left|z-t\right|\lt r)$$
 
-**Holds when** $z\in\C\land r\in\R\land r\gt0$.
+**Holds when** $z\in\mathbb{C}\land r\in\mathbb{R}\land r\gt0$.
 Used by the Compute Engine for simplification.
 [`c98bad` · Fungrim entry ↗](https://fungrim.org/entry/c98bad)
 
 ---
 
-$$\mathrm{ClosedDisk}(z, r)=\mathrm{Filter}(\C, t\mapsto\vert z-t\vert\le r)$$
+$$\operatorname{ClosedDisk}(z, r)=\operatorname{Filter}(\mathbb{C}, t\mapsto\left|z-t\right|\le r)$$
 
-**Holds when** $z\in\C\land r\in\R\land r\ge0$.
+**Holds when** $z\in\mathbb{C}\land r\in\mathbb{R}\land r\ge0$.
 Used by the Compute Engine for simplification.
 [`d1cf0c` · Fungrim entry ↗](https://fungrim.org/entry/d1cf0c)
 
@@ -101760,16 +103147,16 @@ Used by the Compute Engine for simplification.
 
 ## Imaginary unit
 
-$$\mathrm{sgn}(\imaginaryI)=\imaginaryI$$
+$$\operatorname{sgn}(\imaginaryI)=\imaginaryI$$
 
 Used by the Compute Engine for simplification.
 [`09c107` · Fungrim entry ↗](https://fungrim.org/entry/09c107)
 
 ---
 
-$$\imaginaryI^{z}=\cos(\frac{\pi z}{2})+\sin(\frac{\pi z}{2})\imaginaryI$$
+$$\imaginaryI^{z}=\cos(\frac{\pi}{2}z)+\sin(\frac{\pi}{2}z)\imaginaryI$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`15f92d` · Fungrim entry ↗](https://fungrim.org/entry/15f92d)
 
@@ -101789,7 +103176,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\Im(\mathrm{Digamma}(\imaginaryI))=\frac{1}{2}(\pi\coth(\pi)+1)$$
+$$\Im(\operatorname{Digamma}(\imaginaryI))=\frac{1}{2}(\pi\coth(\pi)+1)$$
 
 Used by the Compute Engine for simplification.
 [`3ac0ce` · Fungrim entry ↗](https://fungrim.org/entry/3ac0ce)
@@ -101810,38 +103197,38 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\vert\imaginaryI\vert=1$$
+$$\left|\imaginaryI\right|=1$$
 
 Used by the Compute Engine for simplification.
 [`65bbd6` · Fungrim entry ↗](https://fungrim.org/entry/65bbd6)
 
 ---
 
-$$\vert\Gamma(\imaginaryI)\vert=\sqrt{\frac{\pi}{\sinh(\pi)}}$$
+$$\left|\Gamma(\imaginaryI)\right|=\sqrt{\frac{\pi}{\sinh(\pi)}}$$
 
 Used by the Compute Engine for simplification.
 [`9c93bb` · Fungrim entry ↗](https://fungrim.org/entry/9c93bb)
 
 ---
 
-$$\imaginaryI^{\imaginaryI}=\exp(-(\frac{\pi}{2}))$$
+$$\imaginaryI^{\imaginaryI}=\exponentialE^{-\frac{\pi}{2}}$$
 
 Used by the Compute Engine for simplification.
 [`a39534` · Fungrim entry ↗](https://fungrim.org/entry/a39534)
 
 ---
 
-$$\imaginaryI^{n}=\begin{cases}1&\mathrm{CongruentMod}(n, 0, 4)\\\imaginaryI&\mathrm{CongruentMod}(n, 1, 4)\\-1&\mathrm{CongruentMod}(n, 2, 4)\\-\imaginaryI&\mathrm{CongruentMod}(n, 3, 4)\end{cases}$$
+$$\imaginaryI^{n}=\begin{cases}1&\operatorname{CongruentMod}(n, 0, 4)\\\imaginaryI&\operatorname{CongruentMod}(n, 1, 4)\\-1&\operatorname{CongruentMod}(n, 2, 4)\\-\imaginaryI&\operatorname{CongruentMod}(n, 3, 4)\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`c12a41` · Fungrim entry ↗](https://fungrim.org/entry/c12a41)
 
 ---
 
-$$\imaginaryI^{z}=\exp(\frac{\pi\imaginaryI z}{2})$$
+$$\imaginaryI^{z}=\exponentialE^{\frac{\pi\imaginaryI z}{2}}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`f8a56f` · Fungrim entry ↗](https://fungrim.org/entry/f8a56f)
 
@@ -101855,109 +103242,109 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-elementary/
 
 # Elementary functions
 
-Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **210 identities** for elementary functions.
+Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **231 identities** for elementary functions.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
 
 - [Exponential function](#exponential-function) (16)
 - [Golden ratio](#golden-ratio) (5)
-- [Inverse tangent](#inverse-tangent) (44)
-- [Lambert W-function](#lambert-w-function) (15)
+- [Inverse tangent](#inverse-tangent) (54)
+- [Lambert W-function](#lambert-w-function) (20)
 - [Natural logarithm](#natural-logarithm) (11)
 - [Pi](#pi) (4)
 - [Powers](#powers) (7)
-- [Sinc function](#sinc-function) (24)
-- [Sine](#sine) (59)
-- [Square roots](#square-roots) (25)
+- [Sinc function](#sinc-function) (25)
+- [Sine](#sine) (61)
+- [Square roots](#square-roots) (28)
 
 ## Exponential function
 
 $$\exponentialE^{z}=\cosh(z)+\sinh(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`1568e1` · Fungrim entry ↗](https://fungrim.org/entry/1568e1)
 
 ---
 
-$$\vert\exponentialE^{z}\vert=\exp(\Re(z))$$
+$$\left|\exponentialE^{z}\right|=\exponentialE^{\Re(z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`1b3014` · Fungrim entry ↗](https://fungrim.org/entry/1b3014)
 
 ---
 
-$$\exp(z+2n\pi\imaginaryI)=\exponentialE^{z}$$
+$$\exponentialE^{z+2n\pi\imaginaryI}=\exponentialE^{z}$$
 
-**Holds when** $z\in\C\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`1fa6b7` · Fungrim entry ↗](https://fungrim.org/entry/1fa6b7)
 
 ---
 
-$$\exp(\ln(z))=z$$
+$$\exponentialE^{\ln(z)}=z$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification and equation solving.
 [`296627` · Fungrim entry ↗](https://fungrim.org/entry/296627)
 
 ---
 
-$$z\mapsto\exponentialE^{z}^{\prime}(z)=\exponentialE^{z}$$
+$$(z\mapsto\exponentialE^{z})^{(n)}(z)=\exponentialE^{z}$$
 
-**Holds when** $z\in\C\land n\in\N$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`4491b8` · Fungrim entry ↗](https://fungrim.org/entry/4491b8)
 
 ---
 
-$$\exp(\overline{z})=\overline{\exponentialE^{z}}$$
+$$\exponentialE^{\overline{z}}=\overline{\exponentialE^{z}}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`52d827` · Fungrim entry ↗](https://fungrim.org/entry/52d827)
 
 ---
 
-$$\exp(\pi\imaginaryI)=-1$$
+$$\exponentialE^{\pi\imaginaryI}=-1$$
 
 Used by the Compute Engine for simplification.
 [`54aaf1` · Fungrim entry ↗](https://fungrim.org/entry/54aaf1)
 
 ---
 
-$$\exp(a+b\imaginaryI)=\exponentialE^{a}(\cos(b)+\sin(b)\imaginaryI)$$
+$$\exponentialE^{a+b\imaginaryI}=\exponentialE^{a}(\cos(b)+\sin(b)\imaginaryI)$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`77d6bf` · Fungrim entry ↗](https://fungrim.org/entry/77d6bf)
 
 ---
 
-$$\exp(a+b)=\exponentialE^{a}\exponentialE^{b}$$
+$$\exponentialE^{a+b}=\exponentialE^{a}\exponentialE^{b}$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`812707` · Fungrim entry ↗](https://fungrim.org/entry/812707)
 
 ---
 
-$$z\mapsto\exponentialE^{z}^{\prime}(z)=\exponentialE^{z}$$
+$$(z\mapsto\exponentialE^{z})^{\prime}(z)=\exponentialE^{z}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`96af56` · Fungrim entry ↗](https://fungrim.org/entry/96af56)
 
 ---
 
-$$\exp(z+n\pi\imaginaryI)=(-1)^{n}\exponentialE^{z}$$
+$$\exponentialE^{z+n\pi\imaginaryI}=(-1)^{n}\exponentialE^{z}$$
 
-**Holds when** $z\in\C\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`97ba8d` · Fungrim entry ↗](https://fungrim.org/entry/97ba8d)
 
@@ -101965,38 +103352,38 @@ Used by the Compute Engine for simplification.
 
 $$\arg(\exponentialE^{z})=\Im(z)$$
 
-**Holds when** $z\in\C\land\Im(z)\in\lparen-\pi, \pi\rbrack$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(z)\in\lparen-\pi, \pi\rbrack$.
+Used by the Compute Engine for simplification.
 [`a0d93c` · Fungrim entry ↗](https://fungrim.org/entry/a0d93c)
 
 ---
 
-$$\exp(\frac{\pi\imaginaryI}{2})=\imaginaryI$$
+$$\exponentialE^{\frac{\pi\imaginaryI}{2}}=\imaginaryI$$
 
 Used by the Compute Engine for simplification.
 [`a90f35` · Fungrim entry ↗](https://fungrim.org/entry/a90f35)
 
 ---
 
-$$\Re(\exponentialE^{z})=\exp(\Re(z))\cos(\Im(z))$$
+$$\Re(\exponentialE^{z})=\exponentialE^{\Re(z)}\cos(\Im(z))$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`b7d62b` · Fungrim entry ↗](https://fungrim.org/entry/b7d62b)
 
 ---
 
-$$\mathrm{sgn}(\exponentialE^{z})=\exp(\Im(z)\imaginaryI)$$
+$$\operatorname{sgn}(\exponentialE^{z})=\exponentialE^{\Im(z)\imaginaryI}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`caf706` · Fungrim entry ↗](https://fungrim.org/entry/caf706)
 
 ---
 
-$$\Im(\exponentialE^{z})=\exp(\Re(z))\sin(\Im(z))$$
+$$\Im(\exponentialE^{z})=\exponentialE^{\Re(z)}\sin(\Im(z))$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`e2fac7` · Fungrim entry ↗](https://fungrim.org/entry/e2fac7)
 
@@ -102006,7 +103393,7 @@ Used by the Compute Engine for simplification.
 
 $$\varphi^{n+1}=\varphi^{n}+\varphi^{n-1}$$
 
-**Holds when** $n\in\C$.
+**Holds when** $n\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`0cd1a4` · Fungrim entry ↗](https://fungrim.org/entry/0cd1a4)
 
@@ -102019,9 +103406,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\varphi^{n}=\mathrm{Fibonacci}(n)\varphi+\mathrm{Fibonacci}(n-1)$$
+$$\varphi^{n}=\operatorname{Fibonacci}(n)\varphi+\operatorname{Fibonacci}(n-1)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`6a11ce` · Fungrim entry ↗](https://fungrim.org/entry/6a11ce)
 
@@ -102034,7 +103421,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Spectrum}(\begin{pmatrix}1 & 1\\ 1 & 0\end{pmatrix})=\lbrace\varphi, 1-\varphi\rbrace$$
+$$\operatorname{Spectrum}(\begin{pmatrix}1 & 1\\ 1 & 0\end{pmatrix})=\lbrace\varphi, 1-\varphi\rbrace$$
 
 Used by the Compute Engine for simplification.
 [`ebfcd8` · Fungrim entry ↗](https://fungrim.org/entry/ebfcd8)
@@ -102045,31 +103432,39 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(x)-\arctan(y)=\arctan(x-y, 1+xy)$$
 
-**Holds when** $x\in\R\land y\in\R$.
-Used by the Compute Engine for expansion.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
+Used by the Compute Engine for simplification.
 [`00e608` · Fungrim entry ↗](https://fungrim.org/entry/00e608)
 
 ---
 
 $$\arctan(\imaginaryI z)=\imaginaryI\mathrm{artanh}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`072166` · Fungrim entry ↗](https://fungrim.org/entry/072166)
 
 ---
 
+$$\arctan(\frac{1}{z})=-\frac{\pi}{2}-\arctan(z)$$
+
+**Holds when** $z\in\mathbb{C}\land(\Re(z)\lt0\lor\Re(z)=0\land\Im(z)\in\lparen-\infty, -1\rparen\cup\lparen0, 1\rparen)$.
+Used by the Compute Engine for expansion.
+[`073e1a` · Fungrim entry ↗](https://fungrim.org/entry/073e1a)
+
+---
+
 $$\cos(\arctan(z))=\frac{1}{\sqrt{1+z^2}}$$
 
-**Holds when** $z\in\C\setminus\lbrace-\imaginaryI, \imaginaryI\rbrace$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace-\imaginaryI, \imaginaryI\rbrace$.
+Used by the Compute Engine for simplification.
 [`0b829e` · Fungrim entry ↗](https://fungrim.org/entry/0b829e)
 
 ---
 
 $$\arctan(-z)=-\arctan(z)$$
 
-**Holds when** $z\in\C\cup\lbrace-\infty, \infty\rbrace$.
+**Holds when** $z\in\mathbb{C}\cup\lbrace-\infty, \infty\rbrace$.
 Used by the Compute Engine for expansion.
 [`0ee626` · Fungrim entry ↗](https://fungrim.org/entry/0ee626)
 
@@ -102077,9 +103472,17 @@ Used by the Compute Engine for expansion.
 
 $$\arctan(z)=-\frac{\imaginaryI}{2}\ln(\frac{1+\imaginaryI z}{1-\imaginaryI z})$$
 
-**Holds when** $z\in\C\land z\imaginaryI\notin\lbrack1, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land z\imaginaryI\notin\lbrack1, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`12765e` · Fungrim entry ↗](https://fungrim.org/entry/12765e)
+
+---
+
+$$\arctan(2z)=\arctan(z)+\arctan(\frac{z}{1+2z^2})$$
+
+**Holds when** $z\in\mathbb{C}\land\lnot(\Re(z)=0\land\left|\Im(z)\right|\in\lbrack2^{1/2}/2, 1\rbrack)$.
+Used by the Compute Engine for simplification.
+[`14f8c2` · Fungrim entry ↗](https://fungrim.org/entry/14f8c2)
 
 ---
 
@@ -102090,42 +103493,58 @@ Used by the Compute Engine for simplification.
 
 ---
 
+$$(y\mapsto\arctan(y, x))^{\prime}(y)=\frac{x}{x^2+y^2}$$
+
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}\land(x\gt0\lor y\ne0)$.
+Used by the Compute Engine for simplification.
+[`1d3fd7` · Fungrim entry ↗](https://fungrim.org/entry/1d3fd7)
+
+---
+
+$$\arctan(y_1, x_1)-\arctan(y_2, x_2)=\arctan(y_1x_2-y_2x_1, x_1x_2+y_1y_2)$$
+
+**Holds when** $x_1\in\mathbb{R}\land x_2\in\mathbb{R}\land y_1\in\mathbb{R}\land y_2\in\mathbb{R}\land\arctan(y_1, x_1)-\arctan(y_2, x_2)\in\lparen-\pi, \pi\rbrack\land\lnot(x_1=y_1=0)\land\lnot(x_2=y_2=0)$.
+Used by the Compute Engine for expansion.
+[`1d730a` · Fungrim entry ↗](https://fungrim.org/entry/1d730a)
+
+---
+
 $$\tan(\arctan(z))=z$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification and equation solving.
 [`1f026d` · Fungrim entry ↗](https://fungrim.org/entry/1f026d)
 
 ---
 
-$$\arctan(y, x)=\begin{cases}0&x=y=0\\\arctan(\frac{y}{x})&x\gt0\\\frac{\pi\mathrm{sgn}(y)}{2}-\arctan(x/y)&y\ne0\\\pi&y=0\land x\lt0\end{cases}$$
+$$\arctan(y, x)=\begin{cases}0&x=y=0\\\arctan(\frac{y}{x})&x\gt0\\\frac{\pi}{2}\operatorname{sgn}(y)-\arctan(x/y)&y\ne0\\\pi&y=0\land x\lt0\end{cases}$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`22fb4a` · Fungrim entry ↗](https://fungrim.org/entry/22fb4a)
 
 ---
 
-$$\arctan(x+y)=\arctan(x)+\arctan((y)(1+x\times(x+y))^{-1})$$
+$$\arctan(x+y)=\arctan(x)+\arctan(\frac{y}{1+x\times(x+y)})$$
 
-**Holds when** $x\in\C\land y\in\C\land\vert x+y\vert\lt1\land\vert x\vert\lt1$ &nbsp;_or_&nbsp; $x\in\R\land y\in\R\land x\times(x+y)\gt-1$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land\left|x+y\right|\lt1\land\left|x\right|\lt1$ &nbsp;_or_&nbsp; $x\in\mathbb{R}\land y\in\mathbb{R}\land x\times(x+y)\gt-1$.
 Used by the Compute Engine for simplification.
 [`268c9e` · Fungrim entry ↗](https://fungrim.org/entry/268c9e)
 
 ---
 
-$$\arctan(z)=z\mathrm{Hypergeometric2F1}(1, \frac{1}{2}, \frac{3}{2}, -z^2)$$
+$$\arctan(z)=z\operatorname{Hypergeometric2F1}(1, \frac{1}{2}, \frac{3}{2}, -z^2)$$
 
-**Holds when** $z\in\C\setminus\lbrace-\imaginaryI, \imaginaryI\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace-\imaginaryI, \imaginaryI\rbrace$.
 Used by the Compute Engine for simplification.
 [`34ff28` · Fungrim entry ↗](https://fungrim.org/entry/34ff28)
 
 ---
 
-$$z\mapsto\arctan(z)^{\prime}(z)=\frac{(-1)^{n}(n-1)!(\frac{1}{(z+\imaginaryI)^{n}}-\frac{1}{(z-\imaginaryI)^{n}})}{2\imaginaryI}$$
+$$(z\mapsto\arctan(z))^{(n)}(z)=\frac{(-1)^{n}(n-1)!}{2\imaginaryI}(\frac{1}{(z+\imaginaryI)^{n}}-\frac{1}{(z-\imaginaryI)^{n}})$$
 
-**Holds when** $n\in\N^*\land z\in\C\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
-Used by the Compute Engine for expansion.
+**Holds when** $n\in\mathbb{N}^*\land z\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
+Used by the Compute Engine for simplification.
 [`36171f` · Fungrim entry ↗](https://fungrim.org/entry/36171f)
 
 ---
@@ -102139,23 +103558,23 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(x)+\arctan(y)=\arctan(\frac{x+y}{1-xy})$$
 
-**Holds when** $x\in\C\land y\in\C\land\vert x\vert\lt1\land\vert y\vert\lt1$ &nbsp;_or_&nbsp; $x\in\R\land y\in\R\land xy\lt1$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land\left|x\right|\lt1\land\left|y\right|\lt1$ &nbsp;_or_&nbsp; $x\in\mathbb{R}\land y\in\mathbb{R}\land xy\lt1$.
 Used by the Compute Engine for simplification.
 [`3ea11b` · Fungrim entry ↗](https://fungrim.org/entry/3ea11b)
 
 ---
 
-$$\vert\arctan(x+y)-\arctan(x)\vert=\arctan(\vert y\vert, 1+x\times(x+y))$$
+$$\left|\arctan(x+y)-\arctan(x)\right|=\arctan(\left|y\right|, 1+x\times(x+y))$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for expansion.
 [`47331d` · Fungrim entry ↗](https://fungrim.org/entry/47331d)
 
 ---
 
-$$\arctan(z)=\frac{1}{2}(\imaginaryI\ln(\frac{1-\imaginaryI z}{1+\imaginaryI z}))$$
+$$\arctan(z)=\frac{\imaginaryI}{2}\ln(\frac{1-\imaginaryI z}{1+\imaginaryI z})$$
 
-**Holds when** $z\in\C\land-z\imaginaryI\notin\lbrack1, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land-z\imaginaryI\notin\lbrack1, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`500c0a` · Fungrim entry ↗](https://fungrim.org/entry/500c0a)
 
@@ -102163,15 +103582,23 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(x)-\arctan(y)=\arctan(\frac{x-y}{1+xy})$$
 
-**Holds when** $x\in\C\land y\in\C\land\vert x\vert\lt1\land\vert y\vert\lt1$ &nbsp;_or_&nbsp; $x\in\R\land y\in\R\land xy\gt-1$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land\left|x\right|\lt1\land\left|y\right|\lt1$ &nbsp;_or_&nbsp; $x\in\mathbb{R}\land y\in\mathbb{R}\land xy\gt-1$.
 Used by the Compute Engine for simplification.
 [`503d4d` · Fungrim entry ↗](https://fungrim.org/entry/503d4d)
 
 ---
 
+$$(1+z^2)(z\mapsto c_1+c_2\arctan(z))^{\doubleprime}(z)+2z\times(z\mapsto c_1+c_2\arctan(z))^{\prime}(z)=0$$
+
+**Holds when** $z\in\mathbb{C}\land c_1\in\mathbb{C}\land c_2\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
+Used by the Compute Engine for simplification.
+[`61d8f3` · Fungrim entry ↗](https://fungrim.org/entry/61d8f3)
+
+---
+
 $$\arctan(\overline{z})=\overline{\arctan(z)}$$
 
-**Holds when** $z\in\C\land\imaginaryI z\notin\lparen-\infty, -1\rparen\cup\lparen1, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rparen\cup\lparen1, \infty\rparen$.
 Used by the Compute Engine for expansion.
 [`632063` · Fungrim entry ↗](https://fungrim.org/entry/632063)
 
@@ -102184,11 +103611,19 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\arctan(z)=2\arctan((z)(1+\sqrt{1+z^2})^{-1})$$
+$$\arctan(z)=2\arctan(\frac{z}{1+\sqrt{1+z^2}})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`67c0be` · Fungrim entry ↗](https://fungrim.org/entry/67c0be)
+
+---
+
+$$(x\mapsto\arctan(y, x))^{\prime}(x)=-\frac{y}{x^2+y^2}$$
+
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}\land(x\gt0\lor y\ne0)$.
+Used by the Compute Engine for simplification.
+[`6b8963` · Fungrim entry ↗](https://fungrim.org/entry/6b8963)
 
 ---
 
@@ -102199,16 +103634,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\arctan(-\infty)=-(\frac{\pi}{2})$$
+$$\arctan(-\infty)=-\frac{\pi}{2}$$
 
 Used by the Compute Engine for simplification.
 [`7295b5` · Fungrim entry ↗](https://fungrim.org/entry/7295b5)
 
 ---
 
-$$\arctan(y, 0)=\frac{\pi\mathrm{sgn}(y)}{2}$$
+$$\arctan(y, 0)=\frac{\pi}{2}\operatorname{sgn}(y)$$
 
-**Holds when** $y\in\R$.
+**Holds when** $y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`77e519` · Fungrim entry ↗](https://fungrim.org/entry/77e519)
 
@@ -102216,7 +103651,7 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(z)=\arcsin(\frac{z}{\sqrt{1+z^2}})$$
 
-**Holds when** $z\in\C\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`7954ad` · Fungrim entry ↗](https://fungrim.org/entry/7954ad)
 
@@ -102229,17 +103664,17 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$z\mapsto\arctan(z)^{\prime}(z)=\frac{1}{1+z^2}$$
+$$(z\mapsto\arctan(z))^{\prime}(z)=\frac{1}{1+z^2}$$
 
-**Holds when** $z\in\C\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`8fbf69` · Fungrim entry ↗](https://fungrim.org/entry/8fbf69)
 
 ---
 
-$$z\mapsto\arctan(z)^{\prime}(z)=\frac{(n-1)!\mathrm{ChebyshevU}(n-1, -(z/{(1+z^2)}^{1/2}))}{\sqrt{1+z^2}^{n+1}}$$
+$$(z\mapsto\arctan(z))^{(n)}(z)=\frac{(n-1)!}{\sqrt{1+z^2}^{n+1}}\operatorname{ChebyshevU}(n-1, -\frac{z}{\sqrt{1+z^2}})$$
 
-**Holds when** $n\in\N^*\land z\in\C\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
+**Holds when** $n\in\mathbb{N}^*\land z\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 **Reference:** M. A. Boutiche and M. Rahmani (2017), On the higher derivatives of the inverse tangent function, [https://arxiv.org/abs/1712.03521,](https://arxiv.org/abs/1712.03521,) Theorem 9
@@ -102254,19 +103689,36 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\arctan(y, x)=-\imaginaryI\ln(\mathrm{sgn}(x+y\imaginaryI))$$
+$$\arctan(y, x)=-\imaginaryI\ln(\operatorname{sgn}(x+y\imaginaryI))$$
 
-**Holds when** $x\in\R\land y\in\R\land x+y\imaginaryI\ne0$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}\land x+y\imaginaryI\ne0$.
 Used by the Compute Engine for simplification.
 [`9dec3e` · Fungrim entry ↗](https://fungrim.org/entry/9dec3e)
 
 ---
 
-$$\arctan(z)=\frac{1}{2}(\imaginaryI(\ln(1-\imaginaryI z)-\ln(1+\imaginaryI z)))$$
+$$\arctan(y_1, x_1)+\arctan(y_2, x_2)=\arctan(y_1x_2+y_2x_1, x_1x_2-y_1y_2)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $x_1\in\mathbb{R}\land x_2\in\mathbb{R}\land y_1\in\mathbb{R}\land y_2\in\mathbb{R}\land\arctan(y_1, x_1)+\arctan(y_2, x_2)\in\lparen-\pi, \pi\rbrack\land\lnot(x_1=y_1=0)\land\lnot(x_2=y_2=0)$.
+Used by the Compute Engine for expansion.
+[`a020e9` · Fungrim entry ↗](https://fungrim.org/entry/a020e9)
+
+---
+
+$$\arctan(z)=\frac{\imaginaryI}{2}(\ln(1-\imaginaryI z)-\ln(1+\imaginaryI z))$$
+
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`a18b77` · Fungrim entry ↗](https://fungrim.org/entry/a18b77)
+
+---
+
+$$\arctan(y, x)=\operatorname{UniqueSolution}(\theta\mapsto(x,y)=((x^2+y^2)^{1/2}\cos(\theta),(x^2+y^2)^{1/2}\sin(\theta)), \lparen-\pi, \pi\rbrack)$$
+
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}\land(x\ne0\lor y\ne0)$.
+**Symbols:** **UniqueSolution** — Unique solution.
+Used by the Compute Engine for simplification.
+[`a2af66` · Fungrim entry ↗](https://fungrim.org/entry/a2af66)
 
 ---
 
@@ -102277,9 +103729,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$z\mapsto\arctan(z)^{\doubleprime}(z)=-(\frac{2z}{(1+z^2)^2})$$
+$$(z\mapsto\arctan(z))^{\doubleprime}(z)=-\frac{2z}{(1+z^2)^2}$$
 
-**Holds when** $z\in\C\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`a4eb86` · Fungrim entry ↗](https://fungrim.org/entry/a4eb86)
 
@@ -102287,7 +103739,7 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(0, x)=\begin{cases}0&x\ge0\\\pi&x\lt0\end{cases}$$
 
-**Holds when** $x\in\R$.
+**Holds when** $x\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`a6776b` · Fungrim entry ↗](https://fungrim.org/entry/a6776b)
 
@@ -102307,17 +103759,17 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\Im(\arctan(x+y\imaginaryI))=\frac{1}{4}(\ln(\frac{x^2+(1+y)^2}{x^2+(1-y)^2}))$$
+$$\Im(\arctan(x+y\imaginaryI))=\frac{1}{4}\ln(\frac{x^2+(1+y)^2}{x^2+(1-y)^2})$$
 
-**Holds when** $x\in\R\land y\in\R\land x+y\imaginaryI\notin\lbrace-\imaginaryI, \imaginaryI\rbrace$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}\land x+y\imaginaryI\notin\lbrace-\imaginaryI, \imaginaryI\rbrace$.
 Used by the Compute Engine for simplification.
 [`b65d19` · Fungrim entry ↗](https://fungrim.org/entry/b65d19)
 
 ---
 
-$$\arctan(\frac{1}{z})=\frac{1}{2}(\pi\mathrm{Csgn}(1/z))-\arctan(z)$$
+$$\arctan(\frac{1}{z})=\frac{\pi}{2}\operatorname{Csgn}(\frac{1}{z})-\arctan(z)$$
 
-**Holds when** $z\in\C\land\imaginaryI z\notin\lbrace0\rbrace\cup\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land\imaginaryI z\notin\lbrace0\rbrace\cup\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
 **Symbols:** **Csgn** — Real-valued sign function for complex numbers.
 Used by the Compute Engine for simplification.
 [`bfc13f` · Fungrim entry ↗](https://fungrim.org/entry/bfc13f)
@@ -102326,7 +103778,7 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(z)=\mathrm{arcctg}(\frac{1}{z})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`c580f4` · Fungrim entry ↗](https://fungrim.org/entry/c580f4)
 
@@ -102341,7 +103793,7 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(x)+\arctan(y)=\arctan(x+y, 1-xy)$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`cf64b3` · Fungrim entry ↗](https://fungrim.org/entry/cf64b3)
 
@@ -102356,15 +103808,31 @@ Used by the Compute Engine for simplification.
 
 $$\sin(\arctan(z))=\frac{z}{\sqrt{1+z^2}}$$
 
-**Holds when** $z\in\C\setminus\lbrace-\imaginaryI, \imaginaryI\rbrace$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace-\imaginaryI, \imaginaryI\rbrace$.
+Used by the Compute Engine for simplification.
 [`d4b0b6` · Fungrim entry ↗](https://fungrim.org/entry/d4b0b6)
 
 ---
 
-$$\arctan(z)=\mathrm{Csgn}(z)\arccos(\frac{1}{\sqrt{1+z^2}})$$
+$$\Re(\arctan(x+y\imaginaryI))=\frac{1}{2}\arctan(2x, 1-x^2-y^2)$$
 
-**Holds when** $z\in\C\setminus\lbrace-\imaginaryI, \imaginaryI\rbrace$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}\land\lnot(x=0\land y\in\lparen-\infty, -1\rbrack\cup\lbrace1\rbrace)$.
+Used by the Compute Engine for simplification.
+[`df52fc` · Fungrim entry ↗](https://fungrim.org/entry/df52fc)
+
+---
+
+$$\arctan(\frac{1}{z})=\frac{\pi}{2}-\arctan(z)$$
+
+**Holds when** $z\in\mathbb{C}\land(\Re(z)\gt0\lor\Re(z)=0\land\Im(z)\in\lparen-1, 0\rparen\cup\lparen1, \infty\rparen)$.
+Used by the Compute Engine for expansion.
+[`e3d274` · Fungrim entry ↗](https://fungrim.org/entry/e3d274)
+
+---
+
+$$\arctan(z)=\operatorname{Csgn}(z)\arccos(\frac{1}{\sqrt{1+z^2}})$$
+
+**Holds when** $z\in\mathbb{C}\setminus\lbrace-\imaginaryI, \imaginaryI\rbrace$.
 **Symbols:** **Csgn** — Real-valued sign function for complex numbers.
 Used by the Compute Engine for simplification.
 [`ec7f2d` · Fungrim entry ↗](https://fungrim.org/entry/ec7f2d)
@@ -102373,7 +103841,7 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(y, x)=\Im(\ln(x+y\imaginaryI))$$
 
-**Holds when** $x\in\R\land y\in\R\land x+y\imaginaryI\ne0$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}\land x+y\imaginaryI\ne0$.
 Used by the Compute Engine for simplification.
 [`eca4ce` · Fungrim entry ↗](https://fungrim.org/entry/eca4ce)
 
@@ -102381,7 +103849,7 @@ Used by the Compute Engine for simplification.
 
 $$\arctan(\tan(\theta))=\theta$$
 
-**Holds when** $\theta\in\C\land-(\frac{\pi}{2})\lt\Re(\theta)\lt\frac{\pi}{2}$.
+**Holds when** $\theta\in\mathbb{C}\land-\frac{\pi}{2}\lt\Re(\theta)\lt\frac{\pi}{2}$.
 Used by the Compute Engine for simplification and equation solving.
 [`f516e3` · Fungrim entry ↗](https://fungrim.org/entry/f516e3)
 
@@ -102396,6 +103864,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
+$$\operatorname{W}_{k}(z)=(\ln(z)+2\pi\imaginaryI k)-\ln(\ln(z)+2\pi\imaginaryI k)+\sum_{n=0}^{\infty}(\sum_{m=1}^{\infty}\frac{(-1)^{n}}{m!}\operatorname{StirlingCycle}(n+m, n+1)(1/(\ln(z)+2\pi\imaginaryI k))^{n}(\ln(\ln(z)+2\pi\imaginaryI k)/(\ln(z)+2\pi\imaginaryI k))^{m})$$
+
+**Holds when** $k\in\mathbb{Z}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land\left|\frac{1}{\ln(z)+2\pi\imaginaryI k}\right|\lt\frac{1}{4}\land\left|\frac{\ln(\ln(z)+2\pi\imaginaryI k)}{\ln(z)+2\pi\imaginaryI k}\right|\lt\frac{1}{4}\land(k\ne0\lor\left|z\right|\gt1)$.
+**Symbols:** **StirlingCycle** — Unsigned Stirling number of the first kind.
+Used by the Compute Engine for simplification.
+[`1fc63b` · Fungrim entry ↗](https://fungrim.org/entry/1fc63b)
+
+---
+
 $$\operatorname{W}(x\ln(x))=\ln(x)$$
 
 **Holds when** $x\in\lbrack\frac{1}{\exponentialE}, \infty\rparen$.
@@ -102404,17 +103881,33 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Map}(x\mapsto\operatorname{W}(x), \rbrack-\infty, -\exponentialE^{-1}\lbrack)=\mathrm{Map}(y\mapsto y\imaginaryI-y\cot(y), \rbrack0, \pi\lbrack)$$
+$$\operatorname{Map}(x\mapsto\operatorname{W}(x), \rbrack-\infty, -\exponentialE^{-1}\lbrack)=\operatorname{Map}(y\mapsto y\imaginaryI-y\cot(y), \rbrack0, \pi\lbrack)$$
 
 Used by the Compute Engine for simplification.
 [`44ad09` · Fungrim entry ↗](https://fungrim.org/entry/44ad09)
 
 ---
 
-$$\mathrm{Map}(x\mapsto\operatorname{W}(x), \lbrace-\exponentialE^{-1}\rbrace)=\lbrace-1\rbrace$$
+$$\operatorname{Map}(x\mapsto\operatorname{W}(x), \lbrace-\exponentialE^{-1}\rbrace)=\lbrace-1\rbrace$$
 
 Used by the Compute Engine for simplification.
 [`55498b` · Fungrim entry ↗](https://fungrim.org/entry/55498b)
+
+---
+
+$$\operatorname{W}_{k}(\overline{z})=\overline{\operatorname{W}_{-k}(z)}$$
+
+**Holds when** $k\in\mathbb{Z}\land z\in\mathbb{C}\land(k=0\land z\notin\lparen-\infty, -\exponentialE^{-1}\rparen\lor k\ne0\land z\notin\lparen-\infty, 0\rbrack)$.
+Used by the Compute Engine for expansion.
+[`6d936e` · Fungrim entry ↗](https://fungrim.org/entry/6d936e)
+
+---
+
+$$(z\mapsto\operatorname{W}_{k}(z))^{\prime}(z)=\frac{\operatorname{W}_{k}(z)}{z\times(1+\operatorname{W}_{k}(z))}$$
+
+**Holds when** $k\in\lbrace0, 1\rbrace\land z\in\mathbb{C}\setminus\lbrace0, -\exponentialE^{-1}\rbrace\lor k\in\mathbb{Z}\setminus\lbrace0, 1\rbrace\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
+Used by the Compute Engine for simplification.
+[`72b6ca` · Fungrim entry ↗](https://fungrim.org/entry/72b6ca)
 
 ---
 
@@ -102426,9 +103919,25 @@ Used by the Compute Engine for simplification and equation solving.
 
 ---
 
-$$z\mapsto\operatorname{W}(z)^{\prime}(0)=(-r)^{r-1}$$
+$$\operatorname{W}_{k}(z)\exponentialE^{\operatorname{W}_{k}(z)}=z$$
 
-**Holds when** $r\in\N^*$.
+**Holds when** $k\in\mathbb{Z}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\lor k=0\land z=0$.
+Used by the Compute Engine for simplification.
+[`88168b` · Fungrim entry ↗](https://fungrim.org/entry/88168b)
+
+---
+
+$$(z\mapsto\operatorname{W}_{k}(z))^{\prime}(z)=\frac{1}{(1+\operatorname{W}_{k}(z))\exponentialE^{\operatorname{W}_{k}(z)}}$$
+
+**Holds when** $k=0\land z\in\mathbb{C}\setminus\lbrace-\exponentialE^{-1}\rbrace\lor k=-1\land z\in\mathbb{C}\setminus\lbrace0, -\exponentialE^{-1}\rbrace\lor k\in\mathbb{Z}\setminus\lbrace0, 1\rbrace\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
+Used by the Compute Engine for simplification.
+[`8d486c` · Fungrim entry ↗](https://fungrim.org/entry/8d486c)
+
+---
+
+$$(z\mapsto\operatorname{W}(z))^{(r)}(0)=(-r)^{r-1}$$
+
+**Holds when** $r\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`8e8a59` · Fungrim entry ↗](https://fungrim.org/entry/8e8a59)
 
@@ -102442,7 +103951,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{W}(-(\frac{1}{\exponentialE}))=-1$$
+$$\operatorname{W}(-\frac{1}{\exponentialE})=-1$$
 
 Used by the Compute Engine for simplification.
 [`b93d09` · Fungrim entry ↗](https://fungrim.org/entry/b93d09)
@@ -102456,14 +103965,14 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{W}_{-1}(-(\frac{1}{\exponentialE}))=-1$$
+$$\operatorname{W}_{-1}(-\frac{1}{\exponentialE})=-1$$
 
 Used by the Compute Engine for simplification.
 [`d09380` · Fungrim entry ↗](https://fungrim.org/entry/d09380)
 
 ---
 
-$$\mathrm{LambertWPuiseuxCoefficient}(k)=\frac{(k-1)(\mathrm{LambertWPuiseuxCoefficient}(k-2)/2+\begin{cases}2&k-2=0\\-1&k-2=1\\\sum_{j=2}^{k-2-1}\mathrm{LambertWPuiseuxCoefficient}(j)\mathrm{LambertWPuiseuxCoefficient}((k-2+1)-j)&\top\end{cases}/4)}{k+1}-\frac{1}{2}(\begin{cases}2&k=0\\-1&k=1\\\sum_{j=2}^{k-1}\mathrm{LambertWPuiseuxCoefficient}(j)\mathrm{LambertWPuiseuxCoefficient}((k+1)-j)&\top\end{cases})-\frac{\mathrm{LambertWPuiseuxCoefficient}(k-1)}{k+1}$$
+$$\operatorname{LambertWPuiseuxCoefficient}(k)=\frac{k-1}{k+1}(\frac{\operatorname{LambertWPuiseuxCoefficient}(k-2)}{2}+\frac{1}{4}\begin{cases}2&k-2=0\\-1&k-2=1\\\sum_{j=2}^{k-2-1}\operatorname{LambertWPuiseuxCoefficient}(j)\operatorname{LambertWPuiseuxCoefficient}((k-2+1)-j)&\top\end{cases})-\frac{1}{2}\begin{cases}2&k=0\\-1&k=1\\\sum_{j=2}^{k-1}\operatorname{LambertWPuiseuxCoefficient}(j)\operatorname{LambertWPuiseuxCoefficient}((k+1)-j)&\top\end{cases}-\frac{\operatorname{LambertWPuiseuxCoefficient}(k-1)}{k+1}$$
 
 **Holds when** $k\in2..\infty$.
 **Symbols:** **LambertWPuiseuxCoefficient** — Coefficient in scaled Puiseux expansion of Lambert W-function.
@@ -102472,7 +103981,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{W}(-(\frac{\pi}{2}))=\frac{\imaginaryI\pi}{2}$$
+$$\operatorname{W}(-\frac{\pi}{2})=\frac{\imaginaryI\pi}{2}$$
 
 Used by the Compute Engine for simplification.
 [`e1dd64` · Fungrim entry ↗](https://fungrim.org/entry/e1dd64)
@@ -102487,7 +103996,7 @@ Used by the Compute Engine for simplification and equation solving.
 
 ---
 
-$$\mathrm{Map}(x\mapsto\operatorname{W}(x), \rbrack-\exponentialE^{-1}, \infty\lbrack)=\rbrack-1, \infty\lbrack$$
+$$\operatorname{Map}(x\mapsto\operatorname{W}(x), \rbrack-\exponentialE^{-1}, \infty\lbrack)=\rbrack-1, \infty\lbrack$$
 
 Used by the Compute Engine for simplification.
 [`ee86fb` · Fungrim entry ↗](https://fungrim.org/entry/ee86fb)
@@ -102496,7 +104005,7 @@ Used by the Compute Engine for simplification.
 
 $$\operatorname{W}_{k}(0)=-\infty$$
 
-**Holds when** $k\in\Z\setminus\lbrace0\rbrace$.
+**Holds when** $k\in\mathbb{Z}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`f372e9` · Fungrim entry ↗](https://fungrim.org/entry/f372e9)
 
@@ -102504,9 +104013,9 @@ Used by the Compute Engine for simplification.
 
 ## Natural logarithm
 
-$$\Re(\ln(z))=\ln(\vert z\vert)$$
+$$\Re(\ln(z))=\ln(\left|z\right|)$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`099b19` · Fungrim entry ↗](https://fungrim.org/entry/099b19)
 
@@ -102514,7 +104023,7 @@ Used by the Compute Engine for simplification.
 
 $$\ln(\overline{z})=\overline{\ln(z)}$$
 
-**Holds when** $z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for expansion.
 [`13895b` · Fungrim entry ↗](https://fungrim.org/entry/13895b)
 
@@ -102529,7 +104038,7 @@ Used by the Compute Engine for simplification.
 
 $$\ln(\exponentialE^{z})=z$$
 
-**Holds when** $z\in\C\land\Im(z)\in\lparen-\pi, \pi\rbrack$.
+**Holds when** $z\in\mathbb{C}\land\Im(z)\in\lparen-\pi, \pi\rbrack$.
 Used by the Compute Engine for simplification and equation solving.
 [`4c1e1e` · Fungrim entry ↗](https://fungrim.org/entry/4c1e1e)
 
@@ -102544,7 +104053,7 @@ Used by the Compute Engine for simplification.
 
 $$\ln(\exponentialE^{z})=z-2\pi\imaginaryI\lceil\Im(z)/(2\pi)-1/2\rceil$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`a3a253` · Fungrim entry ↗](https://fungrim.org/entry/a3a253)
 
@@ -102557,17 +104066,17 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\ln(z)=\ln(\vert z\vert)+\arg(z)\imaginaryI$$
+$$\ln(z)=\ln(\left|z\right|)+\arg(z)\imaginaryI$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`c43533` · Fungrim entry ↗](https://fungrim.org/entry/c43533)
 
 ---
 
-$$\vert\ln(z)\vert=\sqrt{\ln(\vert z\vert)^2+\arg(z)^2}$$
+$$\left|\ln(z)\right|=\sqrt{\ln(\left|z\right|)^2+\arg(z)^2}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`dcc1e5` · Fungrim entry ↗](https://fungrim.org/entry/dcc1e5)
 
@@ -102575,7 +104084,7 @@ Used by the Compute Engine for simplification.
 
 $$\ln(cz)=\ln(c)+\ln(z)$$
 
-**Holds when** $c\in\lparen0, \infty\rparen\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $c\in\lparen0, \infty\rparen\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`f67fa2` · Fungrim entry ↗](https://fungrim.org/entry/f67fa2)
 
@@ -102583,7 +104092,7 @@ Used by the Compute Engine for simplification.
 
 $$\Im(\ln(z))=\arg(z)$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`fbfb81` · Fungrim entry ↗](https://fungrim.org/entry/fbfb81)
 
@@ -102591,28 +104100,28 @@ Used by the Compute Engine for simplification.
 
 ## Pi
 
-$$\exp(\pi\imaginaryI)+1=0$$
+$$\exponentialE^{\pi\imaginaryI}+1=0$$
 
 Used by the Compute Engine for simplification.
 [`271314` · Fungrim entry ↗](https://fungrim.org/entry/271314)
 
 ---
 
-$$\frac{1}{\pi}=\frac{1}{9}(2\sqrt{3}\mathrm{Hypergeometric2F1}(-(1/3), \frac{1}{3}, 1, 1))$$
+$$\frac{1}{\pi}=\frac{2\sqrt{3}}{9}\operatorname{Hypergeometric2F1}(-\frac{1}{3}, \frac{1}{3}, 1, 1)$$
 
 Used by the Compute Engine for simplification.
 [`68b73d` · Fungrim entry ↗](https://fungrim.org/entry/68b73d)
 
 ---
 
-$$\frac{1}{\pi}=\frac{1}{2}(\mathrm{Hypergeometric2F1}(\frac{1}{2}, -(1/2), 1, 1))$$
+$$\frac{1}{\pi}=\frac{1}{2}\operatorname{Hypergeometric2F1}(\frac{1}{2}, -1/2, 1, 1)$$
 
 Used by the Compute Engine for simplification.
 [`a7095f` · Fungrim entry ↗](https://fungrim.org/entry/a7095f)
 
 ---
 
-$$\frac{1}{\pi}=\frac{1}{4}(\mathrm{Hypergeometric2F1}(-(1/2), -(1/2), 1, 1))$$
+$$\frac{1}{\pi}=\frac{1}{4}\operatorname{Hypergeometric2F1}(-1/2, -1/2, 1, 1)$$
 
 Used by the Compute Engine for simplification.
 [`c6c108` · Fungrim entry ↗](https://fungrim.org/entry/c6c108)
@@ -102621,33 +104130,33 @@ Used by the Compute Engine for simplification.
 
 ## Powers
 
-$$(a+b\imaginaryI)^{c+d\imaginaryI}=\vert a+b\imaginaryI\vert^{c}\exp(-(d\arg(a+b\imaginaryI)))(\cos(c\arg(a+b\imaginaryI)+d\ln(\vert a+b\imaginaryI\vert))+\imaginaryI\sin(c\arg(a+b\imaginaryI)+d\ln(\vert a+b\imaginaryI\vert)))$$
+$$(a+b\imaginaryI)^{c+d\imaginaryI}=\left|a+b\imaginaryI\right|^{c}\exponentialE^{-(d\arg(a+b\imaginaryI))}(\cos(c\arg(a+b\imaginaryI)+d\ln(\left|a+b\imaginaryI\right|))+\imaginaryI\sin(c\arg(a+b\imaginaryI)+d\ln(\left|a+b\imaginaryI\right|)))$$
 
-**Holds when** $a\in\R\land b\in\R\land c\in\R\land d\in\R\land a+b\imaginaryI\ne0$.
+**Holds when** $a\in\mathbb{R}\land b\in\mathbb{R}\land c\in\mathbb{R}\land d\in\mathbb{R}\land a+b\imaginaryI\ne0$.
 Used by the Compute Engine for simplification.
 [`0aac97` · Fungrim entry ↗](https://fungrim.org/entry/0aac97)
 
 ---
 
-$$\Im((a+b\imaginaryI)^{c+d\imaginaryI})=\vert a+b\imaginaryI\vert^{c}\exp(-(d\arg(a+b\imaginaryI)))\sin(c\arg(a+b\imaginaryI)+d\ln(\vert a+b\imaginaryI\vert))$$
+$$\Im((a+b\imaginaryI)^{c+d\imaginaryI})=\left|a+b\imaginaryI\right|^{c}\exponentialE^{-(d\arg(a+b\imaginaryI))}\sin(c\arg(a+b\imaginaryI)+d\ln(\left|a+b\imaginaryI\right|))$$
 
-**Holds when** $a\in\R\land b\in\R\land c\in\R\land d\in\R\land a+b\imaginaryI\ne0$.
+**Holds when** $a\in\mathbb{R}\land b\in\mathbb{R}\land c\in\mathbb{R}\land d\in\mathbb{R}\land a+b\imaginaryI\ne0$.
 Used by the Compute Engine for simplification.
 [`18873d` · Fungrim entry ↗](https://fungrim.org/entry/18873d)
 
 ---
 
-$$(xy)^{a}=x^{a}y^{a}\exp(2\pi\imaginaryI a\lfloor\frac{\pi-\arg(x)-\arg(y)}{2\pi}\rfloor)$$
+$$(xy)^{a}=x^{a}y^{a}\exponentialE^{2\pi\imaginaryI a\lfloor\frac{\pi-\arg(x)-\arg(y)}{2\pi}\rfloor}$$
 
-**Holds when** $x\in\C\setminus\lbrace0\rbrace\land y\in\C\setminus\lbrace0\rbrace\land a\in\C$.
+**Holds when** $x\in\mathbb{C}\setminus\lbrace0\rbrace\land y\in\mathbb{C}\setminus\lbrace0\rbrace\land a\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`2090c3` · Fungrim entry ↗](https://fungrim.org/entry/2090c3)
 
 ---
 
-$$a^{b}=\exp(b\ln(a))$$
+$$a^{b}=\exponentialE^{b\ln(a)}$$
 
-**Holds when** $a\in\C\setminus\lbrace0\rbrace\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\setminus\lbrace0\rbrace\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`4d6416` · Fungrim entry ↗](https://fungrim.org/entry/4d6416)
 
@@ -102655,23 +104164,23 @@ Used by the Compute Engine for simplification.
 
 $$z^{n+1}=z^{n}z$$
 
-**Holds when** $z\in\C\land n\in\N$ &nbsp;_or_&nbsp; $z\in R\land R\in\mathrm{Rings}\land n\in\N$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}$ &nbsp;_or_&nbsp; $z\in R\land R\in\mathrm{Rings}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`6c2b31` · Fungrim entry ↗](https://fungrim.org/entry/6c2b31)
 
 ---
 
-$$\vert(a+b\imaginaryI)^{c+d\imaginaryI}\vert=\vert a+b\imaginaryI\vert^{c}\exp(-(d\arg(a+b\imaginaryI)))$$
+$$\left|(a+b\imaginaryI)^{c+d\imaginaryI}\right|=\left|a+b\imaginaryI\right|^{c}\exponentialE^{-(d\arg(a+b\imaginaryI))}$$
 
-**Holds when** $a\in\R\land b\in\R\land c\in\R\land d\in\R\land a+b\imaginaryI\ne0$.
+**Holds when** $a\in\mathbb{R}\land b\in\mathbb{R}\land c\in\mathbb{R}\land d\in\mathbb{R}\land a+b\imaginaryI\ne0$.
 Used by the Compute Engine for simplification.
 [`bc4d0a` · Fungrim entry ↗](https://fungrim.org/entry/bc4d0a)
 
 ---
 
-$$\Re((a+b\imaginaryI)^{c+d\imaginaryI})=\vert a+b\imaginaryI\vert^{c}\exp(-(d\arg(a+b\imaginaryI)))\cos(c\arg(a+b\imaginaryI)+d\ln(\vert a+b\imaginaryI\vert))$$
+$$\Re((a+b\imaginaryI)^{c+d\imaginaryI})=\left|a+b\imaginaryI\right|^{c}\exponentialE^{-(d\arg(a+b\imaginaryI))}\cos(c\arg(a+b\imaginaryI)+d\ln(\left|a+b\imaginaryI\right|))$$
 
-**Holds when** $a\in\R\land b\in\R\land c\in\R\land d\in\R\land a+b\imaginaryI\ne0$.
+**Holds when** $a\in\mathbb{R}\land b\in\mathbb{R}\land c\in\mathbb{R}\land d\in\mathbb{R}\land a+b\imaginaryI\ne0$.
 Used by the Compute Engine for simplification.
 [`caf8cf` · Fungrim entry ↗](https://fungrim.org/entry/caf8cf)
 
@@ -102679,31 +104188,31 @@ Used by the Compute Engine for simplification.
 
 ## Sinc function
 
-$$\mathrm{sinc}(z)=\begin{cases}\frac{\sin(z)}{z}&z\ne0\\1&z=0\end{cases}$$
+$$\operatorname{sinc}(z)=\begin{cases}\frac{\sin(z)}{z}&z\ne0\\1&z=0\end{cases}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`01422b` · Fungrim entry ↗](https://fungrim.org/entry/01422b)
 
 ---
 
-$$\mathrm{sinc}(z)=\frac{\operatorname{J}_{\frac{1}{2}}(z)}{\sqrt{\frac{2z}{\pi}}}$$
+$$\operatorname{sinc}(z)=\frac{\operatorname{J}_{\frac{1}{2}}(z)}{\sqrt{\frac{2z}{\pi}}}$$
 
-**Holds when** $z\in\C\land z\ne0$.
+**Holds when** $z\in\mathbb{C}\land z\ne0$.
 Used by the Compute Engine for simplification.
 [`19d7d9` · Fungrim entry ↗](https://fungrim.org/entry/19d7d9)
 
 ---
 
-$$z\mapsto\mathrm{sinc}(z)^{\prime}(0)=\begin{cases}\frac{(-1)^{\lfloor n/2\rfloor}}{n+1}&\mathrm{IsEven}(n)\\0&\mathrm{IsOdd}(n)\end{cases}$$
+$$(z\mapsto\operatorname{sinc}(z))^{(n)}(0)=\begin{cases}\frac{(-1)^{\lfloor n/2\rfloor}}{n+1}&\operatorname{IsEven}(n)\\0&\operatorname{IsOdd}(n)\end{cases}$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`1c3766` · Fungrim entry ↗](https://fungrim.org/entry/1c3766)
 
 ---
 
-$$\mathrm{ArgMin}(x\mapsto\mathrm{sinc}(x), \R)=\lbrace-\mathrm{BesselJZero}(3/2, 1), \mathrm{BesselJZero}(\frac{3}{2}, 1)\rbrace$$
+$$\operatorname{ArgMin}(x\mapsto\operatorname{sinc}(x), \mathbb{R})=\lbrace-\operatorname{BesselJZero}(3/2, 1), \operatorname{BesselJZero}(\frac{3}{2}, 1)\rbrace$$
 
 **Symbols:** **ArgMin** — Locations of minimum value.
 Used by the Compute Engine for simplification.
@@ -102711,76 +104220,84 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{sinc}(\frac{\pi}{3})=\frac{3\sqrt{3}}{2\pi}$$
+$$\operatorname{sinc}(\frac{\pi}{3})=\frac{3\sqrt{3}}{2\pi}$$
 
 Used by the Compute Engine for simplification.
 [`340936` · Fungrim entry ↗](https://fungrim.org/entry/340936)
 
 ---
 
-$$\mathrm{sinc}(\overline{z})=\overline{\mathrm{sinc}(z)}$$
+$$\operatorname{sinc}(\overline{z})=\overline{\operatorname{sinc}(z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`3a428f` · Fungrim entry ↗](https://fungrim.org/entry/3a428f)
 
 ---
 
-$$\mathrm{sinc}(\frac{\pi}{6})=\frac{3}{\pi}$$
+$$\operatorname{sinc}(\frac{\pi}{6})=\frac{3}{\pi}$$
 
 Used by the Compute Engine for simplification.
 [`45740a` · Fungrim entry ↗](https://fungrim.org/entry/45740a)
 
 ---
 
-$$z\mapsto\mathrm{sinc}(z)^{\prime}(z)=-(\frac{1}{3}(z\mathrm{Hypergeometric0F1}(5/2, -(z^2/4))))$$
+$$(z\mapsto\operatorname{sinc}(z))^{\prime}(z)=-(\frac{z}{3}\operatorname{Hypergeometric0F1}(\frac{5}{2}, -z^2/4))$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric0F1** — Confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`50f72f` · Fungrim entry ↗](https://fungrim.org/entry/50f72f)
 
 ---
 
-$$\mathrm{sinc}(\pi n)=\begin{cases}1&n=0\\0&n\ne0\end{cases}$$
+$$\operatorname{sinc}(\pi n)=\begin{cases}1&n=0\\0&n\ne0\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`593e63` · Fungrim entry ↗](https://fungrim.org/entry/593e63)
 
 ---
 
-$$\max(\mathrm{Map}(x\mapsto\mathrm{sinc}(x), \R))=1$$
+$$\max_{x\in\mathbb{R}}\operatorname{sinc}(x)=1$$
 
 Used by the Compute Engine for simplification.
 [`632d1c` · Fungrim entry ↗](https://fungrim.org/entry/632d1c)
 
 ---
 
-$$z\mapsto\mathrm{sinc}(z)^{\prime}(z)=\begin{cases}\frac{\cos(z)}{z}-\frac{\sin(z)}{z^2}&z\ne0\\0&z=0\end{cases}$$
+$$(z\mapsto\operatorname{sinc}(z))^{\prime}(z)=\begin{cases}\frac{\cos(z)}{z}-\frac{\sin(z)}{z^2}&z\ne0\\0&z=0\end{cases}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`768c77` · Fungrim entry ↗](https://fungrim.org/entry/768c77)
 
 ---
 
-$$z\mapsto\mathrm{sinc}(z)^{\doubleprime}(z)=\begin{cases}(2/z^3-1/z)\sin(z)-\frac{2\cos(z)}{z^2}&z\ne0\\-(\frac{1}{3})&z=0\end{cases}$$
+$$(z\mapsto\operatorname{sinc}(z))^{\doubleprime}(z)=\begin{cases}(2/z^3-1/z)\sin(z)-\frac{2\cos(z)}{z^2}&z\ne0\\-\frac{1}{3}&z=0\end{cases}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`90c66a` · Fungrim entry ↗](https://fungrim.org/entry/90c66a)
 
 ---
 
-$$\mathrm{sinc}(0)=1$$
+$$z\times(z\mapsto C_1\operatorname{sinc}(Az)+C_2\frac{\cos(Az)}{z})^{\doubleprime}(z)+2(z\mapsto C_1\operatorname{sinc}(Az)+C_2\frac{\cos(Az)}{z})^{\prime}(z)+A^2z\times(C_1\operatorname{sinc}(Az)+C_2\frac{\cos(Az)}{z})=0$$
+
+**Holds when** $z\in\mathbb{C}\land z\ne0\land A\in\mathbb{C}\land C_1\in\mathbb{C}\land C_2\in\mathbb{C}$.
+Used by the Compute Engine for simplification.
+[`aa15f0` · Fungrim entry ↗](https://fungrim.org/entry/aa15f0)
+
+---
+
+$$\operatorname{sinc}(0)=1$$
 
 Used by the Compute Engine for simplification.
 [`b18020` · Fungrim entry ↗](https://fungrim.org/entry/b18020)
 
 ---
 
-$$\mathrm{ArgMaxUnique}(x\mapsto\mathrm{sinc}(x), \R)=0$$
+$$\operatorname{ArgMaxUnique}(x\mapsto\operatorname{sinc}(x), \mathbb{R})=0$$
 
 **Symbols:** **ArgMaxUnique** — Unique location of maximum value.
 Used by the Compute Engine for simplification.
@@ -102788,79 +104305,79 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{sinc}(\imaginaryI z)=\frac{\sinh(z)}{z}$$
+$$\operatorname{sinc}(\imaginaryI z)=\frac{\sinh(z)}{z}$$
 
-**Holds when** $z\in\C\land z\ne0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land z\ne0$.
+Used by the Compute Engine for simplification.
 [`b41d08` · Fungrim entry ↗](https://fungrim.org/entry/b41d08)
 
 ---
 
-$$zz\mapsto\mathrm{sinc}(z)^{\doubleprime}(z)+2z\mapsto\mathrm{sinc}(z)^{\prime}(z)+z\mathrm{sinc}(z)=0$$
+$$z\times(z\mapsto\operatorname{sinc}(z))^{\doubleprime}(z)+2(z\mapsto\operatorname{sinc}(z))^{\prime}(z)+z\operatorname{sinc}(z)=0$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`c6e6b2` · Fungrim entry ↗](https://fungrim.org/entry/c6e6b2)
 
 ---
 
-$$\mathrm{sinc}(\frac{\pi}{4})=\frac{2\sqrt{2}}{\pi}$$
+$$\operatorname{sinc}(\frac{\pi}{4})=\frac{2\sqrt{2}}{\pi}$$
 
 Used by the Compute Engine for simplification.
 [`c9ead2` · Fungrim entry ↗](https://fungrim.org/entry/c9ead2)
 
 ---
 
-$$\mathrm{sinc}(2z)=\mathrm{sinc}(z)\cos(z)$$
+$$\operatorname{sinc}(2z)=\operatorname{sinc}(z)\cos(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`d5000a` · Fungrim entry ↗](https://fungrim.org/entry/d5000a)
 
 ---
 
-$$\min(\mathrm{Map}(x\mapsto\mathrm{sinc}(x), \R))=\mathrm{sinc}(\mathrm{BesselJZero}(\frac{3}{2}, 1))$$
+$$\min_{x\in\mathbb{R}}\operatorname{sinc}(x)=\operatorname{sinc}(\operatorname{BesselJZero}(\frac{3}{2}, 1))$$
 
 Used by the Compute Engine for simplification.
 [`da7fb1` · Fungrim entry ↗](https://fungrim.org/entry/da7fb1)
 
 ---
 
-$$\mathrm{sinc}(z)=\mathrm{Hypergeometric0F1}(\frac{3}{2}, -(\frac{z^2}{4}))$$
+$$\operatorname{sinc}(z)=\operatorname{Hypergeometric0F1}(\frac{3}{2}, -\frac{z^2}{4})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric0F1** — Confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`e2878f` · Fungrim entry ↗](https://fungrim.org/entry/e2878f)
 
 ---
 
-$$\mathrm{sinc}(-z)=\mathrm{sinc}(z)$$
+$$\operatorname{sinc}(-z)=\operatorname{sinc}(z)$$
 
-**Holds when** $z\in\C$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}$.
+Used by the Compute Engine for simplification.
 [`f19e0a` · Fungrim entry ↗](https://fungrim.org/entry/f19e0a)
 
 ---
 
-$$\mathrm{sinc}(z)=\frac{\sin(z)}{z}$$
+$$\operatorname{sinc}(z)=\frac{\sin(z)}{z}$$
 
-**Holds when** $z\in\C\land z\ne0$.
+**Holds when** $z\in\mathbb{C}\land z\ne0$.
 Used by the Compute Engine for simplification.
 [`fa9283` · Fungrim entry ↗](https://fungrim.org/entry/fa9283)
 
 ---
 
-$$\mathrm{sinc}(\frac{\pi}{2})=\frac{2}{\pi}$$
+$$\operatorname{sinc}(\frac{\pi}{2})=\frac{2}{\pi}$$
 
 Used by the Compute Engine for simplification.
 [`fdc94c` · Fungrim entry ↗](https://fungrim.org/entry/fdc94c)
 
 ---
 
-$$\frac{z\times(n^2+5n+6)z\mapsto\mathrm{sinc}(z)^{\prime}(z)}{(n+3)!}+\frac{(n^2+5n+6)z\mapsto\mathrm{sinc}(z)^{\prime}(z)}{(n+2)!}+\frac{zz\mapsto\mathrm{sinc}(z)^{\prime}(z)}{(n+1)!}+\frac{1}{n!}(z\mapsto\mathrm{sinc}(z)^{\prime}(z))=0$$
+$$z\times(n^2+5n+6)\frac{(z\mapsto\operatorname{sinc}(z))^{(n+3)}(z)}{(n+3)!}+(n^2+5n+6)\frac{(z\mapsto\operatorname{sinc}(z))^{(n+2)}(z)}{(n+2)!}+z\frac{(z\mapsto\operatorname{sinc}(z))^{(n+1)}(z)}{(n+1)!}+\frac{1}{n!}(z\mapsto\operatorname{sinc}(z))^{(n)}(z)=0$$
 
-**Holds when** $z\in\C\land n\in\N$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`ff5e82` · Fungrim entry ↗](https://fungrim.org/entry/ff5e82)
 
@@ -102870,7 +104387,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(a)\cos(b)=\frac{1}{2}(\sin(a+b)+\sin(a-b))$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`012eba` · Fungrim entry ↗](https://fungrim.org/entry/012eba)
 
@@ -102878,7 +104395,7 @@ Used by the Compute Engine for simplification.
 
 $$\Im(\sin(x+\imaginaryI y))=\cos(x)\sinh(y)$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`037a6e` · Fungrim entry ↗](https://fungrim.org/entry/037a6e)
 
@@ -102886,15 +104403,15 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z)=\sqrt{\frac{\pi z}{2}}\operatorname{J}_{\frac{1}{2}}(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`0fbd15` · Fungrim entry ↗](https://fungrim.org/entry/0fbd15)
 
 ---
 
-$$\sin(z)=\frac{\exp(\imaginaryI z)-\exp(-\imaginaryI z)}{2\imaginaryI}$$
+$$\sin(z)=\frac{\exponentialE^{\imaginaryI z}-\exponentialE^{-\imaginaryI z}}{2\imaginaryI}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`18f40c` · Fungrim entry ↗](https://fungrim.org/entry/18f40c)
 
@@ -102902,7 +104419,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(2z)=2\sin(z)\cos(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`1b11be` · Fungrim entry ↗](https://fungrim.org/entry/1b11be)
 
@@ -102910,15 +104427,15 @@ Used by the Compute Engine for simplification.
 
 $$\sin(\pi+z)=-\sin(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`1c22f1` · Fungrim entry ↗](https://fungrim.org/entry/1c22f1)
 
 ---
 
-$$z\mapsto\sin(z)^{\doubleprime}(z)+\sin(z)=0$$
+$$(z\mapsto\sin(z))^{\doubleprime}(z)+\sin(z)=0$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`21f156` · Fungrim entry ↗](https://fungrim.org/entry/21f156)
 
@@ -102926,7 +104443,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(a)^2-\sin(b)^2=\sin(a+b)\sin(a-b)$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`2392f5` · Fungrim entry ↗](https://fungrim.org/entry/2392f5)
 
@@ -102934,30 +104451,30 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z)^2=1-\cos(z)^2$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`244127` · Fungrim entry ↗](https://fungrim.org/entry/244127)
 
 ---
 
-$$\min(\mathrm{Map}(x\mapsto\sin(x), \R))=-1$$
+$$\min_{x\in\mathbb{R}}\sin(x)=-1$$
 
 Used by the Compute Engine for simplification.
 [`27766c` · Fungrim entry ↗](https://fungrim.org/entry/27766c)
 
 ---
 
-$$z\mapsto\sin(z)^{\doubleprime}(z)=-\sin(z)$$
+$$(z\mapsto\sin(z))^{\doubleprime}(z)=-\sin(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`297b3c` · Fungrim entry ↗](https://fungrim.org/entry/297b3c)
 
 ---
 
-$$\sin(x)=\Im(\exp(\imaginaryI x))$$
+$$\sin(x)=\Im(\exponentialE^{\imaginaryI x})$$
 
-**Holds when** $x\in\R$.
+**Holds when** $x\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`299209` · Fungrim entry ↗](https://fungrim.org/entry/299209)
 
@@ -102965,7 +104482,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z)^3=\frac{1}{4}(3\sin(z)-\sin(3z))$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`2a6702` · Fungrim entry ↗](https://fungrim.org/entry/2a6702)
 
@@ -102973,15 +104490,15 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z+\pi k)=(-1)^{k}\sin(z)$$
 
-**Holds when** $z\in\C\land k\in\Z$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{Z}$.
+Used by the Compute Engine for simplification.
 [`393b62` · Fungrim entry ↗](https://fungrim.org/entry/393b62)
 
 ---
 
 $$\sin(a+b\imaginaryI)=\sin(a)\cosh(b)+\imaginaryI\cos(a)\sinh(b)$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`3b839c` · Fungrim entry ↗](https://fungrim.org/entry/3b839c)
 
@@ -102996,7 +104513,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z)^2+\cos(z)^2=1$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`4948ea` · Fungrim entry ↗](https://fungrim.org/entry/4948ea)
 
@@ -103004,7 +104521,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(\frac{\pi}{2}+\pi k)=(-1)^{k}$$
 
-**Holds when** $k\in\Z$.
+**Holds when** $k\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`506d0c` · Fungrim entry ↗](https://fungrim.org/entry/506d0c)
 
@@ -103012,24 +104529,24 @@ Used by the Compute Engine for simplification.
 
 $$\sin(a-b)=\sin(a)\cos(b)-\cos(a)\sin(b)$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`508e2c` · Fungrim entry ↗](https://fungrim.org/entry/508e2c)
 
 ---
 
-$$\sin(z)=z\mathrm{Hypergeometric0F1}(\frac{3}{2}, \frac{-z^2}{4})$$
+$$\sin(z)=z\operatorname{Hypergeometric0F1}(\frac{3}{2}, -\frac{z^2}{4})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **Hypergeometric0F1** — Confluent hypergeometric limit function.
 Used by the Compute Engine for simplification.
 [`54daa9` · Fungrim entry ↗](https://fungrim.org/entry/54daa9)
 
 ---
 
-$$\sin(z)^{2n}=\frac{\binom{2n}{n}}{4^{n}}+\frac{2(\sum_{k=0}^{n-1}(-1)^{n+k}\binom{2n}{k}\cos(2(n-k)z))}{4^{n}}$$
+$$\sin(z)^{2n}=\frac{\binom{2n}{n}}{4^{n}}+\frac{2}{4^{n}}(\sum_{k=0}^{n-1}(-1)^{n+k}\binom{2n}{k}\cos(2(n-k)z))$$
 
-**Holds when** $z\in\C\land n\in\N$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`54f420` · Fungrim entry ↗](https://fungrim.org/entry/54f420)
 
@@ -103049,9 +104566,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$z\mapsto\sin(z)^{\prime}(z)=\sin(z+\frac{\pi r}{2})$$
+$$(z\mapsto\sin(z))^{(r)}(z)=\sin(z+\frac{\pi r}{2})$$
 
-**Holds when** $z\in\C\land r\in\N$.
+**Holds when** $z\in\mathbb{C}\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`612b21` · Fungrim entry ↗](https://fungrim.org/entry/612b21)
 
@@ -103066,7 +104583,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z+2\pi k)=\sin(z)$$
 
-**Holds when** $z\in\C\land k\in\Z$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`6a8889` · Fungrim entry ↗](https://fungrim.org/entry/6a8889)
 
@@ -103074,7 +104591,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z)-\cos(z)=\sqrt{2}\sin(z-\frac{\pi}{4})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`6c3ba9` · Fungrim entry ↗](https://fungrim.org/entry/6c3ba9)
 
@@ -103082,7 +104599,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(3z)=3\sin(z)-4\sin(z)^3$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`729215` · Fungrim entry ↗](https://fungrim.org/entry/729215)
 
@@ -103090,7 +104607,7 @@ Used by the Compute Engine for simplification.
 
 $$\Re(\sin(x+\imaginaryI y))=\sin(x)\cosh(y)$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`729b70` · Fungrim entry ↗](https://fungrim.org/entry/729b70)
 
@@ -103098,7 +104615,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(a+b)=\sin(a)\cos(b)+\cos(a)\sin(b)$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`742943` · Fungrim entry ↗](https://fungrim.org/entry/742943)
 
@@ -103106,7 +104623,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(\imaginaryI z)=\imaginaryI\sinh(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`755655` · Fungrim entry ↗](https://fungrim.org/entry/755655)
 
@@ -103114,7 +104631,7 @@ Used by the Compute Engine for expansion.
 
 $$\sin(\overline{z})=\overline{\sin(z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`82c83f` · Fungrim entry ↗](https://fungrim.org/entry/82c83f)
 
@@ -103122,7 +104639,7 @@ Used by the Compute Engine for expansion.
 
 $$\sin(z)=\cos(\frac{\pi}{2}-z)=\cos(z-\frac{\pi}{2})=-\cos(z+\frac{\pi}{2})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`925e5b` · Fungrim entry ↗](https://fungrim.org/entry/925e5b)
 
@@ -103130,15 +104647,23 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z)^2-\cos(z)^2=-\cos(2z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`954066` · Fungrim entry ↗](https://fungrim.org/entry/954066)
 
 ---
 
+$$(z\mapsto c_1\sin(z)+c_2\cos(z))^{\doubleprime}(z)+c_1\sin(z)+c_2\cos(z)=0$$
+
+**Holds when** $z\in\mathbb{C}\land c_1\in\mathbb{C}\land c_2\in\mathbb{C}$.
+Used by the Compute Engine for simplification.
+[`984d9c` · Fungrim entry ↗](https://fungrim.org/entry/984d9c)
+
+---
+
 $$\sin(\pi-z)=\sin(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`9cc0f2` · Fungrim entry ↗](https://fungrim.org/entry/9cc0f2)
 
@@ -103146,29 +104671,29 @@ Used by the Compute Engine for simplification.
 
 $$\sin(-z)=-\sin(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`a2a30d` · Fungrim entry ↗](https://fungrim.org/entry/a2a30d)
 
 ---
 
-$$z\mapsto\sin(z)^{\prime}(z)=-z\mapsto\sin(z)^{\prime}(z)$$
+$$(z\mapsto\sin(z))^{(r+2)}(z)=-(z\mapsto\sin(z))^{(r)}(z)$$
 
-**Holds when** $z\in\C\land r\in\N$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land r\in\mathbb{N}$.
+Used by the Compute Engine for simplification.
 [`a6667d` · Fungrim entry ↗](https://fungrim.org/entry/a6667d)
 
 ---
 
-$$\vert\sin(x+\imaginaryI y)\vert=\sqrt{\sin(x)^2+\sinh(y)^2}$$
+$$\left|\sin(x+\imaginaryI y)\right|=\sqrt{\sin(x)^2+\sinh(y)^2}$$
 
-**Holds when** $x\in\R\land y\in\R$.
+**Holds when** $x\in\mathbb{R}\land y\in\mathbb{R}$.
 Used by the Compute Engine for expansion.
 [`abaf91` · Fungrim entry ↗](https://fungrim.org/entry/abaf91)
 
 ---
 
-$$\mathrm{ArgMin}(x\mapsto\sin(x), \R)=\mathrm{Map}(n\mapsto\pi(2n-1/2), \Z)$$
+$$\operatorname{ArgMin}(x\mapsto\sin(x), \mathbb{R})=\operatorname{Map}(n\mapsto\pi(2n-1/2), \mathbb{Z})$$
 
 **Symbols:** **ArgMin** — Locations of minimum value.
 Used by the Compute Engine for simplification.
@@ -103185,15 +104710,15 @@ Used by the Compute Engine for simplification.
 
 $$\sin(a)\sin(b)=\frac{1}{2}(\cos(a-b)-\cos(a+b))$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`ad6c1c` · Fungrim entry ↗](https://fungrim.org/entry/ad6c1c)
 
 ---
 
-$$\cos(z)+\imaginaryI\sin(z)=\exp(\imaginaryI z)$$
+$$\cos(z)+\imaginaryI\sin(z)=\exponentialE^{\imaginaryI z}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`adbc1a` · Fungrim entry ↗](https://fungrim.org/entry/adbc1a)
 
@@ -103201,13 +104726,13 @@ Used by the Compute Engine for simplification.
 
 $$\sin(\frac{\pi}{2}+z)=\cos(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`bae475` · Fungrim entry ↗](https://fungrim.org/entry/bae475)
 
 ---
 
-$$\max(\mathrm{Map}(x\mapsto\sin(x), \R))=1$$
+$$\max_{x\in\mathbb{R}}\sin(x)=1$$
 
 Used by the Compute Engine for simplification.
 [`bfe28b` · Fungrim entry ↗](https://fungrim.org/entry/bfe28b)
@@ -103221,7 +104746,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ArgMax}(x\mapsto\sin(x), \R)=\mathrm{Map}(n\mapsto\pi(2n+\frac{1}{2}), \Z)$$
+$$\operatorname{ArgMax}(x\mapsto\sin(x), \mathbb{R})=\operatorname{Map}(n\mapsto\pi(2n+\frac{1}{2}), \mathbb{Z})$$
 
 **Symbols:** **ArgMax** — Locations of maximum value.
 Used by the Compute Engine for simplification.
@@ -103231,7 +104756,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(\pi k)=0$$
 
-**Holds when** $k\in\Z$.
+**Holds when** $k\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`c62afa` · Fungrim entry ↗](https://fungrim.org/entry/c62afa)
 
@@ -103239,7 +104764,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z)^2=\frac{1}{2}(1-\cos(2z))$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`cf6e35` · Fungrim entry ↗](https://fungrim.org/entry/cf6e35)
 
@@ -103247,7 +104772,7 @@ Used by the Compute Engine for simplification.
 
 $$\sin(z)=-\imaginaryI\sinh(\imaginaryI z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`cfc5c3` · Fungrim entry ↗](https://fungrim.org/entry/cfc5c3)
 
@@ -103255,15 +104780,15 @@ Used by the Compute Engine for simplification.
 
 $$(\cos(z)+\imaginaryI\sin(z))^{n}=\cos(nz)+\imaginaryI\sin(nz)$$
 
-**Holds when** $z\in\C\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`d0505f` · Fungrim entry ↗](https://fungrim.org/entry/d0505f)
 
 ---
 
-$$\sin(\pi z)=(\pi)(\Gamma(z)\Gamma(1-z))^{-1}$$
+$$\sin(\pi z)=\frac{\pi}{\Gamma(z)\Gamma(1-z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`d38a03` · Fungrim entry ↗](https://fungrim.org/entry/d38a03)
 
@@ -103271,23 +104796,23 @@ Used by the Compute Engine for simplification.
 
 $$\sin(a)+\sin(b)=2\sin(\frac{a+b}{2})\cos(\frac{a-b}{2})$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`d59bd9` · Fungrim entry ↗](https://fungrim.org/entry/d59bd9)
 
 ---
 
-$$z\mapsto\sin(z)^{\prime}(z)=z\mapsto\sin(z)^{\prime}(z)$$
+$$(z\mapsto\sin(z))^{(r+4)}(z)=(z\mapsto\sin(z))^{(r)}(z)$$
 
-**Holds when** $z\in\C\land r\in\N$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land r\in\mathbb{N}$.
+Used by the Compute Engine for simplification.
 [`d81355` · Fungrim entry ↗](https://fungrim.org/entry/d81355)
 
 ---
 
 $$\sin(\frac{\pi}{2}-z)=\cos(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`da58f7` · Fungrim entry ↗](https://fungrim.org/entry/da58f7)
 
@@ -103302,15 +104827,23 @@ Used by the Compute Engine for simplification.
 
 $$\sin(a)-\sin(b)=2\cos(\frac{a+b}{2})\sin(\frac{a-b}{2})$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`e69cf6` · Fungrim entry ↗](https://fungrim.org/entry/e69cf6)
 
 ---
 
+$$(z\mapsto(c_1\sin(az)+c_2\cos(az))-b/a^2)^{\doubleprime}(z)+a^2((c_1\sin(az)+c_2\cos(az))-\frac{b}{a^2})+b=0$$
+
+**Holds when** $z\in\mathbb{C}\land a\in\mathbb{C}\setminus\lbrace0\rbrace\land b\in\mathbb{C}\land c_1\in\mathbb{C}\land c_2\in\mathbb{C}$.
+Used by the Compute Engine for simplification.
+[`f1691f` · Fungrim entry ↗](https://fungrim.org/entry/f1691f)
+
+---
+
 $$\sin(z)+\cos(z)=\sqrt{2}\sin(z+\frac{\pi}{4})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`f183d0` · Fungrim entry ↗](https://fungrim.org/entry/f183d0)
 
@@ -103318,15 +104851,15 @@ Used by the Compute Engine for simplification.
 
 $$\sin(a)^2-\cos(b)^2=-\cos(a+b)\cos(a-b)$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`f6d0c6` · Fungrim entry ↗](https://fungrim.org/entry/f6d0c6)
 
 ---
 
-$$z\mapsto\sin(z)^{\prime}(z)=\cos(z)$$
+$$(z\mapsto\sin(z))^{\prime}(z)=\cos(z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`f7ab32` · Fungrim entry ↗](https://fungrim.org/entry/f7ab32)
 
@@ -103334,9 +104867,17 @@ Used by the Compute Engine for simplification.
 
 ## Square roots
 
+$$\sqrt{-z}=-\imaginaryI\sqrt{z}$$
+
+**Holds when** $z\in\lparen-\infty, 0\rbrack\lor z\in\mathbb{C}\land\Im(z)\gt0$.
+Used by the Compute Engine for simplification.
+[`08bd37` · Fungrim entry ↗](https://fungrim.org/entry/08bd37)
+
+---
+
 $$\sqrt{z}^2=z$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`0984ef` · Fungrim entry ↗](https://fungrim.org/entry/0984ef)
 
@@ -103351,13 +104892,13 @@ Used by the Compute Engine for simplification.
 
 $$\sqrt{\frac{a}{b}}=\frac{\sqrt{a}}{\sqrt{b}}$$
 
-**Holds when** $a\in\C\land b\in\lparen0, \infty\rparen$ &nbsp;_or_&nbsp; $a\in\lbrack0, \infty\rparen\land b\in\C\setminus\lparen-\infty, 0\rbrack$ &nbsp;_or_&nbsp; $a\in\C\land b\in\C\setminus\lbrace0\rbrace\land\arg(a)-\arg(b)\in\lparen-\pi, \pi\rbrack$.
+**Holds when** $a\in\mathbb{C}\land b\in\lparen0, \infty\rparen$ &nbsp;_or_&nbsp; $a\in\lbrack0, \infty\rparen\land b\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$ &nbsp;_or_&nbsp; $a\in\mathbb{C}\land b\in\mathbb{C}\setminus\lbrace0\rbrace\land\arg(a)-\arg(b)\in\lparen-\pi, \pi\rbrack$.
 Used by the Compute Engine for simplification.
 [`0d8e03` · Fungrim entry ↗](https://fungrim.org/entry/0d8e03)
 
 ---
 
-$$\sqrt{r\exp(\imaginaryI\theta)}=\sqrt{r}\exp(\frac{\imaginaryI\theta}{2})$$
+$$\sqrt{r\exponentialE^{\imaginaryI\theta}}=\sqrt{r}\exponentialE^{\frac{\imaginaryI\theta}{2}}$$
 
 **Holds when** $r\in\lbrack0, \infty\rparen\land\theta\in\lparen-\pi, \pi\rbrack$.
 Used by the Compute Engine for expansion.
@@ -103367,7 +104908,7 @@ Used by the Compute Engine for expansion.
 
 $$\sqrt{\frac{z}{c-z}}=\sqrt{z}\sqrt{\frac{1}{c-z}}$$
 
-**Holds when** $z\in\R\land c\in\lbrack0, \infty\rparen\land c-z\ne0$.
+**Holds when** $z\in\mathbb{R}\land c\in\lbrack0, \infty\rparen\land c-z\ne0$.
 Used by the Compute Engine for simplification.
 [`185efc` · Fungrim entry ↗](https://fungrim.org/entry/185efc)
 
@@ -103375,15 +104916,15 @@ Used by the Compute Engine for simplification.
 
 $$\arg(\sqrt{z})=\frac{\arg(z)}{2}$$
 
-**Holds when** $z\in\C$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}$.
+Used by the Compute Engine for simplification.
 [`22e0be` · Fungrim entry ↗](https://fungrim.org/entry/22e0be)
 
 ---
 
-$$z\mapsto\sqrt{z}^{\prime}(z)=\frac{1}{2\sqrt{z}}$$
+$$(z\mapsto\sqrt{z})^{\prime}(z)=\frac{1}{2\sqrt{z}}$$
 
-**Holds when** $z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 [`2a11ab` · Fungrim entry ↗](https://fungrim.org/entry/2a11ab)
 
@@ -103396,41 +104937,49 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\sqrt{x^2}=\vert x\vert$$
+$$\sqrt{x^2}=\left|x\right|$$
 
-**Holds when** $x\in\R$.
+**Holds when** $x\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`3cc884` · Fungrim entry ↗](https://fungrim.org/entry/3cc884)
 
 ---
 
-$$z\mapsto\sqrt{z}^{\doubleprime}(z)=-((4z^{1/2}^{3})^{-1})$$
+$$(z\mapsto\sqrt{z})^{\doubleprime}(z)=-\frac{1}{4\sqrt{z}^{3}}$$
 
-**Holds when** $z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 [`3e71f4` · Fungrim entry ↗](https://fungrim.org/entry/3e71f4)
 
 ---
 
-$$\Re(\sqrt{z})=\sqrt{\frac{\vert z\vert+\Re(z)}{2}}$$
+$$\Re(\sqrt{z})=\sqrt{\frac{\left|z\right|+\Re(z)}{2}}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`4ed6a8` · Fungrim entry ↗](https://fungrim.org/entry/4ed6a8)
 
 ---
 
+$$\sqrt{-z}=\imaginaryI\sqrt{z}$$
+
+**Holds when** $z\in\lbrack0, \infty\rparen\lor z\in\mathbb{C}\land\Im(z)\lt0$.
+Used by the Compute Engine for simplification.
+[`57af50` · Fungrim entry ↗](https://fungrim.org/entry/57af50)
+
+---
+
 $$\sqrt{\frac{z}{2}}=\frac{\sqrt{z}}{\sqrt{2}}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`616bcb` · Fungrim entry ↗](https://fungrim.org/entry/616bcb)
 
 ---
 
-$$\sqrt{z}=\exp(\frac{\ln(z)}{2})$$
+$$\sqrt{z}=\exponentialE^{\frac{\ln(z)}{2}}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`627c9c` · Fungrim entry ↗](https://fungrim.org/entry/627c9c)
 
@@ -103438,24 +104987,32 @@ Used by the Compute Engine for simplification.
 
 $$\sqrt{\frac{z}{z-c}}=\frac{\sqrt{-z}}{\sqrt{c-z}}$$
 
-**Holds when** $z\in\C\land c\in\lbrack0, \infty\rparen\land z-c\ne0$.
+**Holds when** $z\in\mathbb{C}\land c\in\lbrack0, \infty\rparen\land z-c\ne0$.
 Used by the Compute Engine for simplification.
 [`6f63dd` · Fungrim entry ↗](https://fungrim.org/entry/6f63dd)
 
 ---
 
-$$z\mapsto\sqrt{z}^{\prime}(z)=(-1)^{r}\mathrm{RisingFactorial}(-(\frac{1}{2}), r)z^{r-\frac{1}{2}}$$
+$$\sqrt{ab}=\sqrt{a}\sqrt{b}$$
 
-**Holds when** $z\in\C\setminus\lparen-\infty, 0\rbrack\land r\in\N$.
+**Holds when** $a\in\mathbb{C}\land b\in\lbrack0, \infty\rparen\lor b\in\mathbb{C}\land a\in\lbrack0, \infty\rparen$ &nbsp;_or_&nbsp; $a\in\mathbb{C}\land b\in\mathbb{C}\land\arg(a)+\arg(b)\in\lparen-\pi, \pi\rbrack$.
+Used by the Compute Engine for simplification.
+[`73b76c` · Fungrim entry ↗](https://fungrim.org/entry/73b76c)
+
+---
+
+$$(z\mapsto\sqrt{z})^{(r)}(z)=(-1)^{r}\operatorname{RisingFactorial}(-\frac{1}{2}, r)z^{r-\frac{1}{2}}$$
+
+**Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land r\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`83abff` · Fungrim entry ↗](https://fungrim.org/entry/83abff)
 
 ---
 
-$$\mathrm{sgn}(\sqrt{z})=\sqrt{\mathrm{sgn}(z)}$$
+$$\operatorname{sgn}(\sqrt{z})=\sqrt{\operatorname{sgn}(z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`8c1ee5` · Fungrim entry ↗](https://fungrim.org/entry/8c1ee5)
 
@@ -103463,7 +105020,7 @@ Used by the Compute Engine for expansion.
 
 $$\sqrt{z-cz^2}=\sqrt{z}\sqrt{1-cz}$$
 
-**Holds when** $z\in\C\land c\in\lbrack0, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land c\in\lbrack0, \infty\rparen$.
 Used by the Compute Engine for simplification.
 [`99c0b3` · Fungrim entry ↗](https://fungrim.org/entry/99c0b3)
 
@@ -103476,9 +105033,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\vert\sqrt{z}\vert=\sqrt{\vert z\vert}$$
+$$\left|\sqrt{z}\right|=\sqrt{\left|z\right|}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`ac54c7` · Fungrim entry ↗](https://fungrim.org/entry/ac54c7)
 
@@ -103486,7 +105043,7 @@ Used by the Compute Engine for expansion.
 
 $$\sqrt{\overline{z}}=\overline{\sqrt{z}}$$
 
-**Holds when** $z\in\C\setminus\lparen-\infty, 0\rparen$.
+**Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rparen$.
 Used by the Compute Engine for expansion.
 [`c58f46` · Fungrim entry ↗](https://fungrim.org/entry/c58f46)
 
@@ -103494,7 +105051,7 @@ Used by the Compute Engine for expansion.
 
 $$\sqrt{\frac{1}{z}}=\frac{1}{\sqrt{z}}$$
 
-**Holds when** $z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for expansion.
 [`d0a331` · Fungrim entry ↗](https://fungrim.org/entry/d0a331)
 
@@ -103502,7 +105059,7 @@ Used by the Compute Engine for expansion.
 
 $$\sqrt{\frac{z}{z+c}}=\frac{\sqrt{z}}{\sqrt{z+c}}$$
 
-**Holds when** $z\in\C\land c\in\lbrack0, \infty\rparen\land z+c\ne0$.
+**Holds when** $z\in\mathbb{C}\land c\in\lbrack0, \infty\rparen\land z+c\ne0$.
 Used by the Compute Engine for simplification.
 [`d40229` · Fungrim entry ↗](https://fungrim.org/entry/d40229)
 
@@ -103510,21 +105067,21 @@ Used by the Compute Engine for simplification.
 
 $$\sqrt{z^2}=z$$
 
-**Holds when** $z\in\C\land\arg(z)\in\lparen\frac{-\pi}{2}, \frac{\pi}{2}\rbrack$.
+**Holds when** $z\in\mathbb{C}\land\arg(z)\in\lparen-\frac{\pi}{2}, \frac{\pi}{2}\rbrack$.
 Used by the Compute Engine for simplification.
 [`d8791e` · Fungrim entry ↗](https://fungrim.org/entry/d8791e)
 
 ---
 
-$$\Im(\sqrt{z})=\mathrm{sgn}(\Im(z))\sqrt{\frac{\vert z\vert-\Re(z)}{2}}$$
+$$\Im(\sqrt{z})=\operatorname{sgn}(\Im(z))\sqrt{\frac{\left|z\right|-\Re(z)}{2}}$$
 
-**Holds when** $z\in\C\setminus\lparen-\infty, 0\rparen$.
+**Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rparen$.
 Used by the Compute Engine for simplification.
 [`e722ca` · Fungrim entry ↗](https://fungrim.org/entry/e722ca)
 
 ---
 
-$$\sqrt{\exp(\imaginaryI\theta)\infty}=\exp(\frac{\imaginaryI\theta}{2})\infty$$
+$$\sqrt{\exponentialE^{\imaginaryI\theta}\infty}=\exponentialE^{\frac{\imaginaryI\theta}{2}}\infty$$
 
 **Holds when** $\theta\in\lparen-\pi, \pi\rbrack$.
 Used by the Compute Engine for simplification.
@@ -103540,54 +105097,54 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-elliptic-integrals/
 
 # Elliptic integrals
 
-Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **304 identities** for elliptic integrals.
+Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **322 identities** for elliptic integrals.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
 
-- [Arithmetic-geometric mean](#arithmetic-geometric-mean) (28)
-- [Carlson symmetric elliptic integrals](#carlson-symmetric-elliptic-integrals) (183)
-- [Legendre elliptic integrals](#legendre-elliptic-integrals) (80)
+- [Arithmetic-geometric mean](#arithmetic-geometric-mean) (32)
+- [Carlson symmetric elliptic integrals](#carlson-symmetric-elliptic-integrals) (195)
+- [Legendre elliptic integrals](#legendre-elliptic-integrals) (82)
 - [Weierstrass elliptic functions](#weierstrass-elliptic-functions) (13)
 
 ## Arithmetic-geometric mean
 
-$$\mathrm{AGM}(0, b)=0$$
+$$\operatorname{AGM}(0, b)=0$$
 
-**Holds when** $b\in\C$.
+**Holds when** $b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`08329d` · Fungrim entry ↗](https://fungrim.org/entry/08329d)
 
 ---
 
-$$\mathrm{AGM}(1, \sqrt{2})=\frac{2\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{AGM}(1, \sqrt{2})=\frac{2\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 Used by the Compute Engine for simplification.
 [`0d9352` · Fungrim entry ↗](https://fungrim.org/entry/0d9352)
 
 ---
 
-$$a\mapsto\mathrm{AGM}(a, b)^{\prime}(a)=\frac{\mathrm{AGM}(a, b)(\pi a-2\mathrm{AGM}(a, b)\mathrm{EllipticE}((a-b)/(a+b)^2))}{\pi a(a-b)}$$
+$$(a\mapsto\operatorname{AGM}(a, b))^{\prime}(a)=\frac{\operatorname{AGM}(a, b)}{\pi a\times(a-b)}(\pi a-2\operatorname{AGM}(a, b)\operatorname{EllipticE}(((a-b)/(a+b))^2))$$
 
-**Holds when** $a\in\C\land b\in\C\land b\ne0\land a\ne b\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land b\ne0\land a\ne b\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 **Reference:** [functions.wolfram.com](http://functions.wolfram.com/09.54.20.0001.01)
 [`20828c` · Fungrim entry ↗](https://fungrim.org/entry/20828c)
 
 ---
 
-$$\mathrm{AGM}(z)=\mathrm{AGM}(1, z)=\mathrm{AGM}(z, 1)$$
+$$\operatorname{AGM}(z)=\operatorname{AGM}(1, z)=\operatorname{AGM}(z, 1)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`21f412` · Fungrim entry ↗](https://fungrim.org/entry/21f412)
 
 ---
 
-$$\ln(\frac{1}{q})=(\pi)(\mathrm{AGM}(\mathrm{JacobiThetaQ}(2, 0, q)^2, \mathrm{JacobiThetaQ}(3, 0, q)^2))^{-1}$$
+$$\ln(\frac{1}{q})=\frac{\pi}{\operatorname{AGM}(\operatorname{JacobiThetaQ}(2, 0, q)^2, \operatorname{JacobiThetaQ}(3, 0, q)^2)}$$
 
 **Holds when** $q\in\lparen0, 1\rparen$.
 Used by the Compute Engine for simplification.
@@ -103595,181 +105152,213 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{AGM}(1, 3+2\sqrt{2})=\frac{2(2+\sqrt{2})\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{AGM}(1, 3+2\sqrt{2})=\frac{2(2+\sqrt{2})\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 Used by the Compute Engine for simplification.
 [`361801` · Fungrim entry ↗](https://fungrim.org/entry/361801)
 
 ---
 
-$$\mathrm{AGM}(a, -a)=0$$
+$$\operatorname{AGM}(a, -a)=0$$
 
-**Holds when** $a\in\C$.
+**Holds when** $a\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`3e1398` · Fungrim entry ↗](https://fungrim.org/entry/3e1398)
 
 ---
 
-$$x\mapsto\mathrm{AGM}(1, x)^{\prime}(1)=\frac{(-1)^{n}n!\mathrm{SloaneA}(60\,691, n)}{8^{n}}$$
+$$(x\mapsto\operatorname{AGM}(1, x))^{(n)}(1)=\frac{(-1)^{n}n!}{8^{n}}\operatorname{SloaneA}(\text{060691}, n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for expansion.
 [`447541` · Fungrim entry ↗](https://fungrim.org/entry/447541)
 
 ---
 
-$$\mathrm{AGM}(1, b)=\frac{1}{2}((b+1)\mathrm{AGM}(1, \frac{2b^{1/2}}{b+1}))$$
+$$\operatorname{AGM}(1, b)=\frac{b+1}{2}\operatorname{AGM}(1, \frac{2\sqrt{b}}{b+1})$$
 
-**Holds when** $b\in\C$.
+**Holds when** $b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`46c021` · Fungrim entry ↗](https://fungrim.org/entry/46c021)
 
 ---
 
-$$\mathrm{AGM}(1, -\imaginaryI)=\frac{\sqrt{2}(1-\imaginaryI)\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{AGM}(1, -\imaginaryI)=\frac{\sqrt{2}(1-\imaginaryI)\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 Used by the Compute Engine for simplification.
 [`5174ea` · Fungrim entry ↗](https://fungrim.org/entry/5174ea)
 
 ---
 
-$$\mathrm{AGM}(a, b)=\mathrm{AGM}(b, a)$$
+$$\operatorname{AGM}(a, b)=\operatorname{AGM}(b, a)$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`59fab1` · Fungrim entry ↗](https://fungrim.org/entry/59fab1)
 
 ---
 
-$$\mathrm{AGM}(1, \imaginaryI)=\frac{\sqrt{2}(1+\imaginaryI)\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{AGM}(1, \imaginaryI)=\frac{\sqrt{2}(1+\imaginaryI)\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 Used by the Compute Engine for simplification.
 [`69d0a3` · Fungrim entry ↗](https://fungrim.org/entry/69d0a3)
 
 ---
 
-$$\mathrm{AGM}(a, b)=\frac{\pi(a+b)}{4\mathrm{EllipticK}((a-b)/(a+b)^2)}$$
+$$\operatorname{AGM}(-a, -b)=-\operatorname{AGM}(a, b)$$
 
-**Holds when** $a\in\C\land b\in\C\land b\ne0\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land(a=0\lor\frac{b}{a}\notin\lparen-\infty, 0\rbrack)$.
+Used by the Compute Engine for simplification.
+[`7189d6` · Fungrim entry ↗](https://fungrim.org/entry/7189d6)
+
+---
+
+$$\operatorname{AGM}(a, b)=\frac{\pi}{4}\frac{a+b}{\operatorname{EllipticK}(((a-b)/(a+b))^2)}$$
+
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land b\ne0\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 [`71a0ff` · Fungrim entry ↗](https://fungrim.org/entry/71a0ff)
 
 ---
 
-$$\mathrm{AGM}(1, \sqrt{2})=(\mathrm{JacobiTheta}(4, 0, \imaginaryI)^2)^{-1}$$
+$$\operatorname{AGM}(1, \sqrt{2})=\frac{1}{\operatorname{JacobiTheta}(4, 0, \imaginaryI)^2}$$
 
 Used by the Compute Engine for simplification.
 [`7b362f` · Fungrim entry ↗](https://fungrim.org/entry/7b362f)
 
 ---
 
-$$\mathrm{AGMSequence}(0, a, b)=(a,b)$$
+$$\operatorname{AGMSequence}(0, a, b)=(a,b)$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 **Symbols:** **AGMSequence** — Convergents in AGM iteration.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`84b888` · Fungrim entry ↗](https://fungrim.org/entry/84b888)
 
 ---
 
-$$\mathrm{AGM}(1, b)=b\mathrm{AGM}(1, \frac{1}{b})$$
+$$\operatorname{AGM}(1, b)=b\operatorname{AGM}(1, \frac{1}{b})$$
 
-**Holds when** $b\in\C\land b\notin\lparen-\infty, 0\rbrack$.
+**Holds when** $b\in\mathbb{C}\land b\notin\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 [`8e80c6` · Fungrim entry ↗](https://fungrim.org/entry/8e80c6)
 
 ---
 
-$$\mathrm{AGM}(a, 0)=0$$
+$$\operatorname{AGM}(a, 0)=0$$
 
-**Holds when** $a\in\C$.
+**Holds when** $a\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`8f176c` · Fungrim entry ↗](https://fungrim.org/entry/8f176c)
 
 ---
 
-$$\mathrm{AGM}(1+b, 1-b)=\mathrm{AGM}(1, \sqrt{1-b^2})$$
+$$\operatorname{AGM}(1+b, 1-b)=\operatorname{AGM}(1, \sqrt{1-b^2})$$
 
-**Holds when** $b\in\C$.
+**Holds when** $b\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`9d84d8` · Fungrim entry ↗](https://fungrim.org/entry/9d84d8)
 
 ---
 
-$$2a(b^2-a^2)a\mapsto\mathrm{AGM}(a, b)^{\prime}(a)^2-a\mathrm{AGM}(a, b)^2+((3a^2-b^2)a\mapsto\mathrm{AGM}(a, b)^{\prime}(a)+a\times(a^2-b^2)a\mapsto\mathrm{AGM}(a, b)^{\doubleprime}(a))\mathrm{AGM}(a, b)=0$$
+$$2a\times(b^2-a^2)(a\mapsto\operatorname{AGM}(a, b))^{\prime}(a)^2-a\operatorname{AGM}(a, b)^2+((3a^2-b^2)(a\mapsto\operatorname{AGM}(a, b))^{\prime}(a)+a\times(a^2-b^2)(a\mapsto\operatorname{AGM}(a, b))^{\doubleprime}(a))\operatorname{AGM}(a, b)=0$$
 
-**Holds when** $a\in\C\land b\in\C\land b\ne0\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land b\ne0\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 **Reference:** [functions.wolfram.com](http://functions.wolfram.com/09.54.13.0001.01)
 [`a4cc5a` · Fungrim entry ↗](https://fungrim.org/entry/a4cc5a)
 
 ---
 
-$$\mathrm{AGM}(a, a)=a$$
+$$\operatorname{AGM}(a, a)=a$$
 
-**Holds when** $a\in\C$.
+**Holds when** $a\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`b41bdd` · Fungrim entry ↗](https://fungrim.org/entry/b41bdd)
 
 ---
 
-$$\mathrm{AGM}(a, b)=a\mathrm{AGM}(1, \frac{b}{a})$$
+$$\operatorname{AGM}(\overline{a}, \overline{b})=\overline{\operatorname{AGM}(a, b)}$$
 
-**Holds when** $a\in\C\land b\in\C\land a\ne0\land\frac{b}{a}\notin\lparen-\infty, 0\rbrack$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land(a=0\lor\frac{b}{a}\notin\lparen-\infty, 0\rbrack)$.
+Used by the Compute Engine for simplification.
+[`c0dea0` · Fungrim entry ↗](https://fungrim.org/entry/c0dea0)
+
+---
+
+$$\operatorname{AGM}(a, b)=\operatorname{AGM}(\frac{a+b}{2}, \sqrt{ab})$$
+
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land(a=0\lor b=0\lor\Re(a)\gt0\land\Re(b)\gt0\lor\left|\arg(a)\right|+\left|\arg(b)\right|\lt\pi)$.
+Used by the Compute Engine for simplification.
+[`c7f885` · Fungrim entry ↗](https://fungrim.org/entry/c7f885)
+
+---
+
+$$\operatorname{AGM}(a, b)=a\operatorname{AGM}(1, \frac{b}{a})$$
+
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land a\ne0\land\frac{b}{a}\notin\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 [`ce2395` · Fungrim entry ↗](https://fungrim.org/entry/ce2395)
 
 ---
 
-$$\mathrm{AGM}(a, b)=\frac{a+b}{2\mathrm{Hypergeometric2F1}(\frac{1}{2}, \frac{1}{2}, 1, (a-b)/(a+b)^2)}$$
+$$\operatorname{AGM}(ca, cb)=c\operatorname{AGM}(a, b)$$
 
-**Holds when** $a\in\C\land b\in\C\land b\ne0\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land c\in\mathbb{C}\land(a=0\lor b=0\lor c=0\lor\frac{b}{a}\notin\lparen-\infty, 0\rbrack)$.
+Used by the Compute Engine for simplification.
+[`d60119` · Fungrim entry ↗](https://fungrim.org/entry/d60119)
+
+---
+
+$$\operatorname{AGM}(a, b)=\frac{a+b}{2\operatorname{Hypergeometric2F1}(\frac{1}{2}, \frac{1}{2}, 1, ((a-b)/(a+b))^2)}$$
+
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land b\ne0\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 [`d6d836` · Fungrim entry ↗](https://fungrim.org/entry/d6d836)
 
 ---
 
-$$\mathrm{EllipticK}(m)=(\pi)(2\mathrm{AGM}(1, \sqrt{1-m}))^{-1}$$
+$$\operatorname{EllipticK}(m)=\frac{\pi}{2\operatorname{AGM}(1, \sqrt{1-m})}$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`e15f43` · Fungrim entry ↗](https://fungrim.org/entry/e15f43)
 
 ---
 
-$$\mathrm{AGM}(1, \frac{\sqrt{2}}{2})=\frac{2\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{AGM}(1, \frac{\sqrt{2}}{2})=\frac{2\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 Used by the Compute Engine for simplification.
 [`e3896e` · Fungrim entry ↗](https://fungrim.org/entry/e3896e)
 
 ---
 
-$$\mathrm{AGM}(a, b)=b\mathrm{AGM}(1, \frac{a}{b})$$
+$$\operatorname{AGM}(a, b)=b\operatorname{AGM}(1, \frac{a}{b})$$
 
-**Holds when** $a\in\C\land b\in\C\land b\ne0\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}\land b\ne0\land\frac{a}{b}\notin\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 [`ea1d58` · Fungrim entry ↗](https://fungrim.org/entry/ea1d58)
 
 ---
 
-$$\mathrm{AGM}(1, 1)=1$$
+$$\operatorname{AGM}(1, 1)=1$$
 
 Used by the Compute Engine for simplification.
 [`eb0661` · Fungrim entry ↗](https://fungrim.org/entry/eb0661)
 
 ---
 
-$$\mathrm{AGM}(1, 3-2\sqrt{2})=\frac{2(2-\sqrt{2})\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{AGM}(1, 3-2\sqrt{2})=\frac{2(2-\sqrt{2})\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 Used by the Compute Engine for simplification.
 [`f9190b` · Fungrim entry ↗](https://fungrim.org/entry/f9190b)
 
 ---
 
-$$\mathrm{AGM}(a, b)=\mathrm{AGM}(\frac{a+b}{2}, \begin{cases}1&(ab)^{1/2}=0\lor\Re((a+b)/2/(ab)^{1/2})\ge0\\-1&\top\end{cases}\sqrt{ab})$$
+$$\operatorname{AGM}(a, b)=\operatorname{AGM}(\frac{a+b}{2}, \begin{cases}1&(ab)^{1/2}=0\lor\Re(((a+b)/2)/(ab)^{1/2})\ge0\\-1&\top\end{cases}\sqrt{ab})$$
 
-**Holds when** $a\in\C\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`fa6ff7` · Fungrim entry ↗](https://fungrim.org/entry/fa6ff7)
 
@@ -103777,16 +105366,16 @@ Used by the Compute Engine for simplification.
 
 ## Carlson symmetric elliptic integrals
 
-$$\mathrm{CarlsonRD}(0, y, z)=\frac{1}{4}(3\pi\mathrm{CarlsonHypergeometricR}(-(3/2), \bigl\lbrack1/2, 3/2\bigr\rbrack, \bigl\lbrack y, z\bigr\rbrack))$$
+$$\operatorname{CarlsonRD}(0, y, z)=\frac{3\pi}{4}\operatorname{CarlsonHypergeometricR}(-\frac{3}{2}, \bigl\lbrack\frac{1}{2}, \frac{3}{2}\bigr\rbrack, \bigl\lbrack y, z\bigr\rbrack)$$
 
-**Holds when** $y\in\C\setminus\lparen-\infty, 0\rbrack\land z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $y\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`00c331` · Fungrim entry ↗](https://fungrim.org/entry/00c331)
 
 ---
 
-$$\mathrm{CarlsonRC}(x, -y)=\frac{\mathrm{artanh}(x/(x+y)^{1/2})-\frac{\pi\imaginaryI}{2}}{\sqrt{x+y}}$$
+$$\operatorname{CarlsonRC}(x, -y)=\frac{\mathrm{artanh}(\sqrt{x/(x+y)})-\frac{\pi\imaginaryI}{2}}{\sqrt{x+y}}$$
 
 **Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -103795,7 +105384,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 1, 2)=\frac{3\sqrt{2}\Gamma(1/4)^2}{16\sqrt{\pi}}-\frac{3\sqrt{2}\pi^{1/2}^{3}}{2\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRD}(0, 1, 2)=\frac{3\sqrt{2}\Gamma(1/4)^2}{16\sqrt{\pi}}-\frac{3\sqrt{2}\sqrt{\pi}^{3}}{2\Gamma(1/4)^2}$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -103803,7 +105392,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(-x, -y, -z)=\imaginaryI\mathrm{CarlsonRG}(x, y, z)$$
+$$\operatorname{CarlsonRG}(-x, -y, -z)=\imaginaryI\operatorname{CarlsonRG}(x, y, z)$$
 
 **Holds when** $x\in\lbrack0, \infty\rparen\land y\in\lbrack0, \infty\rparen\land z\in\lbrack0, \infty\rparen$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
@@ -103812,25 +105401,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(x, 2x)=\frac{\pi}{4\sqrt{x}}$$
+$$\operatorname{CarlsonRC}(x, 2x)=\frac{\pi}{4\sqrt{x}}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`09a494` · Fungrim entry ↗](https://fungrim.org/entry/09a494)
 
 ---
 
-$$\mathrm{CarlsonRJ}(x, w, w, w)=\begin{cases}\frac{3(\mathrm{CarlsonRC}(x, w)-x^{1/2}/w)}{2(w-x)}&x\ne w\\x^{-(3/2)}&x=w\end{cases}$$
+$$\operatorname{CarlsonRJ}(x, w, w, w)=\begin{cases}\frac{3}{2(w-x)}(\operatorname{CarlsonRC}(x, w)-\frac{\sqrt{x}}{w})&x\ne w\\x^{-3/2}&x=w\end{cases}$$
 
-**Holds when** $x\in\C\land w\in\C$.
+**Holds when** $x\in\mathbb{C}\land w\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`0aa9ac` · Fungrim entry ↗](https://fungrim.org/entry/0aa9ac)
 
 ---
 
-$$\mathrm{CarlsonRF}(1, 2, 2)=\frac{\pi}{4}$$
+$$\operatorname{CarlsonRF}(1, 2, 2)=\frac{\pi}{4}$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -103838,34 +105427,43 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, x, 2x)=\frac{\Gamma(1/4)^2}{\sqrt{x}\times4\sqrt{2\pi}}$$
+$$\operatorname{CarlsonRC}(x, y)=\begin{cases}\frac{\mathrm{artanh}((1-y/x)^{1/2})}{\sqrt{x-y}}&x\ne y\\\frac{1}{\sqrt{x}}&x=y\end{cases}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land(x\in\lparen0, \infty\rparen\lor y\in\lparen0, \infty\rparen\land x\notin\lparen-\infty, 0\rparen)$.
+**Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
+Used by the Compute Engine for simplification.
+[`0cf60d` · Fungrim entry ↗](https://fungrim.org/entry/0cf60d)
+
+---
+
+$$\operatorname{CarlsonRF}(0, x, 2x)=\frac{\Gamma(1/4)^2}{\sqrt{x}\times4\sqrt{2\pi}}$$
+
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`0ed5e2` · Fungrim entry ↗](https://fungrim.org/entry/0ed5e2)
 
 ---
 
-$$\mathrm{CarlsonRG}(x, x, y)=\frac{1}{2}(\begin{cases}x\mathrm{CarlsonRC}(y, x)+\sqrt{y}&x\ne0\\\sqrt{y}&x=0\end{cases})$$
+$$\operatorname{CarlsonRG}(x, x, y)=\frac{1}{2}\begin{cases}x\operatorname{CarlsonRC}(y, x)+\sqrt{y}&x\ne0\\\sqrt{y}&x=0\end{cases}$$
 
-**Holds when** $x\in\C\land y\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`120284` · Fungrim entry ↗](https://fungrim.org/entry/120284)
 
 ---
 
-$$\mathrm{WeierstrassP}(\mathrm{CarlsonRF}(z-\mathrm{EllipticRootE}(1, \tau), z-\mathrm{EllipticRootE}(2, \tau), z-\mathrm{EllipticRootE}(3, \tau)), \tau)=z$$
+$$\operatorname{WeierstrassP}(\operatorname{CarlsonRF}(z-\operatorname{EllipticRootE}(1, \tau), z-\operatorname{EllipticRootE}(2, \tau), z-\operatorname{EllipticRootE}(3, \tau)), \tau)=z$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind; **WeierstrassP** — Weierstrass elliptic function.
 Used by the Compute Engine for simplification.
 [`124339` · Fungrim entry ↗](https://fungrim.org/entry/124339)
 
 ---
 
-$$\mathrm{CarlsonRD}(-x, -y, z)=-\overline{\imaginaryI\mathrm{CarlsonRD}(x, y, -z)}$$
+$$\operatorname{CarlsonRD}(-x, -y, z)=-\overline{\imaginaryI\operatorname{CarlsonRD}(x, y, -z)}$$
 
 **Holds when** $x\in\lparen0, \infty\rbrack\land y\in\lparen0, \infty\rbrack\land z\in\lparen0, \infty\rbrack$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
@@ -103874,16 +105472,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 0, x)=\begin{cases}\infty&x\ne0\\\tilde\infty&x=0\end{cases}$$
+$$\operatorname{CarlsonRF}(0, 0, x)=\begin{cases}\infty&x\ne0\\\tilde\infty&x=0\end{cases}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`13a092` · Fungrim entry ↗](https://fungrim.org/entry/13a092)
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 0, -1)=\imaginaryI\infty$$
+$$\operatorname{CarlsonRD}(0, 0, -1)=\imaginaryI\infty$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -103891,25 +105489,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(1, 1+y)=\mathrm{Hypergeometric2F1}(1, \frac{1}{2}, \frac{3}{2}, -y)$$
+$$\operatorname{CarlsonRC}(1, 1+y)=\operatorname{Hypergeometric2F1}(1, \frac{1}{2}, \frac{3}{2}, -y)$$
 
-**Holds when** $y\in\C$.
+**Holds when** $y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for expansion.
 [`157ebb` · Fungrim entry ↗](https://fungrim.org/entry/157ebb)
 
 ---
 
-$$\mathrm{CarlsonRD}(\mathrm{lamda}x, \mathrm{lamda}y, \mathrm{lamda}z)=\frac{\mathrm{CarlsonRD}(x, y, z)}{\sqrt{\mathrm{lamda}}^{3}}$$
+$$\operatorname{CarlsonRD}(\mathrm{lamda}x, \mathrm{lamda}y, \mathrm{lamda}z)=\frac{\operatorname{CarlsonRD}(x, y, z)}{\sqrt{\mathrm{lamda}}^{3}}$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`197a91` · Fungrim entry ↗](https://fungrim.org/entry/197a91)
 
 ---
 
-$$\mathrm{CarlsonRC}(1, 0)=\infty$$
+$$\operatorname{CarlsonRC}(1, 0)=\infty$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -103917,7 +105515,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 0, 1, -1)=-\infty$$
+$$\operatorname{CarlsonRJ}(0, 0, 1, -1)=-\infty$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -103925,7 +105523,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(1, 1, 1)=1$$
+$$\operatorname{CarlsonRD}(1, 1, 1)=1$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -103933,16 +105531,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(x, y, z)=\mathrm{CarlsonRD}(y, x, z)$$
+$$\operatorname{CarlsonRD}(x, y, z)=\operatorname{CarlsonRD}(y, x, z)$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for expansion.
 [`1e8061` · Fungrim entry ↗](https://fungrim.org/entry/1e8061)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, \imaginaryI, -\imaginaryI, 1)=\frac{3\Gamma(1/4)^2}{8\sqrt{\pi}}$$
+$$\operatorname{CarlsonRJ}(0, \imaginaryI, -\imaginaryI, 1)=\frac{3\Gamma(1/4)^2}{8\sqrt{\pi}}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -103950,16 +105548,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(x, x, x, w)=\begin{cases}\frac{3(\mathrm{CarlsonRC}(x, w)-1/x^{1/2})}{x-w}&x\ne w\\w^{-(3/2)}&x=w\end{cases}$$
+$$\operatorname{CarlsonRJ}(x, x, x, w)=\begin{cases}\frac{3}{x-w}(\operatorname{CarlsonRC}(x, w)-\frac{1}{\sqrt{x}})&x\ne w\\w^{-3/2}&x=w\end{cases}$$
 
-**Holds when** $x\in\C\land w\in\C$.
+**Holds when** $x\in\mathbb{C}\land w\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`1faf7a` · Fungrim entry ↗](https://fungrim.org/entry/1faf7a)
 
 ---
 
-$$\mathrm{CarlsonRF}(-x, -y, z)=\overline{\imaginaryI\mathrm{CarlsonRF}(x, y, -z)}$$
+$$\operatorname{CarlsonRF}(-x, -y, z)=\overline{\imaginaryI\operatorname{CarlsonRF}(x, y, -z)}$$
 
 **Holds when** $x\in\lbrack0, \infty\rparen\land y\in\lbrack0, \infty\rparen\land z\in\lbrack0, \infty\rparen$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
@@ -103968,16 +105566,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(x, y, z)=2\mathrm{CarlsonRF}(x+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, y+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z})$$
+$$\operatorname{CarlsonRF}(x, y, z)=2\operatorname{CarlsonRF}(x+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, y+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z})$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`2499cd` · Fungrim entry ↗](https://fungrim.org/entry/2499cd)
 
 ---
 
-$$\mathrm{CarlsonRG}(1, 1, 1)=1$$
+$$\operatorname{CarlsonRG}(1, 1, 1)=1$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -103985,7 +105583,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(1, -1)=\frac{1}{2}(\sqrt{2}\ln(1+2^{1/2}))-\frac{1}{4}(\pi\sqrt{2}\imaginaryI)$$
+$$\operatorname{CarlsonRC}(1, -1)=\frac{1}{2}\sqrt{2}\ln(1+\sqrt{2})-\frac{\pi\sqrt{2}}{4}\imaginaryI$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -103993,16 +105591,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, x, -(cx))=\begin{cases}\mathrm{EllipticK}(1+c)&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\\mathrm{EllipticK}(1+c)+2\imaginaryI\mathrm{EllipticK}(-c)&\top\end{cases}/\sqrt{x}$$
+$$\operatorname{CarlsonRF}(0, x, -(cx))=\begin{cases}\operatorname{EllipticK}(1+c)&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\\operatorname{EllipticK}(1+c)+2\imaginaryI\operatorname{EllipticK}(-c)&\top\end{cases}/\sqrt{x}$$
 
-**Holds when** $x\in\C\land c\in\lbrack0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land c\in\lbrack0, \infty\rparen$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`271b73` · Fungrim entry ↗](https://fungrim.org/entry/271b73)
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 1, 2)=\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}$$
+$$\operatorname{CarlsonRF}(0, 1, 2)=\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104010,7 +105608,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{artanh}(\frac{x}{y})=x\mathrm{CarlsonRC}(y^2, y^2-x^2)$$
+$$\mathrm{artanh}(\frac{x}{y})=x\operatorname{CarlsonRC}(y^2, y^2-x^2)$$
 
 **Holds when** $y\in\lparen0, \infty\rparen\land x\in\lparen-y, y\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -104019,7 +105617,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, -1, 1)=\frac{3\Gamma(1/4)^2(1-\imaginaryI)}{8\sqrt{2\pi}}-\frac{3\sqrt{2}\pi^{1/2}^{3}(1+\imaginaryI)}{2\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRD}(0, -1, 1)=\frac{3\Gamma(1/4)^2}{8\sqrt{2\pi}}(1-\imaginaryI)-\frac{3\sqrt{2}\sqrt{\pi}^{3}}{2\Gamma(1/4)^2}(1+\imaginaryI)$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104027,7 +105625,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, -1, -1, -1)=-(\frac{3}{4})-\frac{1}{8}(3\sqrt{2}\ln(1+2^{1/2}))+\frac{1}{16}(3\sqrt{2}\pi\imaginaryI)$$
+$$\operatorname{CarlsonRJ}(1, -1, -1, -1)=-\frac{3}{4}-\frac{1}{8}\times3\sqrt{2}\ln(1+\sqrt{2})+\frac{1}{16}\times3\sqrt{2}\pi\imaginaryI$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104035,7 +105633,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(1, -1, -1)=-(\frac{3}{4})-\frac{1}{8}(3\sqrt{2}\ln(1+2^{1/2}))+\frac{1}{16}(3\sqrt{2}\pi\imaginaryI)$$
+$$\operatorname{CarlsonRD}(1, -1, -1)=-\frac{3}{4}-\frac{1}{8}\times3\sqrt{2}\ln(1+\sqrt{2})+\frac{1}{16}\times3\sqrt{2}\pi\imaginaryI$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104043,16 +105641,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(x, y, z)=2\mathrm{CarlsonRD}(x+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, y+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z})+(3)(\sqrt{z}(z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}))^{-1}$$
+$$\operatorname{CarlsonRD}(x, y, z)=2\operatorname{CarlsonRD}(x+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, y+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z})+\frac{3}{\sqrt{z}(z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z})}$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C\land z\ne0$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land z\ne0$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`31a3ba` · Fungrim entry ↗](https://fungrim.org/entry/31a3ba)
 
 ---
 
-$$\arccos(\frac{x}{y})=\sqrt{y^2-x^2}\mathrm{CarlsonRC}(x^2, y^2)$$
+$$\arccos(\frac{x}{y})=\sqrt{y^2-x^2}\operatorname{CarlsonRC}(x^2, y^2)$$
 
 **Holds when** $y\in\lparen0, \infty\rparen\land x\in\lbrack0, y\rbrack$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -104061,7 +105659,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 0, -1, -1)=\imaginaryI\infty$$
+$$\operatorname{CarlsonRJ}(0, 0, -1, -1)=\imaginaryI\infty$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104069,7 +105667,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(0, -1)=-(\frac{\pi\imaginaryI}{2})$$
+$$\operatorname{CarlsonRC}(0, -1)=-\frac{\pi\imaginaryI}{2}$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104077,25 +105675,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, y, z)=\frac{1}{4}(3\pi\mathrm{CarlsonHypergeometricR}(-(3/2), \bigl\lbrack1/2, 1/2, 1/2, 1/2\bigr\rbrack, \bigl\lbrack y, z, z, z\bigr\rbrack))$$
+$$\operatorname{CarlsonRD}(0, y, z)=\frac{3\pi}{4}\operatorname{CarlsonHypergeometricR}(-\frac{3}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack y, z, z, z\bigr\rbrack)$$
 
-**Holds when** $y\in\C\setminus\lparen-\infty, 0\rbrack\land z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $y\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`37ffb7` · Fungrim entry ↗](https://fungrim.org/entry/37ffb7)
 
 ---
 
-$$\mathrm{CarlsonRF}(x+\mathrm{lamda}, y+\mathrm{lamda}, \mathrm{lamda})+\mathrm{CarlsonRF}(x+\frac{xy}{\mathrm{lamda}}, y+\frac{xy}{\mathrm{lamda}}, \frac{xy}{\mathrm{lamda}})=\mathrm{CarlsonRF}(x, y, 0)$$
+$$\operatorname{CarlsonRF}(x+\mathrm{lamda}, y+\mathrm{lamda}, \mathrm{lamda})+\operatorname{CarlsonRF}(x+\frac{xy}{\mathrm{lamda}}, y+\frac{xy}{\mathrm{lamda}}, \frac{xy}{\mathrm{lamda}})=\operatorname{CarlsonRF}(x, y, 0)$$
 
-**Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen\land\mathrm{lamda}\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen\land\mathrm{lamda}\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`38fa65` · Fungrim entry ↗](https://fungrim.org/entry/38fa65)
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 2, 2, 2)=\frac{3\pi}{8}-\frac{3}{4}$$
+$$\operatorname{CarlsonRJ}(1, 2, 2, 2)=\frac{3\pi}{8}-\frac{3}{4}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104103,7 +105701,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\ln(\frac{x}{y})=(x-y)\mathrm{CarlsonRC}(\frac{(x+y)^2}{4}, xy)$$
+$$\ln(\frac{x}{y})=(x-y)\operatorname{CarlsonRC}(\frac{(x+y)^2}{4}, xy)$$
 
 **Holds when** $y\in\lparen0, \infty\rparen\land x\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -104112,7 +105710,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, -1, -1)=\frac{-(\pi\imaginaryI)}{2}$$
+$$\operatorname{CarlsonRF}(0, -1, -1)=-\frac{\pi\imaginaryI}{2}$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104120,52 +105718,52 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, y, z, \sqrt{y}\sqrt{z})=\frac{3\mathrm{CarlsonRF}(0, y, z)}{2\sqrt{y}\sqrt{z}}$$
+$$\operatorname{CarlsonRJ}(0, y, z, \sqrt{y}\sqrt{z})=\frac{3}{2\sqrt{y}\sqrt{z}}\operatorname{CarlsonRF}(0, y, z)$$
 
-**Holds when** $y\in\C\land z\in\C$.
+**Holds when** $y\in\mathbb{C}\land z\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`3b6175` · Fungrim entry ↗](https://fungrim.org/entry/3b6175)
 
 ---
 
-$$\mathrm{CarlsonRJ}(x, y, z, z)=\mathrm{CarlsonRD}(x, y, z)$$
+$$\operatorname{CarlsonRJ}(x, y, z, z)=\operatorname{CarlsonRD}(x, y, z)$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`3dd30a` · Fungrim entry ↗](https://fungrim.org/entry/3dd30a)
 
 ---
 
-$$\mathrm{CarlsonRD}(0, y, 1)=\begin{cases}\frac{3(\mathrm{EllipticK}(1-y)-\mathrm{EllipticE}(1-y))}{1-y}&y\ne1\\\frac{3\pi}{4}&y=1\end{cases}$$
+$$\operatorname{CarlsonRD}(0, y, 1)=\begin{cases}\frac{3(\operatorname{EllipticK}(1-y)-\operatorname{EllipticE}(1-y))}{1-y}&y\ne1\\\frac{3\pi}{4}&y=1\end{cases}$$
 
-**Holds when** $y\in\C$.
+**Holds when** $y\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`3e05c6` · Fungrim entry ↗](https://fungrim.org/entry/3e05c6)
 
 ---
 
-$$\mathrm{CarlsonRG}(0, x, 2x)=\sqrt{x}(\frac{\Gamma(1/4)^2}{8\sqrt{2\pi}}+\frac{\sqrt{\pi}^{3}}{\sqrt{2}\Gamma(1/4)^2})$$
+$$\operatorname{CarlsonRG}(0, x, 2x)=\sqrt{x}(\frac{\Gamma(1/4)^2}{8\sqrt{2\pi}}+\frac{\sqrt{\pi}^{3}}{\sqrt{2}\Gamma(1/4)^2})$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`3f1547` · Fungrim entry ↗](https://fungrim.org/entry/3f1547)
 
 ---
 
-$$\mathrm{CarlsonRG}(0, 1, x)=\frac{\mathrm{EllipticE}(1-x)}{2}$$
+$$\operatorname{CarlsonRG}(0, 1, x)=\frac{\operatorname{EllipticE}(1-x)}{2}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`3f6d40` · Fungrim entry ↗](https://fungrim.org/entry/3f6d40)
 
 ---
 
-$$\mathrm{CarlsonRG}(-x, -y, z)=-\overline{\imaginaryI\mathrm{CarlsonRG}(x, y, -z)}$$
+$$\operatorname{CarlsonRG}(-x, -y, z)=-\overline{\imaginaryI\operatorname{CarlsonRG}(x, y, -z)}$$
 
 **Holds when** $x\in\lbrack0, \infty\rparen\land y\in\lbrack0, \infty\rparen\land z\in\lbrack0, \infty\rparen$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
@@ -104174,34 +105772,34 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, x, y)=\mathrm{EllipticK}(1-y/x)/\sqrt{x}$$
+$$\operatorname{CarlsonRF}(0, x, y)=\operatorname{EllipticK}(1-y/x)/\sqrt{x}$$
 
-**Holds when** $x\in\C\land y\in\C\land\vert\arg(x)-\arg(y)\vert\lt\pi$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land\left|\arg(x)-\arg(y)\right|\lt\pi$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`415ff0` · Fungrim entry ↗](https://fungrim.org/entry/415ff0)
 
 ---
 
-$$\mathrm{arsinh}(\frac{x}{y})=x\mathrm{CarlsonRC}(y^2+x^2, y^2)$$
+$$\mathrm{arsinh}(\frac{x}{y})=x\operatorname{CarlsonRC}(y^2+x^2, y^2)$$
 
-**Holds when** $y\in\lparen0, \infty\rparen\land x\in\R$.
+**Holds when** $y\in\lparen0, \infty\rparen\land x\in\mathbb{R}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`423b36` · Fungrim entry ↗](https://fungrim.org/entry/423b36)
 
 ---
 
-$$\mathrm{CarlsonRC}(x, y)=\mathrm{CarlsonHypergeometricR}(-(\frac{1}{2}), \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack x, y, y\bigr\rbrack)$$
+$$\operatorname{CarlsonRC}(x, y)=\operatorname{CarlsonHypergeometricR}(-\frac{1}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack x, y, y\bigr\rbrack)$$
 
-**Holds when** $x\in\C\setminus\lparen-\infty, 0\rparen\land y\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $x\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land y\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`42c7f1` · Fungrim entry ↗](https://fungrim.org/entry/42c7f1)
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 2, 2, 4)=\frac{1}{24}((9-4\sqrt{3})\pi)$$
+$$\operatorname{CarlsonRJ}(1, 2, 2, 4)=\frac{1}{24}(9-4\sqrt{3})\pi$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104209,16 +105807,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(0, x, -(cx))=\frac{1}{2}(\sqrt{x}\begin{cases}\mathrm{EllipticE}(1+c)&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\\mathrm{EllipticE}(1+c)+2\imaginaryI(\mathrm{EllipticK}(-c)-\mathrm{EllipticE}(-c))&\top\end{cases})$$
+$$\operatorname{CarlsonRG}(x, y, z)=2\operatorname{CarlsonRG}(x+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, y+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z})-\frac{1}{2}((\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z})\operatorname{CarlsonRF}(x, y, z)+\sqrt{x}+\sqrt{y}+\sqrt{z})$$
 
-**Holds when** $x\in\C\land c\in\lbrack0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land(x\ne0\land y\ne0\lor x\ne0\land z\ne0\lor y\ne0\land z\ne0)$.
+**Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind; **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
+Used by the Compute Engine for simplification.
+[`47cf5d` · Fungrim entry ↗](https://fungrim.org/entry/47cf5d)
+
+---
+
+$$\operatorname{CarlsonRG}(0, x, -(cx))=\frac{\sqrt{x}}{2}\begin{cases}\operatorname{EllipticE}(1+c)&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\\operatorname{EllipticE}(1+c)+2\imaginaryI(\operatorname{EllipticK}(-c)-\operatorname{EllipticE}(-c))&\top\end{cases}$$
+
+**Holds when** $x\in\mathbb{C}\land c\in\lbrack0, \infty\rparen$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`48333c` · Fungrim entry ↗](https://fungrim.org/entry/48333c)
 
 ---
 
-$$\mathrm{CarlsonRD}(-1, -1, -1)=\imaginaryI$$
+$$\operatorname{CarlsonRD}(-1, -1, -1)=\imaginaryI$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104226,7 +105833,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(-x, y)=\overline{\imaginaryI\mathrm{CarlsonRC}(x, -y)}$$
+$$\operatorname{CarlsonRC}(-x, y)=\overline{\imaginaryI\operatorname{CarlsonRC}(x, -y)}$$
 
 **Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -104235,7 +105842,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 2, 4)=\frac{\Gamma(1/4)^2}{8\sqrt{\pi}}$$
+$$\operatorname{CarlsonRF}(0, 2, 4)=\frac{\Gamma(1/4)^2}{8\sqrt{\pi}}$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104243,7 +105850,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, -1, -1, 1)=\frac{1}{4}(3\times2^{1/2}\ln(1+2^{1/2}))-\frac{3}{2}-\frac{1}{8}(3\sqrt{2}\pi\imaginaryI)$$
+$$\operatorname{CarlsonRJ}(1, -1, -1, 1)=\frac{1}{4}\times3\sqrt{2}\ln(1+\sqrt{2})-\frac{3}{2}-\frac{1}{8}\times3\sqrt{2}\pi\imaginaryI$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104251,16 +105858,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(x, x, x, x)=x^{-(\frac{3}{2})}$$
+$$\operatorname{CarlsonRJ}(x, x, x, x)=x^{-\frac{3}{2}}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`4c882a` · Fungrim entry ↗](https://fungrim.org/entry/4c882a)
 
 ---
 
-$$\mathrm{CarlsonRF}(1, 1, 2)=\ln(1+\sqrt{2})$$
+$$\operatorname{CarlsonRF}(1, 1, 2)=\ln(1+\sqrt{2})$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104268,7 +105875,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(1, 2, 2)=\frac{3\pi}{8}-\frac{3}{4}$$
+$$\operatorname{CarlsonRD}(1, 2, 2)=\frac{3\pi}{8}-\frac{3}{4}$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104276,7 +105883,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(1, 1, 2)=\frac{\sqrt{2}}{2}+\frac{\ln(1+\sqrt{2})}{2}$$
+$$\operatorname{CarlsonRG}(1, 1, 2)=\frac{\sqrt{2}}{2}+\frac{\ln(1+\sqrt{2})}{2}$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -104284,34 +105891,34 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(\mathrm{lamda}x, \mathrm{lamda}y, \mathrm{lamda}z, \mathrm{lamda}w)=\frac{\mathrm{CarlsonRJ}(x, y, z, w)}{\sqrt{\mathrm{lamda}}^{3}}$$
+$$\operatorname{CarlsonRJ}(\mathrm{lamda}x, \mathrm{lamda}y, \mathrm{lamda}z, \mathrm{lamda}w)=\frac{\operatorname{CarlsonRJ}(x, y, z, w)}{\sqrt{\mathrm{lamda}}^{3}}$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C\land w\in\C\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land w\in\mathbb{C}\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`4e21c7` · Fungrim entry ↗](https://fungrim.org/entry/4e21c7)
 
 ---
 
-$$\mathrm{CarlsonRD}(0, y, z)=\frac{\begin{cases}\frac{3(\mathrm{EllipticE}(1-z/y)-(z\mathrm{EllipticK}(1-z/y))/y)}{(z\times(1-z/y))/y}&z\ne0\land z\ne y\\\frac{3\pi}{4}&z=y\\\tilde\infty&z=0\end{cases}}{\sqrt{y}^{3}}$$
+$$\operatorname{CarlsonRD}(0, y, z)=\frac{\begin{cases}\frac{3(\operatorname{EllipticE}(1-z/y)-(z/y)\operatorname{EllipticK}(1-z/y))}{(z/y)(1-z/y)}&z\ne0\land z\ne y\\\frac{3\pi}{4}&z=y\\\tilde\infty&z=0\end{cases}}{\sqrt{y}^{3}}$$
 
-**Holds when** $y\in\C\setminus\lbrace0\rbrace\land z\in\C\land\vert\arg(y)-\arg(z)\vert\lt\pi$.
+**Holds when** $y\in\mathbb{C}\setminus\lbrace0\rbrace\land z\in\mathbb{C}\land\left|\arg(y)-\arg(z)\right|\lt\pi$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`4e4380` · Fungrim entry ↗](https://fungrim.org/entry/4e4380)
 
 ---
 
-$$\mathrm{CarlsonRJ}(x+\mathrm{lamda}, y+\mathrm{lamda}, \mathrm{lamda}, w+\mathrm{lamda})+\mathrm{CarlsonRJ}(x+\frac{xy}{\mathrm{lamda}}, y+\frac{xy}{\mathrm{lamda}}, \frac{xy}{\mathrm{lamda}}, w+\frac{xy}{\mathrm{lamda}})=\mathrm{CarlsonRJ}(x, y, 0, w)-3\mathrm{CarlsonRC}(w^2(\mathrm{lamda}+\frac{xy}{\mathrm{lamda}}+x+y), w\times(w+\mathrm{lamda})(w+\frac{xy}{\mathrm{lamda}}))$$
+$$\operatorname{CarlsonRJ}(x+\mathrm{lamda}, y+\mathrm{lamda}, \mathrm{lamda}, w+\mathrm{lamda})+\operatorname{CarlsonRJ}(x+\frac{xy}{\mathrm{lamda}}, y+\frac{xy}{\mathrm{lamda}}, \frac{xy}{\mathrm{lamda}}, w+\frac{xy}{\mathrm{lamda}})=\operatorname{CarlsonRJ}(x, y, 0, w)-3\operatorname{CarlsonRC}(w^2(\mathrm{lamda}+\frac{xy}{\mathrm{lamda}}+x+y), w\times(w+\mathrm{lamda})(w+\frac{xy}{\mathrm{lamda}}))$$
 
-**Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen\land w\in\lparen0, \infty\rparen\land\mathrm{lamda}\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen\land w\in\lparen0, \infty\rparen\land\mathrm{lamda}\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`4eac3f` · Fungrim entry ↗](https://fungrim.org/entry/4eac3f)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 1, 1, 2)=\frac{3\pi}{4+2\sqrt{2}}$$
+$$\operatorname{CarlsonRJ}(0, 1, 1, 2)=\frac{3\pi}{4+2\sqrt{2}}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104319,7 +105926,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 1, -1, -1)=(\frac{1}{4}(3\times2^{1/2}\ln(1+2^{1/2}))-\frac{3}{2})\imaginaryI-\frac{1}{8}(3\sqrt{2}\pi)$$
+$$\operatorname{CarlsonRJ}(1, 1, -1, -1)=(\frac{1}{4}\times3\sqrt{2}\ln(1+\sqrt{2})-\frac{3}{2})\imaginaryI-\frac{1}{8}\times3\sqrt{2}\pi$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104327,25 +105934,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, x, cx)=\frac{\mathrm{EllipticK}(1-c)}{\sqrt{x}}$$
+$$\operatorname{CarlsonRF}(0, x, cx)=\frac{\operatorname{EllipticK}(1-c)}{\sqrt{x}}$$
 
-**Holds when** $x\in\C\land c\in\lbrack0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land c\in\lbrack0, \infty\rparen$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`538c8c` · Fungrim entry ↗](https://fungrim.org/entry/538c8c)
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 1, x)=\mathrm{EllipticK}(1-x)$$
+$$\operatorname{CarlsonRF}(0, 1, x)=\operatorname{EllipticK}(1-x)$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`53d869` · Fungrim entry ↗](https://fungrim.org/entry/53d869)
 
 ---
 
-$$\mathrm{CarlsonRD}(1, 1, -1)=(\frac{1}{4}(3\times2^{1/2}\ln(1+2^{1/2}))-\frac{3}{2})\imaginaryI-\frac{1}{8}(3\sqrt{2}\pi)$$
+$$\operatorname{CarlsonRD}(1, 1, -1)=(\frac{1}{4}\times3\sqrt{2}\ln(1+\sqrt{2})-\frac{3}{2})\imaginaryI-\frac{1}{8}\times3\sqrt{2}\pi$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104353,7 +105960,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 0, 0, 0)=\tilde\infty$$
+$$\operatorname{CarlsonRJ}(0, 0, 0, 0)=\tilde\infty$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104361,7 +105968,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(-1, 0)=-(\imaginaryI\infty)$$
+$$\operatorname{CarlsonRC}(-1, 0)=-(\imaginaryI\infty)$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104369,7 +105976,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\arcsin(\frac{x}{y})=x\mathrm{CarlsonRC}(y^2-x^2, y^2)$$
+$$\arcsin(\frac{x}{y})=x\operatorname{CarlsonRC}(y^2-x^2, y^2)$$
 
 **Holds when** $y\in\lparen0, \infty\rparen\land x\in\lbrack-y, y\rbrack$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -104378,16 +105985,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, y, z, w)=\frac{1}{4}(3\pi\mathrm{CarlsonHypergeometricR}(-(3/2), \bigl\lbrack1/2, 1/2, 1\bigr\rbrack, \bigl\lbrack y, z, w\bigr\rbrack))$$
+$$\operatorname{CarlsonRJ}(0, y, z, w)=\frac{3\pi}{4}\operatorname{CarlsonHypergeometricR}(-\frac{3}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, 1\bigr\rbrack, \bigl\lbrack y, z, w\bigr\rbrack)$$
 
-**Holds when** $y\in\C\setminus\lparen-\infty, 0\rbrack\land z\in\C\setminus\lparen-\infty, 0\rbrack\land w\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $y\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land w\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`5a8f57` · Fungrim entry ↗](https://fungrim.org/entry/5a8f57)
 
 ---
 
-$$\mathrm{CarlsonRF}(-x, -y, -z)=-(\imaginaryI\mathrm{CarlsonRF}(x, y, z))$$
+$$\operatorname{CarlsonRF}(-x, -y, -z)=-(\imaginaryI\operatorname{CarlsonRF}(x, y, z))$$
 
 **Holds when** $x\in\lbrack0, \infty\rparen\land y\in\lbrack0, \infty\rparen\land z\in\lbrack0, \infty\rparen$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
@@ -104396,7 +106003,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(x, y)=\begin{cases}\frac{\arctan((y/x-1)^{1/2})}{\sqrt{y-x}}&x\lt y\\\frac{1}{\sqrt{x}}&x=y\\\frac{\mathrm{artanh}((1-y/x)^{1/2})}{\sqrt{x-y}}&x\gt y\end{cases}$$
+$$\operatorname{CarlsonRC}(x, y)=\begin{cases}\frac{\arctan((y/x-1)^{1/2})}{\sqrt{y-x}}&x\lt y\\\frac{1}{\sqrt{x}}&x=y\\\frac{\mathrm{artanh}((1-y/x)^{1/2})}{\sqrt{x-y}}&x\gt y\end{cases}$$
 
 **Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -104405,7 +106012,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, -1, -2)=-(\frac{\Gamma(1/4)^2\imaginaryI}{4\sqrt{2\pi}})$$
+$$\operatorname{CarlsonRF}(0, -1, -2)=-(\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}\imaginaryI)$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104413,7 +106020,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(0, 0)=\tilde\infty$$
+$$\operatorname{CarlsonRC}(0, 0)=\tilde\infty$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104421,43 +106028,43 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(x, x, x, w)=\mathrm{CarlsonRD}(w, w, x)$$
+$$\operatorname{CarlsonRJ}(x, x, x, w)=\operatorname{CarlsonRD}(w, w, x)$$
 
-**Holds when** $x\in\C\land w\in\C$.
+**Holds when** $x\in\mathbb{C}\land w\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`5c6f10` · Fungrim entry ↗](https://fungrim.org/entry/5c6f10)
 
 ---
 
-$$\mathrm{CarlsonRG}(x, y, y)=\frac{1}{2}(\begin{cases}y\mathrm{CarlsonRC}(x, y)+\sqrt{x}&y\ne0\\\sqrt{x}&y=0\end{cases})$$
+$$\operatorname{CarlsonRG}(x, y, y)=\frac{1}{2}\begin{cases}y\operatorname{CarlsonRC}(x, y)+\sqrt{x}&y\ne0\\\sqrt{x}&y=0\end{cases}$$
 
-**Holds when** $x\in\C\land y\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`5d0c95` · Fungrim entry ↗](https://fungrim.org/entry/5d0c95)
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 1, z)=\begin{cases}\frac{3(\mathrm{EllipticE}(1-z)-z\mathrm{EllipticK}(1-z))}{z\times(1-z)}&z\ne0\land z\ne1\\\frac{3\pi}{4}&z=1\\\tilde\infty&z=0\end{cases}$$
+$$\operatorname{CarlsonRD}(0, 1, z)=\begin{cases}\frac{3(\operatorname{EllipticE}(1-z)-z\operatorname{EllipticK}(1-z))}{z\times(1-z)}&z\ne0\land z\ne1\\\frac{3\pi}{4}&z=1\\\tilde\infty&z=0\end{cases}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`61c002` · Fungrim entry ↗](https://fungrim.org/entry/61c002)
 
 ---
 
-$$\mathrm{CarlsonRC}(x, y)=\mathrm{CarlsonRF}(x, y, y)$$
+$$\operatorname{CarlsonRC}(x, y)=\operatorname{CarlsonRF}(x, y, y)$$
 
-**Holds when** $x\in\C\land y\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for expansion.
 [`61f98d` · Fungrim entry ↗](https://fungrim.org/entry/61f98d)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, -1, 1, 1)=\frac{3\Gamma(1/4)^2(1-\imaginaryI)}{8\sqrt{2\pi}}-\frac{3\sqrt{2}\pi^{1/2}^{3}(1+\imaginaryI)}{2\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRJ}(0, -1, 1, 1)=\frac{3\Gamma(1/4)^2}{8\sqrt{2\pi}}(1-\imaginaryI)-\frac{3\sqrt{2}\sqrt{\pi}^{3}}{2\Gamma(1/4)^2}(1+\imaginaryI)$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104465,7 +106072,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 2, 1)=\frac{3\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRD}(0, 2, 1)=\frac{3\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104473,7 +106080,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 1, 1, 1)=\frac{3\pi}{4}$$
+$$\operatorname{CarlsonRF}(x, x, y)=\begin{cases}\frac{\arctan((x/y-1)^{1/2})}{\sqrt{x-y}}&x\ne y\\\frac{1}{\sqrt{x}}&x=y\end{cases}$$
+
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land(y\in\lparen0, \infty\rparen\lor x\in\lparen0, \infty\rparen\land y\notin\lparen-\infty, 0\rparen)$.
+**Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
+Used by the Compute Engine for simplification.
+[`649dc0` · Fungrim entry ↗](https://fungrim.org/entry/649dc0)
+
+---
+
+$$\operatorname{CarlsonRJ}(0, 1, 1, 1)=\frac{3\pi}{4}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104481,7 +106097,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(-x, -y, -z, -w)=\imaginaryI\mathrm{CarlsonRJ}(x, y, z, w)$$
+$$\operatorname{CarlsonRJ}(-x, -y, -z, -w)=\imaginaryI\operatorname{CarlsonRJ}(x, y, z, w)$$
 
 **Holds when** $x\in\lparen0, \infty\rbrack\land y\in\lparen0, \infty\rbrack\land z\in\lparen0, \infty\rbrack\land w\in\lparen0, \infty\rbrack$.
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
@@ -104490,16 +106106,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(x, y, z, w)=\mathrm{CarlsonRJ}(x, z, y, w)=\mathrm{CarlsonRJ}(y, x, z, w)=\mathrm{CarlsonRJ}(y, z, x, w)=\mathrm{CarlsonRJ}(z, x, y, w)=\mathrm{CarlsonRJ}(z, y, x, w)$$
+$$\operatorname{CarlsonRJ}(x, y, z, w)=\operatorname{CarlsonRJ}(x, z, y, w)=\operatorname{CarlsonRJ}(y, x, z, w)=\operatorname{CarlsonRJ}(y, z, x, w)=\operatorname{CarlsonRJ}(z, x, y, w)=\operatorname{CarlsonRJ}(z, y, x, w)$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C\land w\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land w\in\mathbb{C}$.
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for expansion.
 [`655a2b` · Fungrim entry ↗](https://fungrim.org/entry/655a2b)
 
 ---
 
-$$\mathrm{CarlsonRF}(-1, -1, -1)=-\imaginaryI$$
+$$\operatorname{CarlsonRF}(-1, -1, -1)=-\imaginaryI$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104507,7 +106123,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, \frac{\Gamma(1/4)^4}{16\pi}, \frac{\Gamma(1/4)^4}{32\pi})=1$$
+$$\operatorname{CarlsonRF}(0, \frac{\Gamma(1/4)^4}{16\pi}, \frac{\Gamma(1/4)^4}{32\pi})=1$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104515,7 +106131,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, \frac{1}{2}, 1)=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}$$
+$$\operatorname{CarlsonRF}(0, \frac{1}{2}, 1)=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104523,16 +106139,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(x, y, z)+\mathrm{CarlsonRD}(y, z, x)+\mathrm{CarlsonRD}(z, x, y)=(3)(\sqrt{x}\sqrt{y}\sqrt{z})^{-1}$$
+$$\operatorname{CarlsonRD}(x, y, z)+\operatorname{CarlsonRD}(y, z, x)+\operatorname{CarlsonRD}(z, x, y)=\frac{3}{\sqrt{x}\sqrt{y}\sqrt{z}}$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C\land x\ne0\land y\ne0$ &nbsp;_or_&nbsp; $z\ne0$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land x\ne0\land y\ne0$ &nbsp;_or_&nbsp; $z\ne0$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`6dda7a` · Fungrim entry ↗](https://fungrim.org/entry/6dda7a)
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 1, 2, 4)=\ln(1+\sqrt{2})-\frac{\sqrt{2}\pi}{8}$$
+$$\operatorname{CarlsonRJ}(1, 1, 2, 4)=\ln(1+\sqrt{2})-\frac{\sqrt{2}\pi}{8}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104540,7 +106156,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(x, y)=\begin{cases}\frac{\arccos(x/y^{1/2})}{\sqrt{y-x}}&x\lt y\\\frac{1}{\sqrt{x}}&x=y\\\frac{\mathrm{arcosh}(x/y^{1/2})}{\sqrt{x-y}}&x\gt y\end{cases}$$
+$$\operatorname{CarlsonRC}(x, y)=\begin{cases}\frac{\arccos((x/y)^{1/2})}{\sqrt{y-x}}&x\lt y\\\frac{1}{\sqrt{x}}&x=y\\\frac{\mathrm{arcosh}((x/y)^{1/2})}{\sqrt{x-y}}&x\gt y\end{cases}$$
 
 **Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -104549,34 +106165,34 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(1, x)=\mathrm{Hypergeometric2F1}(1, \frac{1}{2}, \frac{3}{2}, 1-x)$$
+$$\operatorname{CarlsonRC}(1, x)=\operatorname{Hypergeometric2F1}(1, \frac{1}{2}, \frac{3}{2}, 1-x)$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`72b5bd` · Fungrim entry ↗](https://fungrim.org/entry/72b5bd)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, y, z, w)=\frac{1}{4}(3\pi\mathrm{CarlsonHypergeometricR}(-(3/2), \bigl\lbrack1/2, 1/2, 1/2, 1/2\bigr\rbrack, \bigl\lbrack y, z, w, w\bigr\rbrack))$$
+$$\operatorname{CarlsonRJ}(0, y, z, w)=\frac{3\pi}{4}\operatorname{CarlsonHypergeometricR}(-\frac{3}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack y, z, w, w\bigr\rbrack)$$
 
-**Holds when** $y\in\C\setminus\lparen-\infty, 0\rbrack\land z\in\C\setminus\lparen-\infty, 0\rbrack\land w\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $y\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land w\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`7314c4` · Fungrim entry ↗](https://fungrim.org/entry/7314c4)
 
 ---
 
-$$\mathrm{CarlsonRC}(x, -(cx))=\frac{\begin{cases}\mathrm{artanh}((c+1)^{1/2})&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\\mathrm{artanh}((c+1)^{1/2})+\pi\imaginaryI&\top\end{cases}}{\sqrt{(c+1)x}}$$
+$$\operatorname{CarlsonRC}(x, -(cx))=\frac{\begin{cases}\mathrm{artanh}((c+1)^{1/2})&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\\mathrm{artanh}((c+1)^{1/2})+\pi\imaginaryI&\top\end{cases}}{\sqrt{(c+1)x}}$$
 
-**Holds when** $x\in\C\land c\in\lparen0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land c\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`7348e3` · Fungrim entry ↗](https://fungrim.org/entry/7348e3)
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 0, 1)=\infty$$
+$$\operatorname{CarlsonRD}(0, 0, 1)=\infty$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104584,16 +106200,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(x, x, y)=\begin{cases}\frac{3(\mathrm{CarlsonRC}(y, x)-1/y^{1/2})}{y-x}&x\ne y\\x^{-(3/2)}&x=y\end{cases}$$
+$$2\operatorname{CarlsonRG}(x, y, z)=z\operatorname{CarlsonRF}(x, y, z)-(\frac{1}{3}(x-z)(y-z))\operatorname{CarlsonRD}(x, y, z)+\frac{\sqrt{x}\sqrt{y}}{\sqrt{z}}$$
 
-**Holds when** $x\in\C\land y\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land(x\ne0\lor y\ne0)\land z\ne0$.
+**Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind; **CarlsonRF** — Carlson symmetric elliptic integral of the first kind; **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
+Used by the Compute Engine for simplification.
+[`7609c8` · Fungrim entry ↗](https://fungrim.org/entry/7609c8)
+
+---
+
+$$\operatorname{CarlsonRD}(x, x, y)=\begin{cases}\frac{3}{y-x}(\operatorname{CarlsonRC}(y, x)-\frac{1}{\sqrt{y}})&x\ne y\\x^{-3/2}&x=y\end{cases}$$
+
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`771801` · Fungrim entry ↗](https://fungrim.org/entry/771801)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, -1, -1, 1)=-(\frac{1}{4}(3\pi(1+\imaginaryI)))$$
+$$\operatorname{CarlsonRJ}(0, -1, -1, 1)=-(\frac{3\pi}{4}(1+\imaginaryI))$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104601,61 +106226,79 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(\mathrm{lamda}x, \mathrm{lamda}y, \mathrm{lamda}z)=\frac{\mathrm{CarlsonRF}(x, y, z)}{\sqrt{\mathrm{lamda}}}$$
+$$\operatorname{CarlsonRJ}(x, y, z, w)=2\operatorname{CarlsonRJ}(x+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, y+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}, w+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z})+\frac{6}{(\sqrt{w}+\sqrt{x})(\sqrt{w}+\sqrt{y})(\sqrt{w}+\sqrt{z})}\operatorname{CarlsonRC}(1, 1+\frac{(w-x)(w-y)(w-z)}{((w^{1/2}+x^{1/2})(w^{1/2}+y^{1/2})(w^{1/2}+z^{1/2}))^2})$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land w\in\mathbb{C}\land\Re(x)\ge0\land\Re(y)\ge0\land\Re(z)\ge0\land\Re(w)\gt0\land(x\ne0\land y\ne0\lor x\ne0\land z\ne0\lor y\ne0\land z\ne0)$.
+**Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
+Used by the Compute Engine for simplification.
+[`791c44` · Fungrim entry ↗](https://fungrim.org/entry/791c44)
+
+---
+
+$$\operatorname{CarlsonRF}(\mathrm{lamda}x, \mathrm{lamda}y, \mathrm{lamda}z)=\frac{\operatorname{CarlsonRF}(x, y, z)}{\sqrt{\mathrm{lamda}}}$$
+
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`7a168a` · Fungrim entry ↗](https://fungrim.org/entry/7a168a)
 
 ---
 
-$$\arctan(\frac{x}{y})=x\mathrm{CarlsonRC}(y^2, y^2+x^2)$$
+$$\arctan(\frac{x}{y})=x\operatorname{CarlsonRC}(y^2, y^2+x^2)$$
 
-**Holds when** $y\in\lparen0, \infty\rparen\land x\in\R$.
+**Holds when** $y\in\lparen0, \infty\rparen\land x\in\mathbb{R}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`7a9dad` · Fungrim entry ↗](https://fungrim.org/entry/7a9dad)
 
 ---
 
-$$\mathrm{CarlsonRG}(0, x, -x)=\frac{\sqrt{x}\sqrt{2}\sqrt{\pi}^{3}\begin{cases}1+\imaginaryI&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\1-\imaginaryI&\top\end{cases}}{2\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRC}(x, y)=\begin{cases}\frac{\arctan((y/x-1)^{1/2})}{\sqrt{y-x}}&x\ne y\\\frac{1}{\sqrt{x}}&x=y\end{cases}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land(x\in\lparen0, \infty\rparen\lor y\in\lparen0, \infty\rparen\land x\notin\lparen-\infty, 0\rparen)$.
+**Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
+Used by the Compute Engine for simplification.
+[`7b5755` · Fungrim entry ↗](https://fungrim.org/entry/7b5755)
+
+---
+
+$$\operatorname{CarlsonRG}(0, x, -x)=\sqrt{x}\frac{\sqrt{2}\sqrt{\pi}^{3}}{2\Gamma(1/4)^2}\begin{cases}1+\imaginaryI&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\1-\imaginaryI&\top\end{cases}$$
+
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`7c50d1` · Fungrim entry ↗](https://fungrim.org/entry/7c50d1)
 
 ---
 
-$$\mathrm{CarlsonRC}(x, 0)=\begin{cases}\mathrm{sgn}(\frac{1}{x^{1/2}})\infty&x\ne0\\\tilde\infty&x=0\end{cases}$$
+$$\operatorname{CarlsonRC}(x, 0)=\begin{cases}\operatorname{sgn}(\frac{1}{x^{1/2}})\infty&x\ne0\\\tilde\infty&x=0\end{cases}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`7cbe17` · Fungrim entry ↗](https://fungrim.org/entry/7cbe17)
 
 ---
 
-$$\mathrm{CarlsonRG}(0, x, y)=\frac{1}{2}(\sqrt{x}\mathrm{EllipticE}(1-y/x))$$
+$$\operatorname{CarlsonRG}(0, x, y)=\frac{1}{2}\sqrt{x}\operatorname{EllipticE}(1-y/x)$$
 
-**Holds when** $x\in\C\land y\in\C\land\vert\arg(x)-\arg(y)\vert\lt\pi$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land\left|\arg(x)-\arg(y)\right|\lt\pi$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`7cddc6` · Fungrim entry ↗](https://fungrim.org/entry/7cddc6)
 
 ---
 
-$$\mathrm{CarlsonRC}(x, y)=\mathrm{CarlsonHypergeometricR}(-(\frac{1}{2}), \bigl\lbrack\frac{1}{2}, 1\bigr\rbrack, \bigl\lbrack x, y\bigr\rbrack)$$
+$$\operatorname{CarlsonRC}(x, y)=\operatorname{CarlsonHypergeometricR}(-\frac{1}{2}, \bigl\lbrack\frac{1}{2}, 1\bigr\rbrack, \bigl\lbrack x, y\bigr\rbrack)$$
 
-**Holds when** $x\in\C\setminus\lparen-\infty, 0\rparen\land y\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $x\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land y\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`7ded8f` · Fungrim entry ↗](https://fungrim.org/entry/7ded8f)
 
 ---
 
-$$\mathrm{CarlsonRC}(-1, 1)=\frac{\pi\sqrt{2}}{4}-\frac{1}{2}(\sqrt{2}\ln(1+2^{1/2})\imaginaryI)$$
+$$\operatorname{CarlsonRC}(-1, 1)=\frac{\pi\sqrt{2}}{4}-(\frac{1}{2}\sqrt{2}\ln(1+\sqrt{2}))\imaginaryI$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104663,7 +106306,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 1, 2, \sqrt{2})=\frac{3\Gamma(1/4)^2}{16\sqrt{\pi}}$$
+$$\operatorname{CarlsonRJ}(0, 1, 2, \sqrt{2})=\frac{3\Gamma(1/4)^2}{16\sqrt{\pi}}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104671,7 +106314,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(-x, -y, -z, w)=-\overline{\imaginaryI\mathrm{CarlsonRJ}(x, y, z, -w)}$$
+$$\operatorname{CarlsonRJ}(-x, -y, -z, w)=-\overline{\imaginaryI\operatorname{CarlsonRJ}(x, y, z, -w)}$$
 
 **Holds when** $x\in\lparen0, \infty\rbrack\land y\in\lparen0, \infty\rbrack\land z\in\lparen0, \infty\rbrack\land w\in\lparen0, \infty\rbrack$.
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
@@ -104680,7 +106323,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 1, 1)=\frac{3\pi}{4}$$
+$$\operatorname{CarlsonRD}(0, 1, 1)=\frac{3\pi}{4}$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104688,7 +106331,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(0, 1, 2)=\frac{\Gamma(1/4)^2}{8\sqrt{2\pi}}+\frac{\sqrt{\pi}^{3}}{\sqrt{2}\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRG}(0, 1, 2)=\frac{\Gamma(1/4)^2}{8\sqrt{2\pi}}+\frac{\sqrt{\pi}^{3}}{\sqrt{2}\Gamma(1/4)^2}$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -104696,7 +106339,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, \frac{\Gamma(1/4)^4}{32\pi}, \frac{-\Gamma(1/4)^4}{32\pi})=1-\imaginaryI$$
+$$\operatorname{CarlsonRF}(0, \frac{\Gamma(1/4)^4}{32\pi}, \frac{-\Gamma(1/4)^4}{32\pi})=1-\imaginaryI$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104704,7 +106347,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 1, 1)=\frac{\pi}{2}$$
+$$\operatorname{CarlsonRF}(0, 1, 1)=\frac{\pi}{2}$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104712,43 +106355,61 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(x, cx)=\begin{cases}\frac{\arctan((c-1)^{1/2})}{\sqrt{(c-1)x}}&c\gt1\\\frac{1}{\sqrt{x}}&c=1\\\frac{\mathrm{artanh}((1-c)^{1/2})}{\sqrt{(1-c)x}}&c\lt1\end{cases}$$
+$$\operatorname{CarlsonRC}(x, cx)=\begin{cases}\frac{\arctan((c-1)^{1/2})}{\sqrt{(c-1)x}}&c\gt1\\\frac{1}{\sqrt{x}}&c=1\\\frac{\mathrm{artanh}((1-c)^{1/2})}{\sqrt{(1-c)x}}&c\lt1\end{cases}$$
 
-**Holds when** $x\in\C\land c\in\lparen0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land c\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`8c9ba1` · Fungrim entry ↗](https://fungrim.org/entry/8c9ba1)
 
 ---
 
-$$\mathrm{CarlsonRD}(0, y, z)=\frac{\begin{cases}\frac{3(\mathrm{EllipticK}(1-y/z)-\mathrm{EllipticE}(1-y/z))}{1-y/z}&y\ne z\\\frac{3\pi}{4}&y=z\end{cases}}{\sqrt{z}^{3}}$$
+$$\operatorname{CarlsonRD}(0, y, z)=\frac{\begin{cases}\frac{3(\operatorname{EllipticK}(1-y/z)-\operatorname{EllipticE}(1-y/z))}{1-y/z}&y\ne z\\\frac{3\pi}{4}&y=z\end{cases}}{\sqrt{z}^{3}}$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace\land y\in\C\land\vert\arg(y)-\arg(z)\vert\lt\pi$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace\land y\in\mathbb{C}\land\left|\arg(y)-\arg(z)\right|\lt\pi$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`8d0629` · Fungrim entry ↗](https://fungrim.org/entry/8d0629)
 
 ---
 
-$$\mathrm{CarlsonRF}(x, y, z)=\mathrm{CarlsonRF}(\frac{1}{4}(x+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}), \frac{1}{4}(y+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}), \frac{1}{4}(z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}))$$
+$$\operatorname{CarlsonRD}(x, y, z)=\operatorname{CarlsonHypergeometricR}(-\frac{3}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{3}{2}\bigr\rbrack, \bigl\lbrack x, y, z\bigr\rbrack)$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C$.
+**Holds when** $x\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land y\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land(x\ne0\lor y\ne0)$.
+**Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
+Used by the Compute Engine for simplification.
+[`8d304b` · Fungrim entry ↗](https://fungrim.org/entry/8d304b)
+
+---
+
+$$\operatorname{CarlsonRF}(x, y, z)=\operatorname{CarlsonRF}(\frac{1}{4}(x+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}), \frac{1}{4}(y+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}), \frac{1}{4}(z+\sqrt{x}\sqrt{y}+\sqrt{y}\sqrt{z}+\sqrt{x}\sqrt{z}))$$
+
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`8e6189` · Fungrim entry ↗](https://fungrim.org/entry/8e6189)
 
 ---
 
-$$\mathrm{CarlsonRC}(x, y)=2\mathrm{CarlsonRC}(x+y+2\sqrt{x}\sqrt{y}, y+y+2\sqrt{x}\sqrt{y})$$
+$$\operatorname{CarlsonRC}(x, y)=2\operatorname{CarlsonRC}(x+y+2\sqrt{x}\sqrt{y}, y+y+2\sqrt{x}\sqrt{y})$$
 
-**Holds when** $x\in\C\land y\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`8f5d76` · Fungrim entry ↗](https://fungrim.org/entry/8f5d76)
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 0, -1)=-(\imaginaryI\infty)$$
+$$\operatorname{CarlsonRF}(x, y, z)=\operatorname{CarlsonHypergeometricR}(-\frac{1}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack x, y, z\bigr\rbrack)$$
+
+**Holds when** $x\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land y\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land(x\ne0\land y\ne0\lor x\ne0\land z\ne0\lor y\ne0\land z\ne0)$.
+**Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
+Used by the Compute Engine for simplification.
+[`8f71cb` · Fungrim entry ↗](https://fungrim.org/entry/8f71cb)
+
+---
+
+$$\operatorname{CarlsonRF}(0, 0, -1)=-(\imaginaryI\infty)$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104756,7 +106417,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 0, 0)=\tilde\infty$$
+$$\operatorname{CarlsonRD}(0, 0, 0)=\tilde\infty$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104764,16 +106425,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(x, x, x)=\sqrt{x}$$
+$$\operatorname{CarlsonRG}(x, x, x)=\sqrt{x}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`990145` · Fungrim entry ↗](https://fungrim.org/entry/990145)
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 0, 1)=\infty$$
+$$\operatorname{CarlsonRF}(0, 0, 1)=\infty$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104781,25 +106442,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(x, x, x)=\frac{1}{\sqrt{x}}$$
+$$\operatorname{CarlsonRF}(x, x, x)=\frac{1}{\sqrt{x}}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for expansion.
 [`9b0388` · Fungrim entry ↗](https://fungrim.org/entry/9b0388)
 
 ---
 
-$$\mathrm{CarlsonRD}(0, x, 1)=\frac{1}{4}(3\pi\mathrm{Hypergeometric2F1}(\frac{1}{2}, \frac{3}{2}, 2, 1-x))$$
+$$\operatorname{CarlsonRD}(0, x, 1)=\frac{3\pi}{4}\operatorname{Hypergeometric2F1}(\frac{1}{2}, \frac{3}{2}, 2, 1-x)$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`9bfd88` · Fungrim entry ↗](https://fungrim.org/entry/9bfd88)
 
 ---
 
-$$\mathrm{CarlsonRG}(0, 1, -1)=\frac{\sqrt{2}\sqrt{\pi}^{3}(1+\imaginaryI)}{2\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRG}(0, 1, -1)=\frac{\sqrt{2}\sqrt{\pi}^{3}}{2\Gamma(1/4)^2}(1+\imaginaryI)$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -104807,7 +106468,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 1, 2, 1)=\frac{3\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRJ}(0, 1, 2, 1)=\frac{3\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104815,7 +106476,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(-1, -1, -1, -1)=\imaginaryI$$
+$$\operatorname{CarlsonRJ}(-1, -1, -1, -1)=\imaginaryI$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104823,7 +106484,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 2, 2, 1)=3-\frac{3\pi}{4}$$
+$$\operatorname{CarlsonRJ}(1, 2, 2, 1)=3-\frac{3\pi}{4}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104831,7 +106492,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(2, 1)=\ln(1+\sqrt{2})$$
+$$\operatorname{CarlsonRC}(2, 1)=\ln(1+\sqrt{2})$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -104839,34 +106500,34 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(\mathrm{lamda}, x+\mathrm{lamda}, y+\mathrm{lamda})+\mathrm{CarlsonRD}(\frac{xy}{\mathrm{lamda}}, x+\frac{xy}{\mathrm{lamda}}, y+\frac{xy}{\mathrm{lamda}})=\mathrm{CarlsonRD}(0, x, y)-(3)(y\sqrt{x+y+\mathrm{lamda}+(xy)/\mathrm{lamda}})^{-1}$$
+$$\operatorname{CarlsonRD}(\mathrm{lamda}, x+\mathrm{lamda}, y+\mathrm{lamda})+\operatorname{CarlsonRD}(\frac{xy}{\mathrm{lamda}}, x+\frac{xy}{\mathrm{lamda}}, y+\frac{xy}{\mathrm{lamda}})=\operatorname{CarlsonRD}(0, x, y)-\frac{3}{y\sqrt{x+y+\mathrm{lamda}+(xy)/\mathrm{lamda}}}$$
 
-**Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen\land\mathrm{lamda}\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen\land\mathrm{lamda}\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`a203e9` · Fungrim entry ↗](https://fungrim.org/entry/a203e9)
 
 ---
 
-$$\mathrm{CarlsonRG}(0, x, cx)=\frac{1}{2}(\sqrt{x}\mathrm{EllipticE}(1-c))$$
+$$\operatorname{CarlsonRG}(0, x, cx)=\frac{1}{2}\sqrt{x}\operatorname{EllipticE}(1-c)$$
 
-**Holds when** $x\in\C\land c\in\lbrack0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land c\in\lbrack0, \infty\rparen$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`a2e9dd` · Fungrim entry ↗](https://fungrim.org/entry/a2e9dd)
 
 ---
 
-$$\mathrm{CarlsonRC}(\mathrm{lamda}x, \mathrm{lamda}y)=\frac{\mathrm{CarlsonRC}(x, y)}{\sqrt{\mathrm{lamda}}}$$
+$$\operatorname{CarlsonRC}(\mathrm{lamda}x, \mathrm{lamda}y)=\frac{\operatorname{CarlsonRC}(x, y)}{\sqrt{\mathrm{lamda}}}$$
 
-**Holds when** $x\in\C\land y\in\C\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`a839d5` · Fungrim entry ↗](https://fungrim.org/entry/a839d5)
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 1, 2, 2)=3\ln(1+\sqrt{2})-\frac{3\sqrt{2}}{2}$$
+$$\operatorname{CarlsonRJ}(1, 1, 2, 2)=3\ln(1+\sqrt{2})-\frac{3\sqrt{2}}{2}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104874,25 +106535,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, x, x)=\frac{\pi}{2\sqrt{x}}$$
+$$\operatorname{CarlsonRF}(0, x, x)=\frac{\pi}{2\sqrt{x}}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`ab5af3` · Fungrim entry ↗](https://fungrim.org/entry/ab5af3)
 
 ---
 
-$$\mathrm{CarlsonRC}(x, x)=\frac{1}{\sqrt{x}}$$
+$$\operatorname{CarlsonRC}(x, x)=\frac{1}{\sqrt{x}}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`ad96f4` · Fungrim entry ↗](https://fungrim.org/entry/ad96f4)
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 1, 1, 0)=\infty$$
+$$\operatorname{CarlsonRJ}(1, 1, 1, 0)=\infty$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104900,16 +106561,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(2x, x)=\frac{\ln(1+\sqrt{2})}{\sqrt{x}}$$
+$$\operatorname{CarlsonRC}(2x, x)=\frac{\ln(1+\sqrt{2})}{\sqrt{x}}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`b136bd` · Fungrim entry ↗](https://fungrim.org/entry/b136bd)
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 1, 1, 2)=3-\frac{3\pi}{4}$$
+$$\operatorname{CarlsonRJ}(1, 1, 1, 2)=3-\frac{3\pi}{4}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104917,16 +106578,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, x, 1)=\frac{1}{2}(\pi\mathrm{Hypergeometric2F1}(\frac{1}{2}, \frac{1}{2}, 1, 1-x))$$
+$$\operatorname{CarlsonRJ}(x, y, z, w)=\operatorname{CarlsonHypergeometricR}(-\frac{3}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}, 1\bigr\rbrack, \bigl\lbrack x, y, z, w\bigr\rbrack)$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land y\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land w\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land(x\ne0\land y\ne0\lor x\ne0\land z\ne0\lor y\ne0\land z\ne0)$.
+**Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
+Used by the Compute Engine for simplification.
+[`b2cd79` · Fungrim entry ↗](https://fungrim.org/entry/b2cd79)
+
+---
+
+$$\operatorname{CarlsonRF}(0, x, 1)=\frac{\pi}{2}\operatorname{Hypergeometric2F1}(\frac{1}{2}, \frac{1}{2}, 1, 1-x)$$
+
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`b2fdfe` · Fungrim entry ↗](https://fungrim.org/entry/b2fdfe)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 1, 1, -1)=-(\frac{1}{4}(3\pi(1+\imaginaryI)))$$
+$$\operatorname{CarlsonRJ}(0, 1, 1, -1)=-(\frac{3\pi}{4}(1+\imaginaryI))$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104934,25 +106604,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(x, y, z)=\mathrm{CarlsonRG}(x, z, y)=\mathrm{CarlsonRG}(y, x, z)=\mathrm{CarlsonRG}(y, z, x)=\mathrm{CarlsonRG}(z, x, y)=\mathrm{CarlsonRG}(z, y, x)$$
+$$\operatorname{CarlsonRG}(x, y, z)=\operatorname{CarlsonRG}(x, z, y)=\operatorname{CarlsonRG}(y, x, z)=\operatorname{CarlsonRG}(y, z, x)=\operatorname{CarlsonRG}(z, x, y)=\operatorname{CarlsonRG}(z, y, x)$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for expansion.
 [`b478a1` · Fungrim entry ↗](https://fungrim.org/entry/b478a1)
 
 ---
 
-$$\mathrm{CarlsonRG}(0, y, z)=\frac{1}{4}(\pi\mathrm{CarlsonHypergeometricR}(\frac{1}{2}, \bigl\lbrack1/2, 1/2\bigr\rbrack, \bigl\lbrack y, z\bigr\rbrack))$$
+$$\operatorname{CarlsonRG}(0, y, z)=\frac{\pi}{4}\operatorname{CarlsonHypergeometricR}(\frac{1}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack y, z\bigr\rbrack)$$
 
-**Holds when** $y\in\C\setminus\lparen-\infty, 0\rbrack\land z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $y\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`b4a735` · Fungrim entry ↗](https://fungrim.org/entry/b4a735)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 0, 1, 1)=\infty$$
+$$\operatorname{CarlsonRJ}(0, 0, 1, 1)=\infty$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104960,16 +106630,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 1, x)=\frac{3\pi\mathrm{Hypergeometric2F1}(\frac{1}{2}, \frac{1}{2}, 2, 1-x)}{4x}$$
+$$\operatorname{CarlsonRD}(0, 1, x)=\frac{3\pi}{4x}\operatorname{Hypergeometric2F1}(\frac{1}{2}, \frac{1}{2}, 2, 1-x)$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`bbf003` · Fungrim entry ↗](https://fungrim.org/entry/bbf003)
 
 ---
 
-$$\mathrm{CarlsonRC}(-x, y)=\frac{\frac{\pi}{2}-\mathrm{artanh}(x/(x+y)^{1/2})\imaginaryI}{\sqrt{x+y}}$$
+$$\operatorname{CarlsonRC}(-x, y)=\frac{\frac{\pi}{2}-\mathrm{artanh}(\sqrt{x/(x+y)})\imaginaryI}{\sqrt{x+y}}$$
 
 **Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -104978,7 +106648,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(0, 0, 0)=0$$
+$$\operatorname{CarlsonRG}(0, 0, 0)=0$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -104986,7 +106656,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 1, 2, 2)=\frac{3\sqrt{2}\Gamma(1/4)^2}{16\sqrt{\pi}}-\frac{3\sqrt{2}\pi^{1/2}^{3}}{2\Gamma(1/4)^2}$$
+$$\operatorname{CarlsonRJ}(0, 1, 2, 2)=\frac{3\sqrt{2}\Gamma(1/4)^2}{16\sqrt{\pi}}-\frac{3\sqrt{2}\sqrt{\pi}^{3}}{2\Gamma(1/4)^2}$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -104994,7 +106664,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(1, 1, 1)=1$$
+$$\operatorname{CarlsonRF}(1, 1, 1)=1$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105002,7 +106672,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(0, 16, 16)=\pi$$
+$$\operatorname{CarlsonRG}(0, 16, 16)=\pi$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105010,25 +106680,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(x, y, y)=\begin{cases}\frac{3(\mathrm{CarlsonRC}(x, y)-x^{1/2}/y)}{2(y-x)}&x\ne y\\x^{-(3/2)}&x=y\end{cases}$$
+$$\operatorname{CarlsonRD}(x, y, y)=\begin{cases}\frac{3}{2(y-x)}(\operatorname{CarlsonRC}(x, y)-\frac{\sqrt{x}}{y})&x\ne y\\x^{-3/2}&x=y\end{cases}$$
 
-**Holds when** $x\in\C\land y\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`c85c2f` · Fungrim entry ↗](https://fungrim.org/entry/c85c2f)
 
 ---
 
-$$\mathrm{CarlsonRD}(x, x, x)=x^{-(\frac{3}{2})}$$
+$$\operatorname{CarlsonRD}(x, x, x)=x^{-\frac{3}{2}}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`ccb4d1` · Fungrim entry ↗](https://fungrim.org/entry/ccb4d1)
 
 ---
 
-$$\mathrm{CarlsonRG}(0, 1, 1)=\frac{\pi}{4}$$
+$$\operatorname{CarlsonRG}(0, 1, 1)=\frac{\pi}{4}$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105036,16 +106706,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(0, x, x)=\frac{\pi\sqrt{x}}{4}$$
+$$\operatorname{CarlsonRG}(0, x, x)=\frac{\pi\sqrt{x}}{4}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`cdb587` · Fungrim entry ↗](https://fungrim.org/entry/cdb587)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, -1, -1, -1)=\frac{3\pi\imaginaryI}{4}$$
+$$\operatorname{CarlsonRJ}(0, -1, -1, -1)=\frac{3\pi}{4}\imaginaryI$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105053,7 +106723,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, \imaginaryI, -\imaginaryI)=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}$$
+$$\operatorname{CarlsonRF}(0, \imaginaryI, -\imaginaryI)=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105061,16 +106731,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, y, z)=\frac{1}{2}(\pi\mathrm{CarlsonHypergeometricR}(-(1/2), \bigl\lbrack1/2, 1/2\bigr\rbrack, \bigl\lbrack y, z\bigr\rbrack))$$
+$$\operatorname{CarlsonRF}(0, y, z)=\frac{\pi}{2}\operatorname{CarlsonHypergeometricR}(-\frac{1}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack y, z\bigr\rbrack)$$
 
-**Holds when** $y\in\C\setminus\lparen-\infty, 0\rbrack\land z\in\C\setminus\lparen-\infty, 0\rbrack$.
+**Holds when** $y\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`d0c9ff` · Fungrim entry ↗](https://fungrim.org/entry/d0c9ff)
 
 ---
 
-$$\mathrm{CarlsonRC}(1, 1)=1$$
+$$\operatorname{CarlsonRC}(1, 1)=1$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105078,16 +106748,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(x, y, y, w)=\begin{cases}\frac{3(\mathrm{CarlsonRC}(x, y)-\mathrm{CarlsonRC}(x, w))}{w-y}&y\ne w\\\frac{3(\mathrm{CarlsonRC}(x, y)-x^{1/2}/y)}{2(y-x)}&y=w\land x\ne y\\x^{-(3/2)}&x=y=w\end{cases}$$
+$$\operatorname{CarlsonRJ}(x, y, y, w)=\begin{cases}\frac{3}{w-y}(\operatorname{CarlsonRC}(x, y)-\operatorname{CarlsonRC}(x, w))&y\ne w\\\frac{3}{2(y-x)}(\operatorname{CarlsonRC}(x, y)-\frac{\sqrt{x}}{y})&y=w\land x\ne y\\x^{-3/2}&x=y=w\end{cases}$$
 
-**Holds when** $x\in\C\land y\in\C\land w\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land w\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`d4b12e` · Fungrim entry ↗](https://fungrim.org/entry/d4b12e)
 
 ---
 
-$$\mathrm{CarlsonRG}(1, 2, 2)=\frac{\pi}{4}+\frac{1}{2}$$
+$$\operatorname{CarlsonRG}(1, 2, 2)=\frac{\pi}{4}+\frac{1}{2}$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105095,7 +106765,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, -1, -1)=\frac{3\pi\imaginaryI}{4}$$
+$$\operatorname{CarlsonRD}(0, -1, -1)=\frac{3\pi}{4}\imaginaryI$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105103,7 +106773,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(0, 0, 1)=\frac{1}{2}$$
+$$\operatorname{CarlsonRG}(0, 0, 1)=\frac{1}{2}$$
 
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105111,16 +106781,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(0, 0, x)=\frac{\sqrt{x}}{2}$$
+$$\operatorname{CarlsonRG}(0, 0, x)=\frac{\sqrt{x}}{2}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`d829be` · Fungrim entry ↗](https://fungrim.org/entry/d829be)
 
 ---
 
-$$\mathrm{arcosh}(\frac{x}{y})=\sqrt{x^2-y^2}\mathrm{CarlsonRC}(x^2, y^2)$$
+$$\mathrm{arcosh}(\frac{x}{y})=\sqrt{x^2-y^2}\operatorname{CarlsonRC}(x^2, y^2)$$
 
 **Holds when** $y\in\lparen0, \infty\rparen\land x\in\lbrack y, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -105129,7 +106799,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 1, 0)=\tilde\infty$$
+$$\operatorname{CarlsonRD}(0, 1, 0)=\tilde\infty$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105137,7 +106807,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(-x, -y)=-(\imaginaryI\mathrm{CarlsonRC}(x, y))$$
+$$\operatorname{CarlsonRC}(-x, -y)=-(\imaginaryI\operatorname{CarlsonRC}(x, y))$$
 
 **Holds when** $x\in\lparen0, \infty\rparen\land y\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
@@ -105146,7 +106816,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 1, 1, -1)=\frac{1}{4}(3\times2^{1/2}\ln(1+2^{1/2}))-\frac{3}{2}-\frac{1}{8}(3\sqrt{2}\pi\imaginaryI)$$
+$$\operatorname{CarlsonRJ}(1, 1, 1, -1)=\frac{1}{4}\times3\sqrt{2}\ln(1+\sqrt{2})-\frac{3}{2}-\frac{1}{8}\times3\sqrt{2}\pi\imaginaryI$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105154,16 +106824,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 0, z, w)=\begin{cases}\mathrm{sgn}(\frac{1}{z^{1/2}w})\infty&z\ne0\land w\ne0\\\tilde\infty&\top\end{cases}$$
+$$\operatorname{CarlsonRJ}(0, 0, z, w)=\begin{cases}\operatorname{sgn}(\frac{1}{z^{1/2}w})\infty&z\ne0\land w\ne0\\\tilde\infty&\top\end{cases}$$
 
-**Holds when** $z\in\C\land w\in\C$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}$.
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`e1a3cb` · Fungrim entry ↗](https://fungrim.org/entry/e1a3cb)
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 1, 12\sqrt{2}-16)=\frac{(2+\sqrt{2})\Gamma(1/4)^2}{16\sqrt{\pi}}$$
+$$\operatorname{CarlsonRD}(x, y, z)=\operatorname{CarlsonHypergeometricR}(-\frac{3}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack x, y, z, z, z\bigr\rbrack)$$
+
+**Holds when** $x\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land y\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land(x\ne0\lor y\ne0)$.
+**Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
+Used by the Compute Engine for simplification.
+[`e1a3fb` · Fungrim entry ↗](https://fungrim.org/entry/e1a3fb)
+
+---
+
+$$\operatorname{CarlsonRF}(0, 1, 12\sqrt{2}-16)=\frac{(2+\sqrt{2})\Gamma(1/4)^2}{16\sqrt{\pi}}$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105171,7 +106850,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 0, 0)=\tilde\infty$$
+$$\operatorname{CarlsonRF}(0, 0, 0)=\tilde\infty$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105179,7 +106858,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(0, 1)=\frac{\pi}{2}$$
+$$\operatorname{CarlsonRC}(0, 1)=\frac{\pi}{2}$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105187,16 +106866,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(0, x, -x)=\frac{\Gamma(1/4)^2\begin{cases}1-\imaginaryI&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\1+\imaginaryI&\top\end{cases}}{\sqrt{x}\times4\sqrt{2\pi}}$$
+$$\operatorname{CarlsonRF}(0, x, -x)=\frac{\Gamma(1/4)^2}{\sqrt{x}\times4\sqrt{2\pi}}\begin{cases}1-\imaginaryI&\Im(x)\lt0\lor\Im(x)=0\land\Re(x)\ge0\\1+\imaginaryI&\top\end{cases}$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`e54e61` · Fungrim entry ↗](https://fungrim.org/entry/e54e61)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 1, 1, 0)=\tilde\infty$$
+$$\operatorname{CarlsonRJ}(0, 1, 1, 0)=\tilde\infty$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105204,16 +106883,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(0, x, 1)=\frac{1}{4}(\pi\mathrm{Hypergeometric2F1}(-(1/2), \frac{1}{2}, 1, 1-x))$$
+$$\operatorname{CarlsonRJ}(x, y, z, w)=\operatorname{CarlsonHypergeometricR}(-\frac{3}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack x, y, z, w, w\bigr\rbrack)$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land y\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land w\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land(x\ne0\land y\ne0\lor x\ne0\land z\ne0\lor y\ne0\land z\ne0)$.
+**Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
+Used by the Compute Engine for simplification.
+[`e93f43` · Fungrim entry ↗](https://fungrim.org/entry/e93f43)
+
+---
+
+$$\operatorname{CarlsonRG}(0, x, 1)=\frac{\pi}{4}\operatorname{Hypergeometric2F1}(-\frac{1}{2}, \frac{1}{2}, 1, 1-x)$$
+
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`e98dd0` · Fungrim entry ↗](https://fungrim.org/entry/e98dd0)
 
 ---
 
-$$\mathrm{CarlsonRJ}(1, 1, 1, 1)=1$$
+$$\operatorname{CarlsonRJ}(1, 1, 1, 1)=1$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105221,7 +106909,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(1, 2)=\frac{\pi}{4}$$
+$$\operatorname{CarlsonRC}(1, 2)=\frac{\pi}{4}$$
 
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105229,25 +106917,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRC}(1, 1+y)=\begin{cases}\frac{\arctan(y^{1/2})}{\sqrt{y}}&y\ne0\\1&y=0\end{cases}$$
+$$\operatorname{CarlsonRC}(1, 1+y)=\begin{cases}\frac{\arctan(y^{1/2})}{\sqrt{y}}&y\ne0\\1&y=0\end{cases}$$
 
-**Holds when** $y\in\C$.
+**Holds when** $y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`eb1d4f` · Fungrim entry ↗](https://fungrim.org/entry/eb1d4f)
 
 ---
 
-$$\mathrm{CarlsonRF}(x, x, y)=\mathrm{CarlsonRC}(y, x)$$
+$$\operatorname{CarlsonRF}(x, x, y)=\operatorname{CarlsonRC}(y, x)$$
 
-**Holds when** $x\in\C\land y\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind; **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`ebaa1a` · Fungrim entry ↗](https://fungrim.org/entry/ebaa1a)
 
 ---
 
-$$\mathrm{CarlsonRD}(2, 2, 1)=3-\frac{3\pi}{4}$$
+$$\operatorname{CarlsonRD}(2, 2, 1)=3-\frac{3\pi}{4}$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105255,16 +106943,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(0, 0, z)=\begin{cases}\mathrm{sgn}(\frac{1}{z^{1/2}^{3}})\infty&z\ne0\\\tilde\infty&\top\end{cases}$$
+$$\operatorname{CarlsonRD}(0, 0, z)=\begin{cases}\operatorname{sgn}(\frac{1}{z^{3/2}})\infty&z\ne0\\\tilde\infty&\top\end{cases}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`f07e9d` · Fungrim entry ↗](https://fungrim.org/entry/f07e9d)
 
 ---
 
-$$\mathrm{CarlsonRF}(0, 1, -1)=\frac{\Gamma(1/4)^2(1-\imaginaryI)}{4\sqrt{2\pi}}$$
+$$\operatorname{CarlsonRF}(0, 1, -1)=\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}(1-\imaginaryI)$$
 
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105272,7 +106960,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 0, 0, 1)=\tilde\infty$$
+$$\operatorname{CarlsonRJ}(0, 0, 0, 1)=\tilde\infty$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105280,16 +106968,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRF}(x, y, z)=\mathrm{CarlsonRF}(x, z, y)=\mathrm{CarlsonRF}(y, x, z)=\mathrm{CarlsonRF}(y, z, x)=\mathrm{CarlsonRF}(z, x, y)=\mathrm{CarlsonRF}(z, y, x)$$
+$$\operatorname{CarlsonRF}(x, y, z)=\operatorname{CarlsonRF}(x, z, y)=\operatorname{CarlsonRF}(y, x, z)=\operatorname{CarlsonRF}(y, z, x)=\operatorname{CarlsonRF}(z, x, y)=\operatorname{CarlsonRF}(z, y, x)$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C$.
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for expansion.
 [`f29729` · Fungrim entry ↗](https://fungrim.org/entry/f29729)
 
 ---
 
-$$\mathrm{CarlsonRD}(1, 1, 2)=3\ln(1+\sqrt{2})-\frac{3\sqrt{2}}{2}$$
+$$\operatorname{CarlsonRD}(1, 1, 2)=3\ln(1+\sqrt{2})-\frac{3\sqrt{2}}{2}$$
 
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105297,7 +106985,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRD}(-x, -y, -z)=\imaginaryI\mathrm{CarlsonRD}(x, y, z)$$
+$$\operatorname{CarlsonRD}(-x, -y, -z)=\imaginaryI\operatorname{CarlsonRD}(x, y, z)$$
 
 **Holds when** $x\in\lparen0, \infty\rbrack\land y\in\lparen0, \infty\rbrack\land z\in\lparen0, \infty\rbrack$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
@@ -105306,16 +106994,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(\mathrm{lamda}x, \mathrm{lamda}y, \mathrm{lamda}z)=\sqrt{\mathrm{lamda}}\mathrm{CarlsonRG}(x, y, z)$$
+$$\operatorname{CarlsonRJ}(0, x, x, w)=\frac{3\pi}{2(x\sqrt{w}+w\sqrt{x})}$$
 
-**Holds when** $x\in\C\land y\in\C\land z\in\C\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
+**Holds when** $x\in\mathbb{C}\land w\in\mathbb{C}\land(x\notin\lparen-\infty, 0\rparen\lor\Im(w)\ge0)$.
+**Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
+Used by the Compute Engine for simplification.
+[`f6b4a2` · Fungrim entry ↗](https://fungrim.org/entry/f6b4a2)
+
+---
+
+$$\operatorname{CarlsonRG}(\mathrm{lamda}x, \mathrm{lamda}y, \mathrm{lamda}z)=\sqrt{\mathrm{lamda}}\operatorname{CarlsonRG}(x, y, z)$$
+
+**Holds when** $x\in\mathbb{C}\land y\in\mathbb{C}\land z\in\mathbb{C}\land\mathrm{lamda}\in\lparen0, \infty\rparen$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`f9ca94` · Fungrim entry ↗](https://fungrim.org/entry/f9ca94)
 
 ---
 
-$$\mathrm{CarlsonRJ}(0, 0, -1, 1)=-(\imaginaryI\infty)$$
+$$\operatorname{CarlsonRJ}(0, 0, -1, 1)=-(\imaginaryI\infty)$$
 
 **Symbols:** **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
@@ -105323,18 +107020,18 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{CarlsonRG}(x, y, z)=\mathrm{CarlsonHypergeometricR}(\frac{1}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack x, y, z\bigr\rbrack)$$
+$$\operatorname{CarlsonRG}(x, y, z)=\operatorname{CarlsonHypergeometricR}(\frac{1}{2}, \bigl\lbrack\frac{1}{2}, \frac{1}{2}, \frac{1}{2}\bigr\rbrack, \bigl\lbrack x, y, z\bigr\rbrack)$$
 
-**Holds when** $x\in\C\setminus\lparen-\infty, 0\rparen\land y\in\C\setminus\lparen-\infty, 0\rparen\land z\in\C\setminus\lparen-\infty, 0\rparen$.
+**Holds when** $x\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land y\in\mathbb{C}\setminus\lparen-\infty, 0\rparen\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rparen$.
 **Symbols:** **CarlsonHypergeometricR** — Carlson multivariate hypergeometric function; **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`fda084` · Fungrim entry ↗](https://fungrim.org/entry/fda084)
 
 ---
 
-$$\mathrm{CarlsonRC}(0, y)=\begin{cases}\frac{\pi}{2\sqrt{y}}&y\ne0\\\tilde\infty&y=0\end{cases}$$
+$$\operatorname{CarlsonRC}(0, y)=\begin{cases}\frac{\pi}{2\sqrt{y}}&y\ne0\\\tilde\infty&y=0\end{cases}$$
 
-**Holds when** $y\in\C$.
+**Holds when** $y\in\mathbb{C}$.
 **Symbols:** **CarlsonRC** — Degenerate Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`ff58cf` · Fungrim entry ↗](https://fungrim.org/entry/ff58cf)
@@ -105343,7 +107040,7 @@ Used by the Compute Engine for simplification.
 
 ## Legendre elliptic integrals
 
-$$\mathrm{IncompleteEllipticF}(\frac{-\pi}{2}, 1)=-\infty$$
+$$\operatorname{IncompleteEllipticF}(-\frac{\pi}{2}, 1)=-\infty$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105351,55 +107048,55 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticPi}(1, 0)=\tilde\infty$$
+$$\operatorname{EllipticPi}(1, 0)=\tilde\infty$$
 
 Used by the Compute Engine for simplification.
 [`061c49` · Fungrim entry ↗](https://fungrim.org/entry/061c49)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\arcsin(\frac{1}{m^{1/2}}), m)=\frac{\mathrm{EllipticK}(\frac{1}{m})}{\sqrt{m}}$$
+$$\operatorname{IncompleteEllipticF}(\arcsin(\frac{1}{m^{1/2}}), m)=\frac{\operatorname{EllipticK}(\frac{1}{m})}{\sqrt{m}}$$
 
-**Holds when** $m\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $m\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`087a7c` · Fungrim entry ↗](https://fungrim.org/entry/087a7c)
 
 ---
 
-$$\mathrm{EllipticK}(\frac{1}{2}(1+\sqrt{3}\imaginaryI))=\frac{\exp(\frac{\imaginaryI\pi}{12})\sqrt[4]{3}\Gamma(1/3)^3}{2^{\frac{7}{3}}\pi}$$
+$$\operatorname{EllipticK}(\frac{1}{2}(1+\sqrt{3}\imaginaryI))=\frac{\exponentialE^{\frac{\imaginaryI\pi}{12}}\sqrt[4]{3}\Gamma(1/3)^3}{2^{\frac{7}{3}}\pi}$$
 
 Used by the Compute Engine for simplification.
 [`0abbe1` · Fungrim entry ↗](https://fungrim.org/entry/0abbe1)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{2}, m)=\mathrm{EllipticK}(m)$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{2}, m)=\operatorname{EllipticK}(m)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`0b8fd6` · Fungrim entry ↗](https://fungrim.org/entry/0b8fd6)
 
 ---
 
-$$\mathrm{EllipticK}(m)=\mathrm{CarlsonRF}(0, 1-m, 1)$$
+$$\operatorname{EllipticK}(m)=\operatorname{CarlsonRF}(0, 1-m, 1)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`0cc11f` · Fungrim entry ↗](https://fungrim.org/entry/0cc11f)
 
 ---
 
-$$\mathrm{EllipticPi}(\frac{1}{2}, 0)=\frac{\pi\sqrt{2}}{2}$$
+$$\operatorname{EllipticPi}(\frac{1}{2}, 0)=\frac{\pi\sqrt{2}}{2}$$
 
 Used by the Compute Engine for simplification.
 [`124d02` · Fungrim entry ↗](https://fungrim.org/entry/124d02)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{2}, 1)=\infty$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{2}, 1)=\infty$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105407,63 +107104,63 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticE}(m)=\frac{1}{2}(\pi\mathrm{Hypergeometric2F1}(-(1/2), \frac{1}{2}, 1, m))$$
+$$\operatorname{EllipticE}(m)=\frac{\pi}{2}\operatorname{Hypergeometric2F1}(-\frac{1}{2}, \frac{1}{2}, 1, m)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`16d2e1` · Fungrim entry ↗](https://fungrim.org/entry/16d2e1)
 
 ---
 
-$$\mathrm{EllipticK}(\frac{1}{2}(1-3^{1/2}\imaginaryI))=\frac{\exp(-((\imaginaryI\pi)/12))\sqrt[4]{3}\Gamma(1/3)^3}{2^{\frac{7}{3}}\pi}$$
+$$\operatorname{EllipticK}(\frac{1}{2}(1-\sqrt{3}\imaginaryI))=\frac{\exponentialE^{-(\imaginaryI\pi)/12}\sqrt[4]{3}\Gamma(1/3)^3}{2^{\frac{7}{3}}\pi}$$
 
 Used by the Compute Engine for simplification.
 [`175b7a` · Fungrim entry ↗](https://fungrim.org/entry/175b7a)
 
 ---
 
-$$\mathrm{EllipticPi}(0, 1)=\infty$$
+$$\operatorname{EllipticPi}(0, 1)=\infty$$
 
 Used by the Compute Engine for simplification.
 [`18e226` · Fungrim entry ↗](https://fungrim.org/entry/18e226)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi}{2}, m)=\mathrm{EllipticE}(m)$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi}{2}, m)=\operatorname{EllipticE}(m)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`1b881e` · Fungrim entry ↗](https://fungrim.org/entry/1b881e)
 
 ---
 
-$$\mathrm{EllipticE}(0)=\frac{\pi}{2}$$
+$$\operatorname{EllipticE}(0)=\frac{\pi}{2}$$
 
 Used by the Compute Engine for simplification.
 [`1d62a7` · Fungrim entry ↗](https://fungrim.org/entry/1d62a7)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi k}{2}, 1)=k$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi k}{2}, 1)=k$$
 
-**Holds when** $k\in\Z$.
+**Holds when** $k\in\mathbb{Z}$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`2245df` · Fungrim entry ↗](https://fungrim.org/entry/2245df)
 
 ---
 
-$$\mathrm{IncompleteEllipticPi}(n, -\phi, m)=-\mathrm{IncompleteEllipticPi}(n, \phi, m)$$
+$$\operatorname{IncompleteEllipticPi}(n, -\phi, m)=-\operatorname{IncompleteEllipticPi}(n, \phi, m)$$
 
-**Holds when** $n\in\C\land\phi\in\C\land m\in\C$.
+**Holds when** $n\in\mathbb{C}\land\phi\in\mathbb{C}\land m\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticPi** — Legendre incomplete elliptic integral of the third kind.
 Used by the Compute Engine for expansion.
 [`255d81` · Fungrim entry ↗](https://fungrim.org/entry/255d81)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi}{2}, -1)=\sqrt{2}(\frac{\Gamma(1/4)^2}{8\sqrt{\pi}}+\frac{\sqrt{\pi}^{3}}{\Gamma(1/4)^2})$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi}{2}, -1)=\sqrt{2}(\frac{\Gamma(1/4)^2}{8\sqrt{\pi}}+\frac{\sqrt{\pi}^{3}}{\Gamma(1/4)^2})$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105471,23 +107168,23 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticK}((3-2\times2^{1/2})^2)=\frac{(2+\sqrt{2})\Gamma(1/4)^2}{16\sqrt{\pi}}$$
+$$\operatorname{EllipticK}((3-2\sqrt{2})^2)=\frac{(2+\sqrt{2})\Gamma(1/4)^2}{16\sqrt{\pi}}$$
 
 Used by the Compute Engine for simplification.
 [`2991b5` · Fungrim entry ↗](https://fungrim.org/entry/2991b5)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{-\pi}{2}, m)=-\mathrm{EllipticE}(m)$$
+$$\operatorname{IncompleteEllipticE}(-\frac{\pi}{2}, m)=-\operatorname{EllipticE}(m)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`2ef763` · Fungrim entry ↗](https://fungrim.org/entry/2ef763)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi}{3}, 1)=\frac{\sqrt{3}}{2}$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi}{3}, 1)=\frac{\sqrt{3}}{2}$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105495,60 +107192,60 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticE}(\frac{1}{2})=\frac{\Gamma(1/4)^2}{8\sqrt{\pi}}+\frac{\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{EllipticE}(\frac{1}{2})=\frac{\Gamma(1/4)^2}{8\sqrt{\pi}}+\frac{\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 Used by the Compute Engine for simplification.
 [`3b272e` · Fungrim entry ↗](https://fungrim.org/entry/3b272e)
 
 ---
 
-$$\mathrm{EllipticPi}(0, \frac{1}{2})=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}$$
+$$\operatorname{EllipticPi}(0, \frac{1}{2})=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}$$
 
 Used by the Compute Engine for simplification.
 [`3c4979` · Fungrim entry ↗](https://fungrim.org/entry/3c4979)
 
 ---
 
-$$\mathrm{EllipticK}(\frac{1}{2}-\frac{3^{1/2}}{4})=\frac{\sqrt[4]{3}\Gamma(1/3)^3}{4\sqrt[3]{2}\pi}$$
+$$\operatorname{EllipticK}(\frac{1}{2}-\frac{\sqrt{3}}{4})=\frac{\sqrt[4]{3}\Gamma(1/3)^3}{4\sqrt[3]{2}\pi}$$
 
 Used by the Compute Engine for simplification.
 [`40a376` · Fungrim entry ↗](https://fungrim.org/entry/40a376)
 
 ---
 
-$$\mathrm{EllipticE}(m)=\frac{1}{3}((1-m)(\mathrm{CarlsonRD}(0, 1-m, 1)+\mathrm{CarlsonRD}(0, 1, 1-m)))$$
+$$\operatorname{EllipticE}(m)=\frac{1-m}{3}(\operatorname{CarlsonRD}(0, 1-m, 1)+\operatorname{CarlsonRD}(0, 1, 1-m))$$
 
-**Holds when** $m\in\C\land m\ne1$.
+**Holds when** $m\in\mathbb{C}\land m\ne1$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`41cf8e` · Fungrim entry ↗](https://fungrim.org/entry/41cf8e)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(0, m)=0$$
+$$\operatorname{IncompleteEllipticF}(0, m)=0$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`4268fc` · Fungrim entry ↗](https://fungrim.org/entry/4268fc)
 
 ---
 
-$$\mathrm{EllipticK}(1)=\infty$$
+$$\operatorname{EllipticK}(1)=\infty$$
 
 Used by the Compute Engine for simplification.
 [`45b157` · Fungrim entry ↗](https://fungrim.org/entry/45b157)
 
 ---
 
-$$\mathrm{EllipticK}(\frac{1}{8}(4-3\times2^{1/2}))=\frac{\Gamma(1/4)^2}{4\sqrt[4]{2}\sqrt{\pi}}$$
+$$\operatorname{EllipticK}(\frac{1}{8}(4-3\sqrt{2}))=\frac{\Gamma(1/4)^2}{4\sqrt[4]{2}\sqrt{\pi}}$$
 
 Used by the Compute Engine for simplification.
 [`4b040d` · Fungrim entry ↗](https://fungrim.org/entry/4b040d)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi}{4}, 2)=\frac{\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi}{4}, 2)=\frac{\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105556,7 +107253,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi}{2}, 0)=\frac{\pi}{2}$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi}{2}, 0)=\frac{\pi}{2}$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105564,97 +107261,106 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticE}(m)-(1-m)\mathrm{EllipticK}(m)=\frac{1}{3}(m\times(1-m)\mathrm{CarlsonRD}(0, 1, 1-m))$$
+$$\operatorname{EllipticE}(m)-(1-m)\operatorname{EllipticK}(m)=\frac{m\times(1-m)}{3}\operatorname{CarlsonRD}(0, 1, 1-m)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`55d23d` · Fungrim entry ↗](https://fungrim.org/entry/55d23d)
 
 ---
 
-$$\mathrm{EllipticE}(2)=\frac{\sqrt{2}\sqrt{\pi}^{3}(1+\imaginaryI)}{\Gamma(1/4)^2}$$
+$$\operatorname{EllipticE}(2)=\frac{\sqrt{2}\sqrt{\pi}^{3}}{\Gamma(1/4)^2}(1+\imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 [`5d2c01` · Fungrim entry ↗](https://fungrim.org/entry/5d2c01)
 
 ---
 
-$$\mathrm{EllipticPi}(n, 0)=(\pi)(2\sqrt{1-n})^{-1}$$
+$$\operatorname{EllipticPi}(n, 0)=\frac{\pi}{2\sqrt{1-n}}$$
 
-**Holds when** $n\in\C$.
+**Holds when** $n\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`5d8804` · Fungrim entry ↗](https://fungrim.org/entry/5d8804)
 
 ---
 
-$$\mathrm{IncompleteEllipticPi}(n, \phi+k\pi, m)=\mathrm{IncompleteEllipticPi}(n, \phi, m)+2k\mathrm{EllipticPi}(n, m)$$
+$$\operatorname{IncompleteEllipticPi}(n, \phi+k\pi, m)=\operatorname{IncompleteEllipticPi}(n, \phi, m)+2k\operatorname{EllipticPi}(n, m)$$
 
-**Holds when** $n\in\C\land\phi\in\C\land m\in\C\land k\in\Z\land n\ne1\land m\ne1$.
+**Holds when** $n\in\mathbb{C}\land\phi\in\mathbb{C}\land m\in\mathbb{C}\land k\in\mathbb{Z}\land n\ne1\land m\ne1$.
 **Symbols:** **IncompleteEllipticPi** — Legendre incomplete elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`5f84d9` · Fungrim entry ↗](https://fungrim.org/entry/5f84d9)
 
 ---
 
-$$\mathrm{EllipticPi}(0, 0)=\frac{\pi}{2}$$
+$$\operatorname{EllipticPi}(0, 0)=\frac{\pi}{2}$$
 
 Used by the Compute Engine for simplification.
 [`618a54` · Fungrim entry ↗](https://fungrim.org/entry/618a54)
 
 ---
 
-$$\mathrm{EllipticK}(2)=\frac{\Gamma(1/4)^2(1-\imaginaryI)}{4\sqrt{2\pi}}$$
+$$\operatorname{EllipticK}(2)=\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}(1-\imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 [`630eca` · Fungrim entry ↗](https://fungrim.org/entry/630eca)
 
 ---
 
-$$\mathrm{EllipticE}(m)=2\mathrm{CarlsonRG}(0, 1-m, 1)$$
+$$\operatorname{EllipticE}(m)=2\operatorname{CarlsonRG}(0, 1-m, 1)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **CarlsonRG** — Carlson symmetric elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`6520e7` · Fungrim entry ↗](https://fungrim.org/entry/6520e7)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\phi+k\pi, m)=\mathrm{IncompleteEllipticF}(\phi, m)+2k\mathrm{EllipticK}(m)$$
+$$\operatorname{IncompleteEllipticF}(\phi+k\pi, m)=\operatorname{IncompleteEllipticF}(\phi, m)+2k\operatorname{EllipticK}(m)$$
 
-**Holds when** $\phi\in\C\land m\in\C\land k\in\Z\land m\ne1$.
+**Holds when** $\phi\in\mathbb{C}\land m\in\mathbb{C}\land k\in\mathbb{Z}\land m\ne1$.
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`685126` · Fungrim entry ↗](https://fungrim.org/entry/685126)
 
 ---
 
-$$\mathrm{EllipticK}(\overline{m})=\overline{\mathrm{EllipticK}(m)}$$
+$$\operatorname{EllipticK}(\overline{m})=\overline{\operatorname{EllipticK}(m)}$$
 
-**Holds when** $m\in\C\setminus\lparen1, \infty\rparen$.
+**Holds when** $m\in\mathbb{C}\setminus\lparen1, \infty\rparen$.
 Used by the Compute Engine for expansion.
 [`713966` · Fungrim entry ↗](https://fungrim.org/entry/713966)
 
 ---
 
-$$2\mathrm{EllipticE}(m)-\mathrm{EllipticK}(m)=\frac{1}{2}(\pi\mathrm{Hypergeometric2F1}(-(1/2), \frac{3}{2}, 1, m))$$
+$$2\operatorname{EllipticE}(m)-\operatorname{EllipticK}(m)=\frac{\pi}{2}\operatorname{Hypergeometric2F1}(-\frac{1}{2}, \frac{3}{2}, 1, m)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`752619` · Fungrim entry ↗](https://fungrim.org/entry/752619)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{-\pi}{2}, m)=-\mathrm{EllipticK}(m)$$
+$$\operatorname{IncompleteEllipticE}(\phi, 1)=\sin(\phi)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $\phi\in\mathbb{C}\land(\Re(\phi)\in\lbrack-\frac{\pi}{2}, \frac{\pi}{2}\rparen\lor\phi=\frac{\pi}{2})$.
+**Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
+Used by the Compute Engine for simplification.
+[`75e141` · Fungrim entry ↗](https://fungrim.org/entry/75e141)
+
+---
+
+$$\operatorname{IncompleteEllipticF}(-\frac{\pi}{2}, m)=-\operatorname{EllipticK}(m)$$
+
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`81f7db` · Fungrim entry ↗](https://fungrim.org/entry/81f7db)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{4}, 2)=\frac{\sqrt{2}\Gamma(1/4)^2}{8\sqrt{\pi}}$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{4}, 2)=\frac{\sqrt{2}\Gamma(1/4)^2}{8\sqrt{\pi}}$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105662,80 +107368,80 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticE}(\overline{m})=\overline{\mathrm{EllipticE}(m)}$$
+$$\operatorname{EllipticE}(\overline{m})=\overline{\operatorname{EllipticE}(m)}$$
 
-**Holds when** $m\in\C\setminus\lparen1, \infty\rparen$.
+**Holds when** $m\in\mathbb{C}\setminus\lparen1, \infty\rparen$.
 Used by the Compute Engine for expansion.
 [`8e5c81` · Fungrim entry ↗](https://fungrim.org/entry/8e5c81)
 
 ---
 
-$$\mathrm{IncompleteEllipticPi}(n, \phi, m)=\sin(\phi)\mathrm{CarlsonRF}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1)+\frac{1}{3}(n\sin(\phi)^3)\mathrm{CarlsonRJ}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1, 1-n\sin(\phi)^2)$$
+$$\operatorname{IncompleteEllipticPi}(n, \phi, m)=\sin(\phi)\operatorname{CarlsonRF}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1)+\frac{n}{3}\sin(\phi)^3\operatorname{CarlsonRJ}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1, 1-n\sin(\phi)^2)$$
 
-**Holds when** $n\in\C\land\phi\in\C\land m\in\C\land\frac{-\pi}{2}\le\Re(\phi)\le\frac{\pi}{2}$.
+**Holds when** $n\in\mathbb{C}\land\phi\in\mathbb{C}\land m\in\mathbb{C}\land-\frac{\pi}{2}\le\Re(\phi)\le\frac{\pi}{2}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind; **IncompleteEllipticPi** — Legendre incomplete elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`8f4e31` · Fungrim entry ↗](https://fungrim.org/entry/8f4e31)
 
 ---
 
-$$\mathrm{EllipticPi}(m, m)=\frac{\mathrm{EllipticE}(m)}{1-m}$$
+$$\operatorname{EllipticPi}(m, m)=\frac{\operatorname{EllipticE}(m)}{1-m}$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`9227bf` · Fungrim entry ↗](https://fungrim.org/entry/9227bf)
 
 ---
 
-$$\mathrm{EllipticK}(m)-\mathrm{EllipticE}(m)=\frac{1}{3}(m\mathrm{CarlsonRD}(0, 1-m, 1))$$
+$$\operatorname{EllipticK}(m)-\operatorname{EllipticE}(m)=\frac{m}{3}\operatorname{CarlsonRD}(0, 1-m, 1)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for expansion.
 [`94f646` · Fungrim entry ↗](https://fungrim.org/entry/94f646)
 
 ---
 
-$$\mathrm{EllipticE}(1)=1$$
+$$\operatorname{EllipticE}(1)=1$$
 
 Used by the Compute Engine for simplification.
 [`958a3f` · Fungrim entry ↗](https://fungrim.org/entry/958a3f)
 
 ---
 
-$$\mathrm{EllipticPi}(\frac{1}{2}, \frac{1}{2})=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}+\frac{2\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
+$$\operatorname{EllipticPi}(\frac{1}{2}, \frac{1}{2})=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}+\frac{2\sqrt{\pi}^{3}}{\Gamma(1/4)^2}$$
 
 Used by the Compute Engine for simplification.
 [`9b0385` · Fungrim entry ↗](https://fungrim.org/entry/9b0385)
 
 ---
 
-$$\mathrm{EllipticPi}(n, m)=\mathrm{CarlsonRF}(0, 1-m, 1)+\frac{1}{3}(n\mathrm{CarlsonRJ}(0, 1-m, 1, 1-n))$$
+$$\operatorname{EllipticPi}(n, m)=\operatorname{CarlsonRF}(0, 1-m, 1)+\frac{n}{3}\operatorname{CarlsonRJ}(0, 1-m, 1, 1-n)$$
 
-**Holds when** $n\in\C\land m\in\C\land m\ne1$.
+**Holds when** $n\in\mathbb{C}\land m\in\mathbb{C}\land m\ne1$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind; **CarlsonRJ** — Carlson symmetric elliptic integral of the third kind.
 Used by the Compute Engine for simplification.
 [`9ccaef` · Fungrim entry ↗](https://fungrim.org/entry/9ccaef)
 
 ---
 
-$$\mathrm{EllipticE}(-1)=\sqrt{2}(\frac{\Gamma(1/4)^2}{8\sqrt{\pi}}+\frac{\sqrt{\pi}^{3}}{\Gamma(1/4)^2})$$
+$$\operatorname{EllipticE}(-1)=\sqrt{2}(\frac{\Gamma(1/4)^2}{8\sqrt{\pi}}+\frac{\sqrt{\pi}^{3}}{\Gamma(1/4)^2})$$
 
 Used by the Compute Engine for simplification.
 [`9f3474` · Fungrim entry ↗](https://fungrim.org/entry/9f3474)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi k}{2}, m)=k\mathrm{EllipticE}(m)$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi k}{2}, m)=k\operatorname{EllipticE}(m)$$
 
-**Holds when** $m\in\C\land k\in\Z$.
+**Holds when** $m\in\mathbb{C}\land k\in\mathbb{Z}$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`a14442` · Fungrim entry ↗](https://fungrim.org/entry/a14442)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(0, 0)=0$$
+$$\operatorname{IncompleteEllipticE}(0, 0)=0$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105743,7 +107449,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{6}, 1)=\frac{\ln(3)}{2}$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{6}, 1)=\frac{\ln(3)}{2}$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105751,16 +107457,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(-\phi, m)=-\mathrm{IncompleteEllipticE}(\phi, m)$$
+$$\operatorname{IncompleteEllipticE}(-\phi, m)=-\operatorname{IncompleteEllipticE}(\phi, m)$$
 
-**Holds when** $\phi\in\C\land m\in\C$.
+**Holds when** $\phi\in\mathbb{C}\land m\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for expansion.
 [`aa1b8e` · Fungrim entry ↗](https://fungrim.org/entry/aa1b8e)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{6}, 4)=\frac{\mathrm{EllipticK}(\frac{1}{4})}{2}$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{6}, 4)=\frac{\operatorname{EllipticK}(\frac{1}{4})}{2}$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105768,7 +107474,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{2}, -1)=\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{2}, -1)=\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105776,23 +107482,32 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticK}(-1)=\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi k}{2}, m)=k\operatorname{EllipticK}(m)$$
+
+**Holds when** $m\in\mathbb{C}\land k\in\mathbb{Z}\land(k\ne0\lor m\ne1)$.
+**Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
+Used by the Compute Engine for simplification.
+[`afabeb` · Fungrim entry ↗](https://fungrim.org/entry/afabeb)
+
+---
+
+$$\operatorname{EllipticK}(-1)=\frac{\Gamma(1/4)^2}{4\sqrt{2\pi}}$$
 
 Used by the Compute Engine for simplification.
 [`afb22a` · Fungrim entry ↗](https://fungrim.org/entry/afb22a)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(-\phi, m)=-\mathrm{IncompleteEllipticF}(\phi, m)$$
+$$\operatorname{IncompleteEllipticF}(-\phi, m)=-\operatorname{IncompleteEllipticF}(\phi, m)$$
 
-**Holds when** $\phi\in\C\land m\in\C$.
+**Holds when** $\phi\in\mathbb{C}\land m\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for expansion.
 [`b0eb37` · Fungrim entry ↗](https://fungrim.org/entry/b0eb37)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi}{2}, 1)=1$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi}{2}, 1)=1$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105800,31 +107515,31 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticK}(m)=\frac{1}{2}(\pi\mathrm{Hypergeometric2F1}(\frac{1}{2}, \frac{1}{2}, 1, m))$$
+$$\operatorname{EllipticK}(m)=\frac{\pi}{2}\operatorname{Hypergeometric2F1}(\frac{1}{2}, \frac{1}{2}, 1, m)$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`b760d1` · Fungrim entry ↗](https://fungrim.org/entry/b760d1)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\phi, 1)=\begin{cases}\ln(\frac{1+\sin(\phi)}{\cos(\phi)})&(-\pi)/2\le\Re(\phi)\le\pi/2\land\phi\notin\lbrace(-\pi)/2, \pi/2\rbrace\\\mathrm{sgn}(\phi)\infty&\phi\in\lbrace(-\pi)/2, \pi/2\rbrace\\\tilde\infty&\top\end{cases}$$
+$$\operatorname{IncompleteEllipticF}(\phi, 1)=\begin{cases}\ln(\frac{1+\sin(\phi)}{\cos(\phi)})&-\pi/2\le\Re(\phi)\le\pi/2\land\phi\notin\lbrace-\pi/2, \pi/2\rbrace\\\operatorname{sgn}(\phi)\infty&\phi\in\lbrace-\pi/2, \pi/2\rbrace\\\tilde\infty&\top\end{cases}$$
 
-**Holds when** $\phi\in\C$.
+**Holds when** $\phi\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`b7cfb3` · Fungrim entry ↗](https://fungrim.org/entry/b7cfb3)
 
 ---
 
-$$\mathrm{EllipticK}(4\sqrt{3}-7)=\frac{\sqrt{3+2\sqrt{3}}\Gamma(1/3)^3}{2^{\frac{10}{3}}\pi}$$
+$$\operatorname{EllipticK}(4\sqrt{3}-7)=\frac{\sqrt{3+2\sqrt{3}}\Gamma(1/3)^3}{2^{\frac{10}{3}}\pi}$$
 
 Used by the Compute Engine for simplification.
 [`b95ffa` · Fungrim entry ↗](https://fungrim.org/entry/b95ffa)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(0, 0)=0$$
+$$\operatorname{IncompleteEllipticF}(0, 0)=0$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105832,14 +107547,14 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticK}(0)=\frac{\pi}{2}$$
+$$\operatorname{EllipticK}(0)=\frac{\pi}{2}$$
 
 Used by the Compute Engine for simplification.
 [`bb4501` · Fungrim entry ↗](https://fungrim.org/entry/bb4501)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(0, m)=0$$
+$$\operatorname{IncompleteEllipticE}(0, m)=0$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105847,7 +107562,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{2}, 0)=\frac{\pi}{2}$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{2}, 0)=\frac{\pi}{2}$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105855,16 +107570,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\phi+k\pi, m)=\mathrm{IncompleteEllipticE}(\phi, m)+2k\mathrm{EllipticE}(m)$$
+$$\operatorname{IncompleteEllipticE}(\phi+k\pi, m)=\operatorname{IncompleteEllipticE}(\phi, m)+2k\operatorname{EllipticE}(m)$$
 
-**Holds when** $\phi\in\C\land m\in\C\land k\in\Z$.
+**Holds when** $\phi\in\mathbb{C}\land m\in\mathbb{C}\land k\in\mathbb{Z}$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`c28288` · Fungrim entry ↗](https://fungrim.org/entry/c28288)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{3}, 1)=\ln(2+\sqrt{3})$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{3}, 1)=\ln(2+\sqrt{3})$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105872,31 +107587,31 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticK}(\frac{1}{2})=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}$$
+$$\operatorname{EllipticK}(\frac{1}{2})=\frac{\Gamma(1/4)^2}{4\sqrt{\pi}}$$
 
 Used by the Compute Engine for simplification.
 [`cc22bf` · Fungrim entry ↗](https://fungrim.org/entry/cc22bf)
 
 ---
 
-$$\mathrm{EllipticPi}(1, m)=\tilde\infty$$
+$$\operatorname{EllipticPi}(1, m)=\tilde\infty$$
 
-**Holds when** $m\in\C$.
+**Holds when** $m\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`ce4df4` · Fungrim entry ↗](https://fungrim.org/entry/ce4df4)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\phi, 0)=\phi$$
+$$\operatorname{IncompleteEllipticF}(\phi, 0)=\phi$$
 
-**Holds when** $\phi\in\C$.
+**Holds when** $\phi\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`d2adb6` · Fungrim entry ↗](https://fungrim.org/entry/d2adb6)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi}{6}, 1)=\frac{1}{2}$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi}{6}, 1)=\frac{1}{2}$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105904,15 +107619,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EllipticPi}(0, m)=\mathrm{EllipticK}(m)$$
+$$\operatorname{EllipticPi}(0, m)=\operatorname{EllipticK}(m)$$
 
-**Holds when** $m\in\C$.
-Used by the Compute Engine for expansion.
+**Holds when** $m\in\mathbb{C}$.
+Used by the Compute Engine for simplification.
 [`dd67fb` · Fungrim entry ↗](https://fungrim.org/entry/dd67fb)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{-\pi}{2}, 1)=-1$$
+$$\operatorname{IncompleteEllipticE}(-\frac{\pi}{2}, 1)=-1$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105920,24 +107635,24 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\phi, m)=\sin(\phi)\mathrm{CarlsonRF}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1)$$
+$$\operatorname{IncompleteEllipticF}(\phi, m)=\sin(\phi)\operatorname{CarlsonRF}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1)$$
 
-**Holds when** $\phi\in\C\land m\in\C\land\frac{-\pi}{2}\le\Re(\phi)\le\frac{\pi}{2}$.
+**Holds when** $\phi\in\mathbb{C}\land m\in\mathbb{C}\land-\frac{\pi}{2}\le\Re(\phi)\le\frac{\pi}{2}$.
 **Symbols:** **CarlsonRF** — Carlson symmetric elliptic integral of the first kind; **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
 [`e2445d` · Fungrim entry ↗](https://fungrim.org/entry/e2445d)
 
 ---
 
-$$\mathrm{EllipticPi}(n, 1)=\begin{cases}\frac{\infty}{1-n}&n\ne1\\\tilde\infty&n=1\end{cases}$$
+$$\operatorname{EllipticPi}(n, 1)=\begin{cases}\frac{\infty}{1-n}&n\ne1\\\tilde\infty&n=1\end{cases}$$
 
-**Holds when** $n\in\C$.
+**Holds when** $n\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`e9c797` · Fungrim entry ↗](https://fungrim.org/entry/e9c797)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\frac{\pi}{6}, 4)=2\mathrm{EllipticE}(\frac{1}{4})-\frac{1}{2}(3\mathrm{EllipticK}(1/4))$$
+$$\operatorname{IncompleteEllipticE}(\frac{\pi}{6}, 4)=2\operatorname{EllipticE}(\frac{1}{4})-\frac{3}{2}\operatorname{EllipticK}(\frac{1}{4})$$
 
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
@@ -105945,43 +107660,43 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\phi, 0)=\phi$$
+$$\operatorname{IncompleteEllipticE}(\phi, 0)=\phi$$
 
-**Holds when** $\phi\in\C$.
+**Holds when** $\phi\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`efc7a4` · Fungrim entry ↗](https://fungrim.org/entry/efc7a4)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\arcsin(\frac{1}{m^{1/2}}), m)=\sqrt{m}(\mathrm{EllipticE}(\frac{1}{m})-(1-\frac{1}{m})\mathrm{EllipticK}(\frac{1}{m}))$$
+$$\operatorname{IncompleteEllipticE}(\arcsin(\frac{1}{m^{1/2}}), m)=\sqrt{m}(\operatorname{EllipticE}(\frac{1}{m})-(1-\frac{1}{m})\operatorname{EllipticK}(\frac{1}{m}))$$
 
-**Holds when** $m\in\C\setminus\lbrace0, 1\rbrace$.
+**Holds when** $m\in\mathbb{C}\setminus\lbrace0, 1\rbrace$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`f0bcb5` · Fungrim entry ↗](https://fungrim.org/entry/f0bcb5)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\phi, 1)=(-1)^{\lfloor\frac{\Re(\phi)}{\pi}+\frac{1}{2}\rfloor}\sin(\phi)+2\lfloor\frac{\Re(\phi)}{\pi}+\frac{1}{2}\rfloor$$
+$$\operatorname{IncompleteEllipticE}(\phi, 1)=(-1)^{\lfloor\frac{\Re(\phi)}{\pi}+\frac{1}{2}\rfloor}\sin(\phi)+2\lfloor\frac{\Re(\phi)}{\pi}+\frac{1}{2}\rfloor$$
 
-**Holds when** $\phi\in\C$.
+**Holds when** $\phi\in\mathbb{C}$.
 **Symbols:** **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`f35a37` · Fungrim entry ↗](https://fungrim.org/entry/f35a37)
 
 ---
 
-$$\mathrm{IncompleteEllipticE}(\phi, m)=\sin(\phi)\mathrm{CarlsonRF}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1)-\frac{1}{3}(m\sin(\phi)^3)\mathrm{CarlsonRD}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1)$$
+$$\operatorname{IncompleteEllipticE}(\phi, m)=\sin(\phi)\operatorname{CarlsonRF}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1)-\frac{m}{3}\sin(\phi)^3\operatorname{CarlsonRD}(\cos(\phi)^2, 1-m\sin(\phi)^2, 1)$$
 
-**Holds when** $\phi\in\C\land m\in\C\land\frac{-\pi}{2}\le\Re(\phi)\le\frac{\pi}{2}$.
+**Holds when** $\phi\in\mathbb{C}\land m\in\mathbb{C}\land-\frac{\pi}{2}\le\Re(\phi)\le\frac{\pi}{2}$.
 **Symbols:** **CarlsonRD** — Degenerate Carlson symmetric elliptic integral of the third kind; **CarlsonRF** — Carlson symmetric elliptic integral of the first kind; **IncompleteEllipticE** — Legendre incomplete elliptic integral of the second kind.
 Used by the Compute Engine for simplification.
 [`f48f54` · Fungrim entry ↗](https://fungrim.org/entry/f48f54)
 
 ---
 
-$$\mathrm{IncompleteEllipticF}(\frac{\pi}{4}, 1)=\ln(1+\sqrt{2})$$
+$$\operatorname{IncompleteEllipticF}(\frac{\pi}{4}, 1)=\ln(1+\sqrt{2})$$
 
 **Symbols:** **IncompleteEllipticF** — Legendre incomplete elliptic integral of the first kind.
 Used by the Compute Engine for simplification.
@@ -105991,117 +107706,117 @@ Used by the Compute Engine for simplification.
 
 ## Weierstrass elliptic functions
 
-$$\mathrm{WeierstrassZeta}(z, \tau)=\frac{\mathrm{JacobiTheta}(1, z, \tau, 1)}{\mathrm{JacobiTheta}(1, z, \tau)}-\frac{\frac{1}{3}(z\mathrm{JacobiTheta}(1, 0, \tau, 3))}{\mathrm{JacobiTheta}(1, 0, \tau, 1)}$$
+$$\operatorname{WeierstrassZeta}(z, \tau)=\frac{\operatorname{JacobiTheta}(1, z, \tau, 1)}{\operatorname{JacobiTheta}(1, z, \tau)}-\frac{z}{3}\frac{\operatorname{JacobiTheta}(1, 0, \tau, 3)}{\operatorname{JacobiTheta}(1, 0, \tau, 1)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)$.
 **Symbols:** **WeierstrassZeta** — Weierstrass zeta function.
 Used by the Compute Engine for simplification.
 [`0207dc` · Fungrim entry ↗](https://fungrim.org/entry/0207dc)
 
 ---
 
-$$z\mapsto\mathrm{WeierstrassSigma}(z, \tau)^{\prime}(z)=\mathrm{WeierstrassZeta}(z, \tau)\mathrm{WeierstrassSigma}(z, \tau)$$
+$$(z\mapsto\operatorname{WeierstrassSigma}(z, \tau))^{\prime}(z)=\operatorname{WeierstrassZeta}(z, \tau)\operatorname{WeierstrassSigma}(z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)$.
 **Symbols:** **WeierstrassSigma** — Weierstrass sigma function; **WeierstrassZeta** — Weierstrass zeta function.
 Used by the Compute Engine for simplification.
 [`0e649f` · Fungrim entry ↗](https://fungrim.org/entry/0e649f)
 
 ---
 
-$$\mathrm{WeierstrassP}(-z, \tau)=\mathrm{WeierstrassP}(z, \tau)$$
+$$\operatorname{WeierstrassP}(-z, \tau)=\operatorname{WeierstrassP}(z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)$.
 **Symbols:** **WeierstrassP** — Weierstrass elliptic function.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`12a9e8` · Fungrim entry ↗](https://fungrim.org/entry/12a9e8)
 
 ---
 
-$$\mathrm{WeierstrassSigma}(-z, \tau)=-\mathrm{WeierstrassSigma}(z, \tau)$$
+$$\operatorname{WeierstrassSigma}(-z, \tau)=-\operatorname{WeierstrassSigma}(z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 **Symbols:** **WeierstrassSigma** — Weierstrass sigma function.
 Used by the Compute Engine for expansion.
 [`23beb5` · Fungrim entry ↗](https://fungrim.org/entry/23beb5)
 
 ---
 
-$$\mathrm{WeierstrassSigma}(z+1, \tau)=-(\exp(2(z+\frac{1}{2})\mathrm{WeierstrassZeta}(1/2, \tau))\mathrm{WeierstrassSigma}(z, \tau))$$
+$$\operatorname{WeierstrassSigma}(z+1, \tau)=-(\exponentialE^{2(z+\frac{1}{2})\operatorname{WeierstrassZeta}(1/2, \tau)}\operatorname{WeierstrassSigma}(z, \tau))$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 **Symbols:** **WeierstrassSigma** — Weierstrass sigma function; **WeierstrassZeta** — Weierstrass zeta function.
 Used by the Compute Engine for simplification.
 [`35403b` · Fungrim entry ↗](https://fungrim.org/entry/35403b)
 
 ---
 
-$$\mathrm{WeierstrassZeta}(-z, \tau)=-\mathrm{WeierstrassZeta}(z, \tau)$$
+$$\operatorname{WeierstrassZeta}(-z, \tau)=-\operatorname{WeierstrassZeta}(z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)$.
 **Symbols:** **WeierstrassZeta** — Weierstrass zeta function.
 Used by the Compute Engine for expansion.
 [`72eb69` · Fungrim entry ↗](https://fungrim.org/entry/72eb69)
 
 ---
 
-$$\mathrm{WeierstrassZeta}(z+\tau, \tau)=\mathrm{WeierstrassZeta}(z, \tau)+\mathrm{WeierstrassZeta}(\frac{\tau}{2}, \tau)$$
+$$\operatorname{WeierstrassZeta}(z+\tau, \tau)=\operatorname{WeierstrassZeta}(z, \tau)+\operatorname{WeierstrassZeta}(\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)$.
 **Symbols:** **WeierstrassZeta** — Weierstrass zeta function.
 Used by the Compute Engine for simplification.
 [`a0c85d` · Fungrim entry ↗](https://fungrim.org/entry/a0c85d)
 
 ---
 
-$$\mathrm{WeierstrassP}(z+m+n\tau, \tau)=\mathrm{WeierstrassP}(z, \tau)$$
+$$\operatorname{WeierstrassP}(z+m+n\tau, \tau)=\operatorname{WeierstrassP}(z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)\land m\in\Z\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)\land m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 **Symbols:** **WeierstrassP** — Weierstrass elliptic function.
 Used by the Compute Engine for simplification.
 [`a95b7e` · Fungrim entry ↗](https://fungrim.org/entry/a95b7e)
 
 ---
 
-$$\mathrm{WeierstrassP}(z, \tau)=\frac{\pi\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(1, z, \tau)}^2-\frac{1}{3}(\pi^2(\mathrm{JacobiTheta}(2, 0, \tau)^4+\mathrm{JacobiTheta}(3, 0, \tau)^4))$$
+$$\operatorname{WeierstrassP}(z, \tau)=(\pi\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\frac{\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(1, z, \tau)})^2-\frac{\pi^2}{3}(\operatorname{JacobiTheta}(2, 0, \tau)^4+\operatorname{JacobiTheta}(3, 0, \tau)^4)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)$.
 **Symbols:** **WeierstrassP** — Weierstrass elliptic function.
 Used by the Compute Engine for simplification.
 [`af0dfc` · Fungrim entry ↗](https://fungrim.org/entry/af0dfc)
 
 ---
 
-$$\mathrm{WeierstrassSigma}(z, \tau)=\frac{\exp(\frac{-z^2/6\mathrm{JacobiTheta}(1, 0, \tau, 3)}{\mathrm{JacobiTheta}(1, 0, \tau, 1)})\mathrm{JacobiTheta}(1, z, \tau)}{\mathrm{JacobiTheta}(1, 0, \tau, 1)}$$
+$$\operatorname{WeierstrassSigma}(z, \tau)=\exponentialE^{-\frac{z^2}{6}\frac{\operatorname{JacobiTheta}(1, 0, \tau, 3)}{\operatorname{JacobiTheta}(1, 0, \tau, 1)}}\frac{\operatorname{JacobiTheta}(1, z, \tau)}{\operatorname{JacobiTheta}(1, 0, \tau, 1)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 **Symbols:** **WeierstrassSigma** — Weierstrass sigma function.
 Used by the Compute Engine for simplification.
 [`b96c9d` · Fungrim entry ↗](https://fungrim.org/entry/b96c9d)
 
 ---
 
-$$\mathrm{WeierstrassSigma}(z+\tau, \tau)=-(\exp(2(z+\frac{\tau}{2})\mathrm{WeierstrassZeta}(\tau/2, \tau))\mathrm{WeierstrassSigma}(z, \tau))$$
+$$\operatorname{WeierstrassSigma}(z+\tau, \tau)=-(\exponentialE^{2(z+\frac{\tau}{2})\operatorname{WeierstrassZeta}(\tau/2, \tau)}\operatorname{WeierstrassSigma}(z, \tau))$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 **Symbols:** **WeierstrassSigma** — Weierstrass sigma function; **WeierstrassZeta** — Weierstrass zeta function.
 Used by the Compute Engine for simplification.
 [`de9f42` · Fungrim entry ↗](https://fungrim.org/entry/de9f42)
 
 ---
 
-$$z\mapsto\mathrm{WeierstrassZeta}(z, \tau)^{\prime}(z)=-\mathrm{WeierstrassP}(z, \tau)$$
+$$(z\mapsto\operatorname{WeierstrassZeta}(z, \tau))^{\prime}(z)=-\operatorname{WeierstrassP}(z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)$.
 **Symbols:** **WeierstrassP** — Weierstrass elliptic function; **WeierstrassZeta** — Weierstrass zeta function.
 Used by the Compute Engine for simplification.
 [`e677fb` · Fungrim entry ↗](https://fungrim.org/entry/e677fb)
 
 ---
 
-$$\mathrm{WeierstrassZeta}(z+1, \tau)=\mathrm{WeierstrassZeta}(z, \tau)+\mathrm{WeierstrassZeta}(\frac{1}{2}, \tau)$$
+$$\operatorname{WeierstrassZeta}(z+1, \tau)=\operatorname{WeierstrassZeta}(z, \tau)+\operatorname{WeierstrassZeta}(\frac{1}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land z\notin\mathrm{Lattice}(1, \tau)$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land z\notin\operatorname{Lattice}(1, \tau)$.
 **Symbols:** **WeierstrassZeta** — Weierstrass zeta function.
 Used by the Compute Engine for simplification.
 [`ffcc0f` · Fungrim entry ↗](https://fungrim.org/entry/ffcc0f)
@@ -106116,70 +107831,70 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-gamma/
 
 # Gamma and related functions
 
-Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **162 identities** for gamma and related functions.
+Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **163 identities** for gamma and related functions.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
 
 - [Barnes G-function](#barnes-g-function) (27)
-- [Beta function](#beta-function) (13)
+- [Beta function](#beta-function) (14)
 - [Digamma function](#digamma-function) (66)
 - [Factorials and binomial coefficients](#factorials-and-binomial-coefficients) (32)
 - [Gamma function](#gamma-function) (24)
 
 ## Barnes G-function
 
-$$\mathrm{LogBarnesG}(1+z)=\frac{1}{2}((\ln(2\pi)-1)z)-\frac{1}{2}((1+\operatorname{EulerGamma})z^2)+\sum_{n=3}^{\infty}\frac{1}{n}((-1)^{n+1}\Zeta(n-1)z^{n})$$
+$$\operatorname{LogBarnesG}(1+z)=(\frac{1}{2}(\ln(2\pi)-1))z-\frac{1+\operatorname{EulerGamma}}{2}z^2+\sum_{n=3}^{\infty}(\frac{1}{n}(-1)^{n+1}\zeta(n-1))z^{n}$$
 
-**Holds when** $z\in\C\land\vert z\vert\lt1$.
+**Holds when** $z\in\mathbb{C}\land\left|z\right|\lt1$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`0ad263` · Fungrim entry ↗](https://fungrim.org/entry/0ad263)
 
 ---
 
-$$\mathrm{BarnesG}(\overline{z})=\overline{\mathrm{BarnesG}(z)}$$
+$$\operatorname{BarnesG}(\overline{z})=\overline{\operatorname{BarnesG}(z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for expansion.
 [`147db6` · Fungrim entry ↗](https://fungrim.org/entry/147db6)
 
 ---
 
-$$\mathrm{LogBarnesG}(1-z)=\mathrm{LogBarnesG}(1+z)-\ln(2\pi)z+\begin{cases}\int_{0}^{\imaginaryI}\!\pi x\cot(\pi x)\, \mathrm{d}x+\int_{\imaginaryI}^{z}\!\pi x\cot(\pi x)\, \mathrm{d}x&-1\lt\Re(z)\lt1\lor\Im(z)\gt0\lor\Im(z)=0\land\Re(z)\lt1\\\int_{0}^{-\imaginaryI}\!\pi x\cot(\pi x)\, \mathrm{d}x+\int_{-\imaginaryI}^{z}\!\pi x\cot(\pi x)\, \mathrm{d}x&-1\lt\Re(z)\lt1\lor\Im(z)\lt0\lor\Im(z)=0\land\Re(z)\gt-1\end{cases}$$
+$$\operatorname{LogBarnesG}(1-z)=\operatorname{LogBarnesG}(1+z)-\ln(2\pi)z+\begin{cases}\int_{0}^{\imaginaryI}\!\pi x\cot(\pi x)\, \differentialD x+\int_{\imaginaryI}^{z}\!\pi x\cot(\pi x)\, \differentialD x&-1\lt\Re(z)\lt1\lor\Im(z)\gt0\lor\Im(z)=0\land\Re(z)\lt1\\\int_{0}^{-\imaginaryI}\!\pi x\cot(\pi x)\, \differentialD x+\int_{-\imaginaryI}^{z}\!\pi x\cot(\pi x)\, \differentialD x&-1\lt\Re(z)\lt1\lor\Im(z)\lt0\lor\Im(z)=0\land\Re(z)\gt-1\end{cases}$$
 
-**Holds when** $z\in\C\land z\notin\Z$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`23ed69` · Fungrim entry ↗](https://fungrim.org/entry/23ed69)
 
 ---
 
-$$\mathrm{BarnesG}(n)=\begin{cases}\prod_{k=1}^{n-2}k!&n\ge1\\0&n\le0\end{cases}$$
+$$\operatorname{BarnesG}(n)=\begin{cases}\prod_{k=1}^{n-2}k!&n\ge1\\0&n\le0\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for simplification.
 [`33f13a` · Fungrim entry ↗](https://fungrim.org/entry/33f13a)
 
 ---
 
-$$\mathrm{LogBarnesG}(z+1)=\mathrm{GammaLn}(z)+\mathrm{LogBarnesG}(z)$$
+$$\operatorname{LogBarnesG}(z+1)=\operatorname{GammaLn}(z)+\operatorname{LogBarnesG}(z)$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`5261e3` · Fungrim entry ↗](https://fungrim.org/entry/5261e3)
 
 ---
 
-$$\mathrm{BarnesG}(1-x)=(-1)^{\lfloor\frac{x-1}{2}\rfloor+1}\mathrm{BarnesG}(1+x)\frac{\vert\sin(\pi x)\vert}{\pi}^{x}\exp(\frac{\Im(\operatorname{Li}_{2}(\exp(2\pi\imaginaryI x)))}{2\pi})$$
+$$\operatorname{BarnesG}(1-x)=(-1)^{\lfloor\frac{x-1}{2}\rfloor+1}\operatorname{BarnesG}(1+x)(\frac{\left|\sin(\pi x)\right|}{\pi})^{x}\exponentialE^{\frac{\Im(\operatorname{Li}_{2}(\exponentialE^{2\pi\imaginaryI x}))}{2\pi}}$$
 
-**Holds when** $x\in\R\land x\notin-\infty..(-1)$.
+**Holds when** $x\in\mathbb{R}\land x\notin-\infty..(-1)$.
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1145/384101.384104)
@@ -106187,27 +107902,27 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{LogBarnesG}(x)=\begin{cases}\ln(\mathrm{BarnesG}(x))&x\gt0\\\ln(\vert\mathrm{BarnesG}(x)\vert)+\frac{1}{2}(\lfloor x\rfloor(\lfloor x\rfloor-1))\pi\imaginaryI&\top\end{cases}$$
+$$\operatorname{LogBarnesG}(x)=\begin{cases}\ln(\operatorname{BarnesG}(x))&x\gt0\\\ln(\left|\operatorname{BarnesG}(x)\right|)+\frac{\lfloor x\rfloor}{2}(\lfloor x\rfloor-1)\pi\imaginaryI&\top\end{cases}$$
 
-**Holds when** $x\in\R\land x\notin\Z_{\le0}$.
+**Holds when** $x\in\mathbb{R}\land x\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **BarnesG** — Barnes G-function; **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`5a11eb` · Fungrim entry ↗](https://fungrim.org/entry/5a11eb)
 
 ---
 
-$$z\mapsto\mathrm{BarnesG}(z)^{\prime}(z)=\mathrm{BarnesG}(z)((z-1)\mathrm{Digamma}(z)-z+\frac{1}{2}(\ln(2\pi)+1))$$
+$$(z\mapsto\operatorname{BarnesG}(z))^{\prime}(z)=\operatorname{BarnesG}(z)((z-1)\operatorname{Digamma}(z)-z+\frac{1}{2}(\ln(2\pi)+1))$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for simplification.
 [`5babc2` · Fungrim entry ↗](https://fungrim.org/entry/5babc2)
 
 ---
 
-$$\mathrm{LogBarnesG}(z+1)=(z\mathrm{GammaLn}(z)+z^2/4)-(\ln(z)\mathrm{BernoulliPolynomial}(2, z))/2-\ln(\mathrm{ConstGlaisher})-\int_{0}^{\infty}\!(\exp(-zx)(1/(1-\exp(-x))-1/x-1/2-x/12))/x^2\, \mathrm{d}x$$
+$$\operatorname{LogBarnesG}(z+1)=(z\operatorname{GammaLn}(z)+z^2/4)-(\ln(z)/2)\operatorname{BernoulliPolynomial}(2, z)-\ln(\mathrm{ConstGlaisher})-\int_{0}^{\infty}\!\frac{\exponentialE^{-zx}}{x^2}(1/(1-\exponentialE^{-x})-1/x-1/2-x/12)\, \differentialD x$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial; **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 **Reference:** [arxiv.org](https://arxiv.org/abs/math/0308086)
@@ -106215,18 +107930,18 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{LogBarnesG}(\overline{z})=\begin{cases}\mathrm{LogBarnesG}(z)&z\in\lparen-\infty, 0\rbrack\\\overline{\mathrm{LogBarnesG}(z)}&\top\end{cases}$$
+$$\operatorname{LogBarnesG}(\overline{z})=\begin{cases}\operatorname{LogBarnesG}(z)&z\in\lparen-\infty, 0\rbrack\\\overline{\operatorname{LogBarnesG}(z)}&\top\end{cases}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`6c6d3e` · Fungrim entry ↗](https://fungrim.org/entry/6c6d3e)
 
 ---
 
-$$\mathrm{LogBarnesG}(z+1)=(\frac{z^2}{4}+z\mathrm{GammaLn}(z+1))-(\frac{z\times(z+1)}{2}+\frac{1}{12})\ln(z)-\ln(\mathrm{ConstGlaisher})+\sum_{n=1}^{N_{var}-1}\frac{\mathrm{BernoulliB}(2n+2)}{2n(2n+1)(2n+2)z^{2n}}+\mathrm{LogBarnesGRemainder}(N_{var}, z)$$
+$$\operatorname{LogBarnesG}(z+1)=(\frac{z^2}{4}+z\operatorname{GammaLn}(z+1))-(\frac{z\times(z+1)}{2}+\frac{1}{12})\ln(z)-\ln(\mathrm{ConstGlaisher})+\sum_{n=1}^{N_{\mathrm{var}}-1}\frac{\operatorname{BernoulliB}(2n+2)}{2n\times(2n+1)(2n+2)z^{2n}}+\operatorname{LogBarnesGRemainder}(N_{\mathrm{var}}, z)$$
 
-**Holds when** $z\in\C\land z\notin\lparen-\infty, 0\rbrack\land N_{var}\in\N^*$.
+**Holds when** $z\in\mathbb{C}\land z\notin\lparen-\infty, 0\rbrack\land N_{\mathrm{var}}\in\mathbb{N}^*$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function; **LogBarnesGRemainder** — Remainder term in asymptotic expansion of logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 **Reference:** [dx.doi.org](https://dx.doi.org/10.1098/rspa.2014.0534)
@@ -106234,25 +107949,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{LogBarnesG}(1-z)=\mathrm{LogBarnesG}(1+z)+\begin{cases}(\pi\imaginaryI(z^2-z+1/6))/2-z\times(\mathrm{GammaLn}(z)+\mathrm{GammaLn}(1-z))-\frac{\imaginaryI\operatorname{Li}_{2}(\exp(2\pi\imaginaryI z))}{2\pi}&0\lt\Re(z)\lt1\lor\Im(z)\gt0\lor\Im(z)=0\land\Re(z)\lt1\\-((\pi\imaginaryI((-z)^2-(-z)+1/6))/2-(-z\times(\mathrm{GammaLn}(-z)+\mathrm{GammaLn}(1-(-z))))-(\imaginaryI\operatorname{Li}_{2}(\exp(-2\pi\imaginaryI z)))/(2\pi))&-1\lt\Re(z)\lt0\lor\Im(z)\lt0\lor\Im(z)=0\land\Re(z)\gt-1\end{cases}$$
+$$\operatorname{LogBarnesG}(1-z)=\operatorname{LogBarnesG}(1+z)+\begin{cases}((\pi\imaginaryI)/2)(z^2-z+1/6)-z\times(\operatorname{GammaLn}(z)+\operatorname{GammaLn}(1-z))-\frac{\imaginaryI}{2\pi}\operatorname{Li}_{2}(\exponentialE^{2\pi\imaginaryI z})&0\lt\Re(z)\lt1\lor\Im(z)\gt0\lor\Im(z)=0\land\Re(z)\lt1\\-(((\pi\imaginaryI)/2)((-z)^2-(-z)+1/6)-(-z\times(\operatorname{GammaLn}(-z)+\operatorname{GammaLn}(1-(-z))))-(\imaginaryI/(2\pi))\operatorname{Li}_{2}(\exponentialE^{-2\pi\imaginaryI z}))&-1\lt\Re(z)\lt0\lor\Im(z)\lt0\lor\Im(z)=0\land\Re(z)\gt-1\end{cases}$$
 
-**Holds when** $z\in\C\land z\notin\Z$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`82b410` · Fungrim entry ↗](https://fungrim.org/entry/82b410)
 
 ---
 
-$$\mathrm{BarnesG}(z+1)=\Gamma(z)\mathrm{BarnesG}(z)$$
+$$\operatorname{BarnesG}(z+1)=\Gamma(z)\operatorname{BarnesG}(z)$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for simplification.
 [`86b3ec` · Fungrim entry ↗](https://fungrim.org/entry/86b3ec)
 
 ---
 
-$$\mathrm{BarnesG}(\frac{1}{2})=\frac{\sqrt[24]{2}\exp(\frac{1}{8})}{\sqrt[4]{\pi}\sqrt{\mathrm{ConstGlaisher}}^{3}}$$
+$$\operatorname{BarnesG}(\frac{1}{2})=\frac{\sqrt[24]{2}\exponentialE^{\frac{1}{8}}}{\sqrt[4]{\pi}\sqrt{\mathrm{ConstGlaisher}}^{3}}$$
 
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for simplification.
@@ -106260,9 +107975,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{LogBarnesG}(z+1)=(\frac{z\times(1-z)}{2}+\frac{1}{2}(z\ln(2\pi))+z\mathrm{GammaLn}(z))-\int_{0}^{z}\!\mathrm{GammaLn}(x)\, \mathrm{d}x$$
+$$\operatorname{LogBarnesG}(z+1)=(\frac{z\times(1-z)}{2}+\frac{z}{2}\ln(2\pi)+z\operatorname{GammaLn}(z))-\int_{0}^{z}\!\operatorname{GammaLn}(x)\, \differentialD x$$
 
-**Holds when** $z\in\C\land z\notin\lparen-\infty, -1\rbrack$.
+**Holds when** $z\in\mathbb{C}\land z\notin\lparen-\infty, -1\rbrack$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 **Reference:** [arxiv.org](https://arxiv.org/abs/math/0308086)
@@ -106270,9 +107985,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{LogBarnesG}(z+1)=\frac{z\times(1-z)}{2}+\frac{1}{2}(z\ln(2\pi))+\int_{0}^{z}\!x\mathrm{Digamma}(x)\, \mathrm{d}x$$
+$$\operatorname{LogBarnesG}(z+1)=\frac{z\times(1-z)}{2}+\frac{z}{2}\ln(2\pi)+\int_{0}^{z}\!x\operatorname{Digamma}(x)\, \differentialD x$$
 
-**Holds when** $z\in\C\land z\notin\lparen-\infty, -1\rbrack$.
+**Holds when** $z\in\mathbb{C}\land z\notin\lparen-\infty, -1\rbrack$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 **Reference:** [arxiv.org](https://arxiv.org/abs/math/0308086)
@@ -106280,45 +107995,45 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\Im(\mathrm{LogBarnesG}(x))=\frac{1}{2}(\lfloor x\rfloor(\lfloor x\rfloor-1)\pi)$$
+$$\Im(\operatorname{LogBarnesG}(x))=(\frac{1}{2}\lfloor x\rfloor(\lfloor x\rfloor-1))\pi$$
 
-**Holds when** $x\in\R\land x\lt0\land x\notin\Z$.
+**Holds when** $x\in\mathbb{R}\land x\lt0\land x\notin\mathbb{Z}$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`a044e1` · Fungrim entry ↗](https://fungrim.org/entry/a044e1)
 
 ---
 
-$$z\mapsto\mathrm{LogBarnesG}(z)^{\prime}(z)=(z-1)\mathrm{Digamma}(z)-z+\frac{1}{2}(\ln(2\pi)+1)$$
+$$(z\mapsto\operatorname{LogBarnesG}(z))^{\prime}(z)=(z-1)\operatorname{Digamma}(z)-z+\frac{1}{2}(\ln(2\pi)+1)$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`af31ae` · Fungrim entry ↗](https://fungrim.org/entry/af31ae)
 
 ---
 
-$$\mathrm{BarnesG}(z)=\exp(\mathrm{LogBarnesG}(z))$$
+$$\operatorname{BarnesG}(z)=\exponentialE^{\operatorname{LogBarnesG}(z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **BarnesG** — Barnes G-function; **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for expansion.
 [`b4355e` · Fungrim entry ↗](https://fungrim.org/entry/b4355e)
 
 ---
 
-$$\mathrm{LogBarnesG}(1-z)=\mathrm{LogBarnesG}(1+z)-\ln(2\pi)z+\int_{0}^{z}\!\pi x\cot(\pi x)\, \mathrm{d}x$$
+$$\operatorname{LogBarnesG}(1-z)=\operatorname{LogBarnesG}(1+z)-\ln(2\pi)z+\int_{0}^{z}\!\pi x\cot(\pi x)\, \differentialD x$$
 
-**Holds when** $z\in\C\land z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
+**Holds when** $z\in\mathbb{C}\land z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`b6017f` · Fungrim entry ↗](https://fungrim.org/entry/b6017f)
 
 ---
 
-$$\mathrm{LogBarnesG}(z+1)=(\frac{1}{4}(z^2(2\ln(z)-3))+\frac{1}{2}(z\ln(2\pi))+\frac{1}{12})-\ln(\mathrm{ConstGlaisher})-\int_{0}^{\infty}\!\frac{x\ln(x^2+z^2)}{\exp(2\pi x)-1}\, \mathrm{d}x$$
+$$\operatorname{LogBarnesG}(z+1)=(\frac{z^2}{4}(2\ln(z)-3)+\frac{1}{2}z\ln(2\pi)+\frac{1}{12})-\ln(\mathrm{ConstGlaisher})-\int_{0}^{\infty}\!\frac{x\ln(x^2+z^2)}{\exponentialE^{2\pi x}-1}\, \differentialD x$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 **Reference:** [arxiv.org](https://arxiv.org/abs/math/0308086)
@@ -106326,7 +108041,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{BarnesG}(\frac{1}{4})=\frac{\exp(3/32-\operatorname{G}/(4\pi))}{\mathrm{ConstGlaisher}^{\frac{9}{8}}\Gamma(1/4)^{\frac{3}{4}}}$$
+$$\operatorname{BarnesG}(\frac{1}{4})=\frac{\exponentialE^{3/32-\operatorname{G}/(4\pi)}}{\mathrm{ConstGlaisher}^{\frac{9}{8}}\Gamma(1/4)^{\frac{3}{4}}}$$
 
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for simplification.
@@ -106334,25 +108049,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{LogBarnesG}(1-x)=\mathrm{LogBarnesG}(1+x)+x\ln(\frac{\vert\sin(\pi x)\vert}{\pi})+\frac{\Im(\operatorname{Li}_{2}(\exp(2\pi\imaginaryI x)))}{2\pi}+\frac{1}{2}(\mathrm{sgn}(x)\lfloor x\rfloor(\lfloor x\rfloor+1)\pi\imaginaryI)$$
+$$\operatorname{LogBarnesG}(1-x)=\operatorname{LogBarnesG}(1+x)+x\ln(\frac{\left|\sin(\pi x)\right|}{\pi})+\frac{\Im(\operatorname{Li}_{2}(\exponentialE^{2\pi\imaginaryI x}))}{2\pi}+\operatorname{sgn}(x)\lfloor x\rfloor(\lfloor x\rfloor+1)\frac{\pi\imaginaryI}{2}$$
 
-**Holds when** $x\in\R\land x\notin\Z$.
+**Holds when** $x\in\mathbb{R}\land x\notin\mathbb{Z}$.
 **Symbols:** **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`d1a0ec` · Fungrim entry ↗](https://fungrim.org/entry/d1a0ec)
 
 ---
 
-$$\mathrm{LogBarnesG}(n)=\begin{cases}\ln(\mathrm{BarnesG}(n))&n\ge1\\-\infty&n\le0\end{cases}$$
+$$\operatorname{LogBarnesG}(n)=\begin{cases}\ln(\operatorname{BarnesG}(n))&n\ge1\\-\infty&n\le0\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **BarnesG** — Barnes G-function; **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`daef08` · Fungrim entry ↗](https://fungrim.org/entry/daef08)
 
 ---
 
-$$\mathrm{BarnesG}(\frac{3}{4})=\frac{\exp(\frac{3}{32}+\frac{\operatorname{G}}{4\pi})\sqrt[4]{\Gamma(\frac{1}{4})}}{\sqrt[8]{2}\sqrt[4]{\pi}\mathrm{ConstGlaisher}^{\frac{9}{8}}}$$
+$$\operatorname{BarnesG}(\frac{3}{4})=\frac{\exponentialE^{\frac{3}{32}+\frac{\operatorname{G}}{4\pi}}\sqrt[4]{\Gamma(\frac{1}{4})}}{\sqrt[8]{2}\sqrt[4]{\pi}\mathrm{ConstGlaisher}^{\frac{9}{8}}}$$
 
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for simplification.
@@ -106360,18 +108075,18 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{LogBarnesG}(z)=(z-1)\mathrm{GammaLn}(z)-\mathrm{HurwitzZeta}(-1, z, 1)+s\mapsto\Zeta(s)^{\prime}(-1)$$
+$$\operatorname{LogBarnesG}(z)=(z-1)\operatorname{GammaLn}(z)-\operatorname{HurwitzZeta}(-1, z, 1)+(s\mapsto\zeta(s))^{\prime}(-1)$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function; **LogBarnesG** — Logarithmic Barnes G-function.
 Used by the Compute Engine for simplification.
 [`e05807` · Fungrim entry ↗](https://fungrim.org/entry/e05807)
 
 ---
 
-$$z\mapsto\mathrm{BarnesG}(z)^{\prime}(n)=\begin{cases}0&n\lt0\\1&n=0\\\frac{1}{2}(\ln(2\pi)-1)&n=1\\\mathrm{BarnesG}(n)(\frac{\ln(2\pi)}{2}+(n-1)(\mathrm{HarmonicNumber}(n-2)-\operatorname{EulerGamma}-1)+\frac{1}{2})&n\ge2\end{cases}$$
+$$(z\mapsto\operatorname{BarnesG}(z))^{\prime}(n)=\begin{cases}0&n\lt0\\1&n=0\\\frac{1}{2}(\ln(2\pi)-1)&n=1\\\operatorname{BarnesG}(n)(\frac{\ln(2\pi)}{2}+(n-1)(\operatorname{HarmonicNumber}(n-2)-\operatorname{EulerGamma}-1)+\frac{1}{2})&n\ge2\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **BarnesG** — Barnes G-function.
 Used by the Compute Engine for simplification.
 [`f50c74` · Fungrim entry ↗](https://fungrim.org/entry/f50c74)
@@ -106380,109 +108095,118 @@ Used by the Compute Engine for simplification.
 
 ## Beta function
 
-$$\Beta(m, n)=\frac{(m-1)!(n-1)!}{((m+n)-1)!}$$
+$$\mathrm{B}(m, n)=\frac{(m-1)!(n-1)!}{((m+n)-1)!}$$
 
-**Holds when** $m\in\N^*\land n\in\N^*$.
+**Holds when** $m\in\mathbb{N}^*\land n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`082a69` · Fungrim entry ↗](https://fungrim.org/entry/082a69)
 
 ---
 
-$$\mathrm{IncompleteBeta}(1, a, b)=\Beta(a, b)$$
+$$\operatorname{IncompleteBeta}(1, a, b)=\mathrm{B}(a, b)$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 **Symbols:** **IncompleteBeta** — Incomplete beta function.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`3141e4` · Fungrim entry ↗](https://fungrim.org/entry/3141e4)
 
 ---
 
-$$\mathrm{IncompleteBetaRegularized}(x, a, b)=1-\mathrm{IncompleteBetaRegularized}(1-x, b, a)$$
+$$\operatorname{IncompleteBetaRegularized}(x, a, b)=1-\operatorname{IncompleteBetaRegularized}(1-x, b, a)$$
 
-**Holds when** $x\in\C\land a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}\land a+b\notin\Z_{\le0}$.
+**Holds when** $x\in\mathbb{C}\land a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land a+b\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **IncompleteBetaRegularized** — Regularized incomplete beta function.
 Used by the Compute Engine for simplification.
 [`315b3d` · Fungrim entry ↗](https://fungrim.org/entry/315b3d)
 
 ---
 
-$$\Beta(n, b)=\begin{cases}\tilde\infty&-b\in0..(n-1)\\(n\binom{(n+b)-1}{n})^{-1}&\top\end{cases}$$
+$$\operatorname{IncompleteBeta}(x, a, b)=\frac{x^{a}}{a}\operatorname{Hypergeometric2F1}(a, 1-b, a+1, x)$$
 
-**Holds when** $n\in\N^*\land b\in\C$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\land x\in\mathbb{C}\setminus\lbrace1\rbrace\land(x\ne0\lor\Re(a)\gt0)$.
+**Symbols:** **IncompleteBeta** — Incomplete beta function.
+Used by the Compute Engine for simplification.
+[`5ec9c0` · Fungrim entry ↗](https://fungrim.org/entry/5ec9c0)
+
+---
+
+$$\mathrm{B}(n, b)=\begin{cases}\tilde\infty&-b\in0..(n-1)\\\frac{1}{n\binom{(n+b)-1}{n}}&\top\end{cases}$$
+
+**Holds when** $n\in\mathbb{N}^*\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`72db94` · Fungrim entry ↗](https://fungrim.org/entry/72db94)
 
 ---
 
-$$\Beta(a, b)=\frac{\Gamma(a)\Gamma(b)}{\Gamma(a+b)}$$
+$$\mathrm{B}(a, b)=\frac{\Gamma(a)\Gamma(b)}{\Gamma(a+b)}$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`888581` · Fungrim entry ↗](https://fungrim.org/entry/888581)
 
 ---
 
-$$\Beta(-n, b)=\begin{cases}\frac{(-1)^{b}}{b\binom{n}{b}}&b\in1..n\\\tilde\infty&\top\end{cases}$$
+$$\mathrm{B}(-n, b)=\begin{cases}\frac{(-1)^{b}}{b\binom{n}{b}}&b\in1..n\\\tilde\infty&\top\end{cases}$$
 
-**Holds when** $n\in\N\land b\in\C$.
+**Holds when** $n\in\mathbb{N}\land b\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`a7dbf6` · Fungrim entry ↗](https://fungrim.org/entry/a7dbf6)
 
 ---
 
-$$\mathrm{IncompleteBeta}(0, a, b)=0$$
+$$\operatorname{IncompleteBeta}(0, a, b)=0$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 **Symbols:** **IncompleteBeta** — Incomplete beta function.
 Used by the Compute Engine for simplification.
 [`ba7baf` · Fungrim entry ↗](https://fungrim.org/entry/ba7baf)
 
 ---
 
-$$\Beta(m, n)=(m\binom{(m+n)-1}{m})^{-1}$$
+$$\mathrm{B}(m, n)=\frac{1}{m\binom{(m+n)-1}{m}}$$
 
-**Holds when** $m\in\N^*\land n\in\N^*$.
+**Holds when** $m\in\mathbb{N}^*\land n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`bb4f41` · Fungrim entry ↗](https://fungrim.org/entry/bb4f41)
 
 ---
 
-$$(a+b)\Beta(a+1, b)=a\Beta(a, b)$$
+$$(a+b)\mathrm{B}(a+1, b)=a\mathrm{B}(a, b)$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`bdea17` · Fungrim entry ↗](https://fungrim.org/entry/bdea17)
 
 ---
 
-$$\mathrm{IncompleteBetaRegularized}(x, a, b)=\frac{\mathrm{IncompleteBeta}(x, a, b)}{\Beta(a, b)}$$
+$$\operatorname{IncompleteBetaRegularized}(x, a, b)=\frac{\operatorname{IncompleteBeta}(x, a, b)}{\mathrm{B}(a, b)}$$
 
-**Holds when** $x\in\C\land a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}\land a+b\notin\Z_{\le0}$.
+**Holds when** $x\in\mathbb{C}\land a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land a+b\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **IncompleteBeta** — Incomplete beta function; **IncompleteBetaRegularized** — Regularized incomplete beta function.
 Used by the Compute Engine for simplification.
 [`c92da4` · Fungrim entry ↗](https://fungrim.org/entry/c92da4)
 
 ---
 
-$$\Beta(a, b)=\Beta(b, a)$$
+$$\mathrm{B}(a, b)=\mathrm{B}(b, a)$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for expansion.
 [`cc2ebb` · Fungrim entry ↗](https://fungrim.org/entry/cc2ebb)
 
 ---
 
-$$\Beta(a, b)=\Beta(a+1, b)+\Beta(a, b+1)$$
+$$\mathrm{B}(a, b)=\mathrm{B}(a+1, b)+\mathrm{B}(a, b+1)$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`e9f966` · Fungrim entry ↗](https://fungrim.org/entry/e9f966)
 
 ---
 
-$$\Beta(a, b)\Beta(a+b, c)=\Beta(b, c)\Beta(a, b+c)$$
+$$\mathrm{B}(a, b)\mathrm{B}(a+b, c)=\mathrm{B}(b, c)\mathrm{B}(a, b+c)$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}\land b\in\C\setminus\Z_{\le0}\land c\in\C\setminus\Z_{\le0}\land a+b\notin\Z_{\le0}\land b+c\notin\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land b\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land c\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land a+b\notin\mathbb{Z}_{\le0}\land b+c\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for expansion.
 [`fd0e48` · Fungrim entry ↗](https://fungrim.org/entry/fd0e48)
 
@@ -106490,118 +108214,118 @@ Used by the Compute Engine for expansion.
 
 ## Digamma function
 
-$$\mathrm{Digamma}(n)=\mathrm{HarmonicNumber}(n-1)-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(n)=\operatorname{HarmonicNumber}(n-1)-\operatorname{EulerGamma}$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`00c02a` · Fungrim entry ↗](https://fungrim.org/entry/00c02a)
 
 ---
 
-$$\mathrm{PolyGamma}(m, z+1)=\mathrm{PolyGamma}(m, z)+\frac{(-1)^{m}m!}{z^{m+1}}$$
+$$\operatorname{PolyGamma}(m, z+1)=\operatorname{PolyGamma}(m, z)+\frac{(-1)^{m}m!}{z^{m+1}}$$
 
-**Holds when** $m\in\N\land z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $m\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`039051` · Fungrim entry ↗](https://fungrim.org/entry/039051)
 
 ---
 
-$$\mathrm{PolyGamma}(2, \frac{1}{4})=-(2\pi^3)-56\Zeta(3)$$
+$$\operatorname{PolyGamma}(2, \frac{1}{4})=-(2\pi^3)-56\zeta(3)$$
 
 Used by the Compute Engine for simplification.
 [`03aca0` · Fungrim entry ↗](https://fungrim.org/entry/03aca0)
 
 ---
 
-$$\Im(\mathrm{Digamma}(\imaginaryI y))=\frac{1}{2}(\pi\coth(\pi y))+\frac{1}{2y}$$
+$$\Im(\operatorname{Digamma}(\imaginaryI y))=\frac{\pi}{2}\coth(\pi y)+\frac{1}{2y}$$
 
-**Holds when** $y\in\R\land y\ne0$.
+**Holds when** $y\in\mathbb{R}\land y\ne0$.
 Used by the Compute Engine for simplification.
 [`03e2a6` · Fungrim entry ↗](https://fungrim.org/entry/03e2a6)
 
 ---
 
-$$\mathrm{Digamma}(z+1)=\mathrm{Digamma}(z)+\frac{1}{z}$$
+$$\operatorname{Digamma}(z+1)=\operatorname{Digamma}(z)+\frac{1}{z}$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`11dfd2` · Fungrim entry ↗](https://fungrim.org/entry/11dfd2)
 
 ---
 
-$$\mathrm{Digamma}(\frac{1}{6})=-((3^{1/2}\pi)/2)-\operatorname{EulerGamma}-2\ln(2)-\frac{3\ln(3)}{2}$$
+$$\operatorname{Digamma}(\frac{1}{6})=-(\sqrt{3}\pi)/2-\operatorname{EulerGamma}-2\ln(2)-\frac{3\ln(3)}{2}$$
 
 [`177de7` · Fungrim entry ↗](https://fungrim.org/entry/177de7)
 
 ---
 
-$$z\mapsto\mathrm{PolyGamma}(m, z)^{\prime}(z)=\mathrm{PolyGamma}(m+n, z)$$
+$$(z\mapsto\operatorname{PolyGamma}(m, z))^{(n)}(z)=\operatorname{PolyGamma}(m+n, z)$$
 
-**Holds when** $n\in\N\land m\in\N\land z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $n\in\mathbb{N}\land m\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`21f4f9` · Fungrim entry ↗](https://fungrim.org/entry/21f4f9)
 
 ---
 
-$$\mathrm{PolyGamma}(3, \frac{1}{2})=\pi^4$$
+$$\operatorname{PolyGamma}(3, \frac{1}{2})=\pi^4$$
 
 Used by the Compute Engine for simplification.
 [`2251c6` · Fungrim entry ↗](https://fungrim.org/entry/2251c6)
 
 ---
 
-$$\Im(\mathrm{Digamma}(1+\imaginaryI y))=\frac{1}{2}(\pi\coth(\pi y))-\frac{1}{2y}$$
+$$\Im(\operatorname{Digamma}(1+\imaginaryI y))=\frac{\pi}{2}\coth(\pi y)-\frac{1}{2y}$$
 
-**Holds when** $y\in\R\land y\ne0$.
+**Holds when** $y\in\mathbb{R}\land y\ne0$.
 Used by the Compute Engine for simplification.
 [`22a9cd` · Fungrim entry ↗](https://fungrim.org/entry/22a9cd)
 
 ---
 
-$$\mathrm{DigammaFunctionZero}(n)=\mathrm{UniqueZero}(x\mapsto\mathrm{Digamma}(x), \begin{cases}\rbrack0, \infty\lbrack&n=0\\\rbrack-n, 1-n\lbrack&n\lt0\end{cases})$$
+$$\operatorname{DigammaFunctionZero}(n)=\operatorname{UniqueZero}(x\mapsto\operatorname{Digamma}(x), \begin{cases}\rbrack0, \infty\lbrack&n=0\\\rbrack-n, 1-n\lbrack&n\lt0\end{cases})$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **DigammaFunctionZero** — Zero of the digamma function; **UniqueZero** — Unique zero (root) of function.
 Used by the Compute Engine for simplification.
 [`233814` · Fungrim entry ↗](https://fungrim.org/entry/233814)
 
 ---
 
-$$\mathrm{PolyGamma}(m, z)=\frac{1}{m!}((-1)^{m+1}(\frac{1}{mz^{m}}+(2z^{m+1})^{-1}+\sum_{n=1}^{N_{var}-1}\frac{\mathrm{RisingFactorial}(m+1, 2n-1)\mathrm{BernoulliB}(2n)}{(2n)!z^{m+2n}}))+z\mapsto\mathrm{StirlingSeriesRemainder}(N_{var}, z)^{\prime}(z)$$
+$$\operatorname{PolyGamma}(m, z)=\frac{(-1)^{m+1}}{m!}(\frac{1}{mz^{m}}+\frac{1}{2z^{m+1}}+\sum_{n=1}^{N_{\mathrm{var}}-1}\frac{\operatorname{RisingFactorial}(m+1, 2n-1)}{(2n)!}\frac{\operatorname{BernoulliB}(2n)}{z^{m+2n}})+(z\mapsto\operatorname{StirlingSeriesRemainder}(N_{\mathrm{var}}, z))^{(m+1)}(z)$$
 
-**Holds when** $m\in\N^*\land z\in\C\setminus\lparen-\infty, 0\rbrack\land N_{var}\in\N$.
+**Holds when** $m\in\mathbb{N}^*\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land N_{\mathrm{var}}\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial; **StirlingSeriesRemainder** — Remainder term in the Stirling series for the logarithmic gamma function.
 Used by the Compute Engine for simplification.
 [`24c9e9` · Fungrim entry ↗](https://fungrim.org/entry/24c9e9)
 
 ---
 
-$$\mathrm{PolyGamma}(m, z+n)=\mathrm{PolyGamma}(m, z)+(-1)^{m}m!(\sum_{k=0}^{n-1}((z+k)^{m+1})^{-1})$$
+$$\operatorname{PolyGamma}(m, z+n)=\operatorname{PolyGamma}(m, z)+(-1)^{m}m!(\sum_{k=0}^{n-1}\frac{1}{(z+k)^{m+1}})$$
 
-**Holds when** $m\in\N\land z\in\C\land z\notin\Z_{\le0}\land n\in\N$.
+**Holds when** $m\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`34fafa` · Fungrim entry ↗](https://fungrim.org/entry/34fafa)
 
 ---
 
-$$\mathrm{PolyGamma}(m, 1-z)=(-1)^{m}(\mathrm{PolyGamma}(m, z)+\pi z\mapsto\cot(\pi z)^{\prime}(z))$$
+$$\operatorname{PolyGamma}(m, 1-z)=(-1)^{m}(\operatorname{PolyGamma}(m, z)+\pi(z\mapsto\cot(\pi z))^{(m)}(z))$$
 
-**Holds when** $m\in\N\land z\in\C\land z\notin\Z$.
+**Holds when** $m\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`361f61` · Fungrim entry ↗](https://fungrim.org/entry/361f61)
 
 ---
 
-$$\mathrm{Digamma}(\mathrm{DigammaFunctionZero}(n))=0$$
+$$\operatorname{Digamma}(\operatorname{DigammaFunctionZero}(n))=0$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **DigammaFunctionZero** — Zero of the digamma function.
 Used by the Compute Engine for simplification.
 [`3f15eb` · Fungrim entry ↗](https://fungrim.org/entry/3f15eb)
 
 ---
 
-$$\mathrm{Digamma}(\frac{p}{q})=-\operatorname{EulerGamma}-\ln(2q)-\frac{1}{2}(\pi\cot((\pi p)/q))+2(\sum_{k=1}^{\lfloor\frac{q-1}{2}\rfloor}\cos(\frac{1}{q}(2\pi kp))\ln(\sin((\pi k)/q)))$$
+$$\operatorname{Digamma}(\frac{p}{q})=-\operatorname{EulerGamma}-\ln(2q)-\frac{\pi}{2}\cot(\frac{\pi p}{q})+2(\sum_{k=1}^{\lfloor\frac{q-1}{2}\rfloor}\cos(\frac{1}{q}\times2\pi kp)\ln(\sin((\pi k)/q)))$$
 
 **Holds when** $q\in2..\infty\land p\in1..(q-1)$.
 Used by the Compute Engine for simplification.
@@ -106609,386 +108333,386 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Digamma}(-n)=\tilde\infty$$
+$$\operatorname{Digamma}(-n)=\tilde\infty$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`42c1f5` · Fungrim entry ↗](https://fungrim.org/entry/42c1f5)
 
 ---
 
-$$\mathrm{Digamma}(\frac{2}{3})=\frac{3^{1/2}\pi}{6}-\operatorname{EulerGamma}-\frac{3\ln(3)}{2}$$
+$$\operatorname{Digamma}(\frac{2}{3})=\frac{\sqrt{3}\pi}{6}-\operatorname{EulerGamma}-\frac{3\ln(3)}{2}$$
 
 [`45a969` · Fungrim entry ↗](https://fungrim.org/entry/45a969)
 
 ---
 
-$$\mathrm{PolyGamma}(2, 1)=-(2\Zeta(3))$$
+$$\operatorname{PolyGamma}(2, 1)=-(2\zeta(3))$$
 
 Used by the Compute Engine for simplification.
 [`4a30f1` · Fungrim entry ↗](https://fungrim.org/entry/4a30f1)
 
 ---
 
-$$\mathrm{Digamma}(z)=z\mapsto\mathrm{GammaLn}(z)^{\prime}(z)$$
+$$\operatorname{Digamma}(z)=(z\mapsto\operatorname{GammaLn}(z))^{\prime}(z)$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`4b6ccb` · Fungrim entry ↗](https://fungrim.org/entry/4b6ccb)
 
 ---
 
-$$\mathrm{Digamma}(z)=\ln(z)-\frac{1}{2z}-\int_{0}^{\infty}\!\exp(-(zt))(1/2-1/t+\frac{1}{\exponentialE^{t}-1})\, \mathrm{d}t$$
+$$\operatorname{Digamma}(z)=\ln(z)-\frac{1}{2z}-\int_{0}^{\infty}\!\exponentialE^{-(zt)}(1/2-1/t+\frac{1}{\exponentialE^{t}-1})\, \differentialD t$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 Used by the Compute Engine for simplification.
 [`4f5575` · Fungrim entry ↗](https://fungrim.org/entry/4f5575)
 
 ---
 
-$$\mathrm{Digamma}(z-n)=\mathrm{Digamma}(z)-(\sum_{k=1}^{n}\frac{1}{z-k})$$
+$$\operatorname{Digamma}(z-n)=\operatorname{Digamma}(z)-(\sum_{k=1}^{n}\frac{1}{z-k})$$
 
-**Holds when** $z\in\C\land n\in\N\land z-n\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}\land z-n\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`554ac2` · Fungrim entry ↗](https://fungrim.org/entry/554ac2)
 
 ---
 
-$$\mathrm{PolyGamma}(1, \frac{1}{2})=\frac{\pi^2}{2}$$
+$$\operatorname{PolyGamma}(1, \frac{1}{2})=\frac{\pi^2}{2}$$
 
 Used by the Compute Engine for simplification.
 [`595f46` · Fungrim entry ↗](https://fungrim.org/entry/595f46)
 
 ---
 
-$$\mathrm{PolyGamma}(m, \frac{1}{2})=(-1)^{m+1}(2^{m+1}-1)m!\Zeta(m+1)$$
+$$\operatorname{PolyGamma}(m, \frac{1}{2})=(-1)^{m+1}(2^{m+1}-1)m!\zeta(m+1)$$
 
-**Holds when** $m\in\N^*$.
+**Holds when** $m\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`5ce30b` · Fungrim entry ↗](https://fungrim.org/entry/5ce30b)
 
 ---
 
-$$\mathrm{PolyGamma}(m, \overline{z})=\overline{\mathrm{PolyGamma}(m, z)}$$
+$$\operatorname{PolyGamma}(m, \overline{z})=\overline{\operatorname{PolyGamma}(m, z)}$$
 
-**Holds when** $m\in\N\land z\in\C$.
+**Holds when** $m\in\mathbb{N}\land z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`5db5f2` · Fungrim entry ↗](https://fungrim.org/entry/5db5f2)
 
 ---
 
-$$\mathrm{Digamma}(z)=(\sum_{n=0}^{\infty}(1/(n+1)-1/(n+z)))-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(z)=(\sum_{n=0}^{\infty}(1/(n+1)-1/(n+z)))-\operatorname{EulerGamma}$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`686524` · Fungrim entry ↗](https://fungrim.org/entry/686524)
 
 ---
 
-$$z\mapsto\mathrm{Digamma}(z)^{\prime}(z)=\mathrm{PolyGamma}(n, z)$$
+$$(z\mapsto\operatorname{Digamma}(z))^{(n)}(z)=\operatorname{PolyGamma}(n, z)$$
 
-**Holds when** $n\in\N\land z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`6db9fc` · Fungrim entry ↗](https://fungrim.org/entry/6db9fc)
 
 ---
 
-$$\Im(\mathrm{Digamma}(\frac{1}{2}+\imaginaryI y))=\frac{1}{2}(\pi\tanh(\pi y))$$
+$$\Im(\operatorname{Digamma}(\frac{1}{2}+\imaginaryI y))=\frac{\pi}{2}\tanh(\pi y)$$
 
-**Holds when** $y\in\R\land y\ne0$.
+**Holds when** $y\in\mathbb{R}\land y\ne0$.
 Used by the Compute Engine for simplification.
 [`6f3fec` · Fungrim entry ↗](https://fungrim.org/entry/6f3fec)
 
 ---
 
-$$\mathrm{Digamma}(3)=\frac{3}{2}-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(3)=\frac{3}{2}-\operatorname{EulerGamma}$$
 
 Used by the Compute Engine for simplification.
 [`75f9bf` · Fungrim entry ↗](https://fungrim.org/entry/75f9bf)
 
 ---
 
-$$\mathrm{PolyGamma}(m, -n)=\tilde\infty$$
+$$\operatorname{PolyGamma}(m, -n)=\tilde\infty$$
 
-**Holds when** $n\in\N\land m\in\N$.
+**Holds when** $n\in\mathbb{N}\land m\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`78c19c` · Fungrim entry ↗](https://fungrim.org/entry/78c19c)
 
 ---
 
-$$\mathrm{Digamma}(\frac{1}{4})=-(\pi/2)-\operatorname{EulerGamma}-3\ln(2)$$
+$$\operatorname{Digamma}(\frac{1}{4})=-\pi/2-\operatorname{EulerGamma}-3\ln(2)$$
 
 [`7ec4f0` · Fungrim entry ↗](https://fungrim.org/entry/7ec4f0)
 
 ---
 
-$$\mathrm{PolyGamma}(1, \frac{1}{4})=\pi^2+8\operatorname{G}$$
+$$\operatorname{PolyGamma}(1, \frac{1}{4})=\pi^2+8\operatorname{G}$$
 
 Used by the Compute Engine for simplification.
 [`807c7d` · Fungrim entry ↗](https://fungrim.org/entry/807c7d)
 
 ---
 
-$$\mathrm{Digamma}(z)=\frac{1}{\Gamma(z)}(z\mapsto\Gamma(z)^{\prime}(z))$$
+$$\operatorname{Digamma}(z)=\frac{1}{\Gamma(z)}(z\mapsto\Gamma(z))^{\prime}(z)$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`8415c7` · Fungrim entry ↗](https://fungrim.org/entry/8415c7)
 
 ---
 
-$$\mathrm{Digamma}(\frac{1}{2})=-(2\ln(2))-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(\frac{1}{2})=-(2\ln(2))-\operatorname{EulerGamma}$$
 
 [`89bed3` · Fungrim entry ↗](https://fungrim.org/entry/89bed3)
 
 ---
 
-$$\mathrm{Digamma}(\frac{1}{8})=-((\pi(2^{1/2}+1))/2)-\operatorname{EulerGamma}-4\ln(2)-(\ln(2+2^{1/2})-\ln(2-2^{1/2}))/\sqrt{2}$$
+$$\operatorname{Digamma}(\frac{1}{8})=-((\pi/2)(\sqrt{2}+1))-\operatorname{EulerGamma}-4\ln(2)-(\ln(2+\sqrt{2})-\ln(2-\sqrt{2}))/\sqrt{2}$$
 
 [`8c368f` · Fungrim entry ↗](https://fungrim.org/entry/8c368f)
 
 ---
 
-$$\mathrm{PolyGamma}(m, n)=(-1)^{m+1}m!\mathrm{HurwitzZeta}(m+1, n)$$
+$$\operatorname{PolyGamma}(m, n)=(-1)^{m+1}m!\operatorname{HurwitzZeta}(m+1, n)$$
 
-**Holds when** $n\in\N^*\land m\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*\land m\in\mathbb{N}^*$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`90b26f` · Fungrim entry ↗](https://fungrim.org/entry/90b26f)
 
 ---
 
-$$\mathrm{PolyGamma}(2, \frac{5}{6})=4\sqrt{3}\pi^3-182\Zeta(3)$$
+$$\operatorname{PolyGamma}(2, \frac{5}{6})=4\sqrt{3}\pi^3-182\zeta(3)$$
 
 Used by the Compute Engine for simplification.
 [`921d61` · Fungrim entry ↗](https://fungrim.org/entry/921d61)
 
 ---
 
-$$\mathrm{Digamma}(\frac{5}{6})=(3^{1/2}\pi)/2-\operatorname{EulerGamma}-2\ln(2)-\frac{3\ln(3)}{2}$$
+$$\operatorname{Digamma}(\frac{5}{6})=(\sqrt{3}\pi)/2-\operatorname{EulerGamma}-2\ln(2)-\frac{3\ln(3)}{2}$$
 
 [`967bbb` · Fungrim entry ↗](https://fungrim.org/entry/967bbb)
 
 ---
 
-$$\mathrm{Digamma}(\frac{1}{3})=-((3^{1/2}\pi)/6)-\operatorname{EulerGamma}-\frac{3\ln(3)}{2}$$
+$$\operatorname{Digamma}(\frac{1}{3})=-(\sqrt{3}\pi)/6-\operatorname{EulerGamma}-\frac{3\ln(3)}{2}$$
 
 [`98f642` · Fungrim entry ↗](https://fungrim.org/entry/98f642)
 
 ---
 
-$$\mathrm{Digamma}(z+n)=\mathrm{Digamma}(z)+\sum_{k=0}^{n-1}\frac{1}{z+k}$$
+$$\operatorname{Digamma}(z+n)=\operatorname{Digamma}(z)+\sum_{k=0}^{n-1}\frac{1}{z+k}$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}\land n\in\N$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`9f32fe` · Fungrim entry ↗](https://fungrim.org/entry/9f32fe)
 
 ---
 
-$$\mathrm{Digamma}(z)=-(\frac{1}{z})-\operatorname{EulerGamma}+\sum_{n=1}^{\infty}(-1)^{n+1}\Zeta(n+1)z^{n}$$
+$$\operatorname{Digamma}(z)=-\frac{1}{z}-\operatorname{EulerGamma}+\sum_{n=1}^{\infty}(-1)^{n+1}\zeta(n+1)z^{n}$$
 
-**Holds when** $z\in\C\land\vert z\vert\lt1$.
+**Holds when** $z\in\mathbb{C}\land\left|z\right|\lt1$.
 Used by the Compute Engine for simplification.
 [`a2675b` · Fungrim entry ↗](https://fungrim.org/entry/a2675b)
 
 ---
 
-$$\mathrm{Digamma}(z)=\int_{0}^{1}\!\frac{1-t^{z-1}}{1-t}\, \mathrm{d}t-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(z)=\int_{0}^{1}\!\frac{1-t^{z-1}}{1-t}\, \differentialD t-\operatorname{EulerGamma}$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 Used by the Compute Engine for simplification.
 [`a4cc3b` · Fungrim entry ↗](https://fungrim.org/entry/a4cc3b)
 
 ---
 
-$$\mathrm{PolyGamma}(m, 1)=(-1)^{m+1}m!\Zeta(m+1)$$
+$$\operatorname{PolyGamma}(m, 1)=(-1)^{m+1}m!\zeta(m+1)$$
 
-**Holds when** $m\in\N^*$.
+**Holds when** $m\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`a62320` · Fungrim entry ↗](https://fungrim.org/entry/a62320)
 
 ---
 
-$$\mathrm{Digamma}(z)=-\mathrm{StieltjesGamma}(0, z)$$
+$$\operatorname{Digamma}(z)=-\operatorname{StieltjesGamma}(0, z)$$
 
-**Holds when** $z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **StieltjesGamma** — Stieltjes constant.
 Used by the Compute Engine for simplification.
 [`a6bdf5` · Fungrim entry ↗](https://fungrim.org/entry/a6bdf5)
 
 ---
 
-$$\mathrm{Digamma}(\overline{z})=\overline{\mathrm{Digamma}(z)}$$
+$$\operatorname{Digamma}(\overline{z})=\overline{\operatorname{Digamma}(z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`aa47cd` · Fungrim entry ↗](https://fungrim.org/entry/aa47cd)
 
 ---
 
-$$\mathrm{Digamma}(2)=1-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(2)=1-\operatorname{EulerGamma}$$
 
 Used by the Compute Engine for simplification.
 [`ada157` · Fungrim entry ↗](https://fungrim.org/entry/ada157)
 
 ---
 
-$$\mathrm{Digamma}(1-z)=\mathrm{Digamma}(z)+\pi\cot(\pi z)$$
+$$\operatorname{Digamma}(1-z)=\operatorname{Digamma}(z)+\pi\cot(\pi z)$$
 
-**Holds when** $z\in\C\land z\notin\Z$.
+**Holds when** $z\in\mathbb{C}\land z\notin\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`adf5e2` · Fungrim entry ↗](https://fungrim.org/entry/adf5e2)
 
 ---
 
-$$\mathrm{PolyGamma}(2, \frac{1}{2})=-(14\Zeta(3))$$
+$$\operatorname{PolyGamma}(2, \frac{1}{2})=-(14\zeta(3))$$
 
 Used by the Compute Engine for simplification.
 [`b31fd2` · Fungrim entry ↗](https://fungrim.org/entry/b31fd2)
 
 ---
 
-$$\mathrm{Digamma}(z-n)=\mathrm{Digamma}(n+1)-\frac{1}{z}+\sum_{k=1}^{\infty}((-1)^{k+1}\Zeta(k+1)+\sum_{j=1}^{n}\frac{1}{j^{k+1}})z^{k}$$
+$$\operatorname{Digamma}(z-n)=\operatorname{Digamma}(n+1)-\frac{1}{z}+\sum_{k=1}^{\infty}((-1)^{k+1}\zeta(k+1)+\sum_{j=1}^{n}\frac{1}{j^{k+1}})z^{k}$$
 
-**Holds when** $n\in\N\land z\in\C\land\vert z\vert\lt1$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}\land\left|z\right|\lt1$.
 Used by the Compute Engine for simplification.
 [`b4825b` · Fungrim entry ↗](https://fungrim.org/entry/b4825b)
 
 ---
 
-$$\mathrm{PolyGamma}(1, 1)=\frac{\pi^2}{6}$$
+$$\operatorname{PolyGamma}(1, 1)=\frac{\pi^2}{6}$$
 
 Used by the Compute Engine for simplification.
 [`babd3c` · Fungrim entry ↗](https://fungrim.org/entry/babd3c)
 
 ---
 
-$$\mathrm{PolyGamma}(2, \frac{1}{6})=-(182\Zeta(3))-4\sqrt{3}\pi^3$$
+$$\operatorname{PolyGamma}(2, \frac{1}{6})=-(182\zeta(3))-4\sqrt{3}\pi^3$$
 
 Used by the Compute Engine for simplification.
 [`bb88c8` · Fungrim entry ↗](https://fungrim.org/entry/bb88c8)
 
 ---
 
-$$\mathrm{PolyGamma}(m, z-n)=\mathrm{PolyGamma}(m, z)-(-1)^{m}m!(\sum_{k=1}^{n}((z-k)^{m+1})^{-1})$$
+$$\operatorname{PolyGamma}(m, z-n)=\operatorname{PolyGamma}(m, z)-(-1)^{m}m!(\sum_{k=1}^{n}\frac{1}{(z-k)^{m+1}})$$
 
-**Holds when** $m\in\N\land z\in\C\land n\in\N\land z-n\notin\Z_{\le0}$.
+**Holds when** $m\in\mathbb{N}\land z\in\mathbb{C}\land n\in\mathbb{N}\land z-n\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`c687d6` · Fungrim entry ↗](https://fungrim.org/entry/c687d6)
 
 ---
 
-$$\mathrm{Digamma}(1+z)=(\sum_{n=1}^{\infty}(-1)^{n+1}\Zeta(n+1)z^{n})-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(1+z)=(\sum_{n=1}^{\infty}(-1)^{n+1}\zeta(n+1)z^{n})-\operatorname{EulerGamma}$$
 
-**Holds when** $z\in\C\land\vert z\vert\lt1$.
+**Holds when** $z\in\mathbb{C}\land\left|z\right|\lt1$.
 Used by the Compute Engine for simplification.
 [`c76eaf` · Fungrim entry ↗](https://fungrim.org/entry/c76eaf)
 
 ---
 
-$$\mathrm{Digamma}(z)=\ln(z)-\frac{1}{2z}-(\sum_{n=1}^{N_{var}-1}\frac{\mathrm{BernoulliB}(2n)}{2nz^{2n}})+z\mapsto\mathrm{StirlingSeriesRemainder}(N_{var}, z)^{\prime}(z)$$
+$$\operatorname{Digamma}(z)=\ln(z)-\frac{1}{2z}-(\sum_{n=1}^{N_{\mathrm{var}}-1}\frac{\operatorname{BernoulliB}(2n)}{2nz^{2n}})+(z\mapsto\operatorname{StirlingSeriesRemainder}(N_{\mathrm{var}}, z))^{\prime}(z)$$
 
-**Holds when** $z\in\C\setminus\lparen-\infty, 0\rbrack\land N_{var}\in\N$.
+**Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land N_{\mathrm{var}}\in\mathbb{N}$.
 **Symbols:** **StirlingSeriesRemainder** — Remainder term in the Stirling series for the logarithmic gamma function.
 Used by the Compute Engine for simplification.
 [`cf5355` · Fungrim entry ↗](https://fungrim.org/entry/cf5355)
 
 ---
 
-$$\mathrm{Digamma}(z)=\ln(z)+\int_{0}^{\infty}\!\exp(-(zt))(\frac{1}{t}-\frac{1}{1-\exp(-t)})\, \mathrm{d}t$$
+$$\operatorname{Digamma}(z)=\ln(z)+\int_{0}^{\infty}\!\exponentialE^{-(zt)}(\frac{1}{t}-\frac{1}{1-\exponentialE^{-t}})\, \differentialD t$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 Used by the Compute Engine for simplification.
 [`cfb999` · Fungrim entry ↗](https://fungrim.org/entry/cfb999)
 
 ---
 
-$$\mathrm{PolyGamma}(1, \frac{3}{4})=\pi^2-8\operatorname{G}$$
+$$\operatorname{PolyGamma}(1, \frac{3}{4})=\pi^2-8\operatorname{G}$$
 
 Used by the Compute Engine for simplification.
 [`d2f9fb` · Fungrim entry ↗](https://fungrim.org/entry/d2f9fb)
 
 ---
 
-$$\mathrm{PolyGamma}(m, z)=(-1)^{m+1}m!\mathrm{LerchPhi}(1, m+1, z)$$
+$$\operatorname{PolyGamma}(m, z)=(-1)^{m+1}m!\operatorname{LerchPhi}(1, m+1, z)$$
 
-**Holds when** $m\in\N^*\land z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $m\in\mathbb{N}^*\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`d6fbc8` · Fungrim entry ↗](https://fungrim.org/entry/d6fbc8)
 
 ---
 
-$$\mathrm{Digamma}(z)=\ln(z)-\frac{1}{2z}-2\int_{0}^{\infty}\!(t)((t^2+z^2)(\exp(2\pi t)-1))^{-1}\, \mathrm{d}t$$
+$$\operatorname{Digamma}(z)=\ln(z)-\frac{1}{2z}-2\int_{0}^{\infty}\!\frac{t}{(t^2+z^2)(\exponentialE^{2\pi t}-1)}\, \differentialD t$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 Used by the Compute Engine for simplification.
 [`d9c818` · Fungrim entry ↗](https://fungrim.org/entry/d9c818)
 
 ---
 
-$$\mathrm{PolyGamma}(m, z-n)=\frac{(-1)^{m+1}m!}{z^{m+1}}+\sum_{k=0}^{\infty}\mathrm{RisingFactorial}(k+1, m)((-1)^{m+k+1}\Zeta(m+k+1)+\sum_{j=1}^{n}(j^{k+m+1})^{-1})z^{k}$$
+$$\operatorname{PolyGamma}(m, z-n)=\frac{(-1)^{m+1}m!}{z^{m+1}}+\sum_{k=0}^{\infty}\operatorname{RisingFactorial}(k+1, m)((-1)^{m+k+1}\zeta(m+k+1)+\sum_{j=1}^{n}\frac{1}{j^{k+m+1}})z^{k}$$
 
-**Holds when** $n\in\N\land m\in\N^*\land z\in\C\land\vert z\vert\lt1$.
+**Holds when** $n\in\mathbb{N}\land m\in\mathbb{N}^*\land z\in\mathbb{C}\land\left|z\right|\lt1$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`ddc7e1` · Fungrim entry ↗](https://fungrim.org/entry/ddc7e1)
 
 ---
 
-$$\mathrm{PolyGamma}(2, \frac{3}{4})=2\pi^3-56\Zeta(3)$$
+$$\operatorname{PolyGamma}(2, \frac{3}{4})=2\pi^3-56\zeta(3)$$
 
 Used by the Compute Engine for simplification.
 [`e83059` · Fungrim entry ↗](https://fungrim.org/entry/e83059)
 
 ---
 
-$$\mathrm{Digamma}(1)=-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(1)=-\operatorname{EulerGamma}$$
 
 Used by the Compute Engine for simplification.
 [`ea2482` · Fungrim entry ↗](https://fungrim.org/entry/ea2482)
 
 ---
 
-$$\mathrm{Digamma}(z)=(z-1)\mathrm{Hypergeometric3F2}(1, 1, 2-z, 2, 2, 1)-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(z)=(z-1)\operatorname{Hypergeometric3F2}(1, 1, 2-z, 2, 2, 1)-\operatorname{EulerGamma}$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 Used by the Compute Engine for simplification.
 **Reference:** [functions.wolfram.com](http://functions.wolfram.com/GammaBetaErf/PolyGamma/26/01/01/0001/)
 [`ee3dc5` · Fungrim entry ↗](https://fungrim.org/entry/ee3dc5)
 
 ---
 
-$$\mathrm{Digamma}(nz)=\ln(n)+\frac{1}{n}(\sum_{k=0}^{n-1}\mathrm{Digamma}(z+k/n))$$
+$$\operatorname{Digamma}(nz)=\ln(n)+\frac{1}{n}(\sum_{k=0}^{n-1}\operatorname{Digamma}(z+k/n))$$
 
-**Holds when** $n\in\N^*\land z\in\C\land nz\notin\Z_{\le0}$.
+**Holds when** $n\in\mathbb{N}^*\land z\in\mathbb{C}\land nz\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`eec21a` · Fungrim entry ↗](https://fungrim.org/entry/eec21a)
 
 ---
 
-$$\mathrm{PolyGamma}(m, z)=z\mapsto\mathrm{GammaLn}(z)^{\prime}(z)$$
+$$\operatorname{PolyGamma}(m, z)=(z\mapsto\operatorname{GammaLn}(z))^{(m+1)}(z)$$
 
-**Holds when** $m\in\N\land z\in\C\land z\notin\Z_{\le0}$.
+**Holds when** $m\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`f1e02b` · Fungrim entry ↗](https://fungrim.org/entry/f1e02b)
 
 ---
 
-$$\mathrm{Digamma}(\frac{3}{4})=\frac{\pi}{2}-\operatorname{EulerGamma}-3\ln(2)$$
+$$\operatorname{Digamma}(\frac{3}{4})=\frac{\pi}{2}-\operatorname{EulerGamma}-3\ln(2)$$
 
 [`f93bae` · Fungrim entry ↗](https://fungrim.org/entry/f93bae)
 
 ---
 
-$$\mathrm{Digamma}(z)=\int_{0}^{\infty}\!\frac{\exp(-t)-\exp(-(zt))}{1-\exp(-t)}\, \mathrm{d}t-\operatorname{EulerGamma}$$
+$$\operatorname{Digamma}(z)=\int_{0}^{\infty}\!\frac{\exponentialE^{-t}-\exponentialE^{-(zt)}}{1-\exponentialE^{-t}}\, \differentialD t-\operatorname{EulerGamma}$$
 
-**Holds when** $z\in\C\land\Re(z)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Re(z)\gt0$.
 Used by the Compute Engine for simplification.
 [`f946a5` · Fungrim entry ↗](https://fungrim.org/entry/f946a5)
 
 ---
 
-$$\mathrm{PolyGamma}(1, 2)=\frac{\pi^2}{6}-1$$
+$$\operatorname{PolyGamma}(1, 2)=\frac{\pi^2}{6}-1$$
 
 Used by the Compute Engine for simplification.
 [`fa0292` · Fungrim entry ↗](https://fungrim.org/entry/fa0292)
@@ -106997,9 +108721,9 @@ Used by the Compute Engine for simplification.
 
 ## Factorials and binomial coefficients
 
-$$\mathrm{RisingFactorial}(z, k+m)=\mathrm{RisingFactorial}(z, k)\mathrm{RisingFactorial}(z+k, m)$$
+$$\operatorname{RisingFactorial}(z, k+m)=\operatorname{RisingFactorial}(z, k)\operatorname{RisingFactorial}(z+k, m)$$
 
-**Holds when** $z\in\C\land k\in\N\land m\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}\land m\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`02ee06` · Fungrim entry ↗](https://fungrim.org/entry/02ee06)
@@ -107008,32 +108732,32 @@ Used by the Compute Engine for simplification.
 
 $$\binom{z+1}{k+1}=\binom{z}{k}+\binom{z}{k+1}$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`081188` · Fungrim entry ↗](https://fungrim.org/entry/081188)
 
 ---
 
-$$\binom{2n}{n}=\frac{(2n)!}{n!^2}$$
+$$\binom{2n}{n}=\frac{(2n)!}{(n!)^2}$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`0d92f6` · Fungrim entry ↗](https://fungrim.org/entry/0d92f6)
 
 ---
 
-$$\mathrm{RisingFactorial}(1, k)=k!$$
+$$\operatorname{RisingFactorial}(1, k)=k!$$
 
-**Holds when** $k\in\N$.
+**Holds when** $k\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`0feb19` · Fungrim entry ↗](https://fungrim.org/entry/0feb19)
 
 ---
 
-$$\binom{z}{k}=\frac{\mathrm{FallingFactorial}(z, k)}{k!}$$
+$$\binom{z}{k}=\frac{\operatorname{FallingFactorial}(z, k)}{k!}$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 **Symbols:** **FallingFactorial** — Falling factorial.
 Used by the Compute Engine for simplification.
 [`1d5e92` · Fungrim entry ↗](https://fungrim.org/entry/1d5e92)
@@ -107042,23 +108766,23 @@ Used by the Compute Engine for simplification.
 
 $$\binom{z}{2}=\frac{z\times(z-1)}{2}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`1df686` · Fungrim entry ↗](https://fungrim.org/entry/1df686)
 
 ---
 
-$$\binom{z}{k+1}=\frac{(z-k)\binom{z}{k}}{k+1}$$
+$$\binom{z}{k+1}=\frac{z-k}{k+1}\binom{z}{k}$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`209fc8` · Fungrim entry ↗](https://fungrim.org/entry/209fc8)
 
 ---
 
-$$\binom{z}{k}=\frac{1}{k!}(\mathrm{RisingFactorial}(z-k+1, k))$$
+$$\binom{z}{k}=\frac{1}{k!}\operatorname{RisingFactorial}(z-k+1, k)$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`22ee07` · Fungrim entry ↗](https://fungrim.org/entry/22ee07)
@@ -107067,41 +108791,41 @@ Used by the Compute Engine for simplification.
 
 $$\binom{n}{k}=\binom{n}{n-k}$$
 
-**Holds when** $n\in\N\land k\in0..n$.
+**Holds when** $n\in\mathbb{N}\land k\in0..n$.
 Used by the Compute Engine for simplification.
 [`2362af` · Fungrim entry ↗](https://fungrim.org/entry/2362af)
 
 ---
 
-$$\mathrm{RisingFactorial}(n, k)=\frac{((n+k)-1)!}{(n-1)!}$$
+$$\operatorname{RisingFactorial}(n, k)=\frac{((n+k)-1)!}{(n-1)!}$$
 
-**Holds when** $n\in\N^*\land k\in\N$.
+**Holds when** $n\in\mathbb{N}^*\land k\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`30652c` · Fungrim entry ↗](https://fungrim.org/entry/30652c)
 
 ---
 
-$$\binom{n}{k}=(n!)(k!(n-k)!)^{-1}$$
+$$\binom{n}{k}=\frac{n!}{k!(n-k)!}$$
 
-**Holds when** $n\in\N\land k\in\N$.
+**Holds when** $n\in\mathbb{N}\land k\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`332721` · Fungrim entry ↗](https://fungrim.org/entry/332721)
 
 ---
 
-$$\mathrm{FallingFactorial}(k, k)=k!$$
+$$\operatorname{FallingFactorial}(k, k)=k!$$
 
-**Holds when** $k\in\N$.
+**Holds when** $k\in\mathbb{N}$.
 **Symbols:** **FallingFactorial** — Falling factorial.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`355c22` · Fungrim entry ↗](https://fungrim.org/entry/355c22)
 
 ---
 
-$$\mathrm{RisingFactorial}(z+1, k)=\frac{1}{z}((z+k)\mathrm{RisingFactorial}(z, k))$$
+$$\operatorname{RisingFactorial}(z+1, k)=\frac{z+k}{z}\operatorname{RisingFactorial}(z, k)$$
 
-**Holds when** $z\in\C\setminus\lbrace0\rbrace\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\setminus\lbrace0\rbrace\land k\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`41f950` · Fungrim entry ↗](https://fungrim.org/entry/41f950)
@@ -107110,15 +108834,15 @@ Used by the Compute Engine for simplification.
 
 $$\binom{n}{n+m}=0$$
 
-**Holds when** $n\in\N\land m\in\N^*$.
+**Holds when** $n\in\mathbb{N}\land m\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`471485` · Fungrim entry ↗](https://fungrim.org/entry/471485)
 
 ---
 
-$$n!=n\times(n-1)!$$
+$$n! =n\times(n-1)!$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`4f20ff` · Fungrim entry ↗](https://fungrim.org/entry/4f20ff)
 
@@ -107126,15 +108850,15 @@ Used by the Compute Engine for simplification.
 
 $$\binom{z}{k}=(-1)^{k}\binom{k-z-1}{k}$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`56d4ff` · Fungrim entry ↗](https://fungrim.org/entry/56d4ff)
 
 ---
 
-$$\mathrm{FallingFactorial}(z, 0)=1$$
+$$\operatorname{FallingFactorial}(z, 0)=1$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **FallingFactorial** — Falling factorial.
 Used by the Compute Engine for simplification.
 [`5b414d` · Fungrim entry ↗](https://fungrim.org/entry/5b414d)
@@ -107143,23 +108867,23 @@ Used by the Compute Engine for simplification.
 
 $$\binom{z}{1}=z$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`5b85bf` · Fungrim entry ↗](https://fungrim.org/entry/5b85bf)
 
 ---
 
-$$n!=\Gamma(n+1)$$
+$$n! =\Gamma(n+1)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`62c6c9` · Fungrim entry ↗](https://fungrim.org/entry/62c6c9)
 
 ---
 
-$$\binom{z+1}{k+1}=\frac{(z+1)\binom{z}{k}}{k+1}$$
+$$\binom{z+1}{k+1}=\frac{z+1}{k+1}\binom{z}{k}$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`6e1f13` · Fungrim entry ↗](https://fungrim.org/entry/6e1f13)
 
@@ -107167,15 +108891,15 @@ Used by the Compute Engine for simplification.
 
 $$\binom{n}{n}=1$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`8c21f5` · Fungrim entry ↗](https://fungrim.org/entry/8c21f5)
 
 ---
 
-$$\mathrm{RisingFactorial}(z, 1)=z$$
+$$\operatorname{RisingFactorial}(z, 1)=z$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`973b2c` · Fungrim entry ↗](https://fungrim.org/entry/973b2c)
@@ -107184,67 +108908,67 @@ Used by the Compute Engine for simplification.
 
 $$\binom{n}{0}=1$$
 
-**Holds when** $n\in\C$.
+**Holds when** $n\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`988310` · Fungrim entry ↗](https://fungrim.org/entry/988310)
 
 ---
 
-$$\mathrm{FallingFactorial}(z, 1)=z$$
+$$\operatorname{FallingFactorial}(z, 1)=z$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **FallingFactorial** — Falling factorial.
 Used by the Compute Engine for simplification.
 [`a7b330` · Fungrim entry ↗](https://fungrim.org/entry/a7b330)
 
 ---
 
-$$\mathrm{RisingFactorial}(-z, k)=(-1)^{k}\mathrm{RisingFactorial}(z-k+1, k)$$
+$$\operatorname{RisingFactorial}(-z, k)=(-1)^{k}\operatorname{RisingFactorial}(z-k+1, k)$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`c640bf` · Fungrim entry ↗](https://fungrim.org/entry/c640bf)
 
 ---
 
-$$\mathrm{RisingFactorial}(z, k)=\frac{\Gamma(z+k)}{\Gamma(z)}$$
+$$\operatorname{RisingFactorial}(z, k)=\frac{\Gamma(z+k)}{\Gamma(z)}$$
 
-**Holds when** $z\in\C\land k\in\N\land z+k\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}\land z+k\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`c733f7` · Fungrim entry ↗](https://fungrim.org/entry/c733f7)
 
 ---
 
-$$\mathrm{RisingFactorial}(z, 2k)=4^{k}\mathrm{RisingFactorial}(\frac{z}{2}, k)\mathrm{RisingFactorial}(\frac{z+1}{2}, k)$$
+$$\operatorname{RisingFactorial}(z, 2k)=4^{k}\operatorname{RisingFactorial}(\frac{z}{2}, k)\operatorname{RisingFactorial}(\frac{z+1}{2}, k)$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`d651d1` · Fungrim entry ↗](https://fungrim.org/entry/d651d1)
 
 ---
 
-$$0!=1$$
+$$0! =1$$
 
 Used by the Compute Engine for simplification.
 [`d8c274` · Fungrim entry ↗](https://fungrim.org/entry/d8c274)
 
 ---
 
-$$\mathrm{RisingFactorial}(z, 0)=1$$
+$$\operatorname{RisingFactorial}(z, 0)=1$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`e78084` · Fungrim entry ↗](https://fungrim.org/entry/e78084)
 
 ---
 
-$$\mathrm{RisingFactorial}(z, k)=\mathrm{FallingFactorial}((z+k)-1, k)$$
+$$\operatorname{RisingFactorial}(z, k)=\operatorname{FallingFactorial}((z+k)-1, k)$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 **Symbols:** **FallingFactorial** — Falling factorial; **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`e78989` · Fungrim entry ↗](https://fungrim.org/entry/e78989)
@@ -107253,15 +108977,15 @@ Used by the Compute Engine for simplification.
 
 $$\binom{z}{k}=\frac{\Gamma(z+1)}{\Gamma(k+1)\Gamma(z-k+1)}$$
 
-**Holds when** $z\in\C\land k\in\N\land z-k\notin-\infty..(-1)$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}\land z-k\notin-\infty..(-1)$.
 Used by the Compute Engine for simplification.
 [`e87c43` · Fungrim entry ↗](https://fungrim.org/entry/e87c43)
 
 ---
 
-$$\mathrm{RisingFactorial}(z, k+1)=(z+k)\mathrm{RisingFactorial}(z, k)$$
+$$\operatorname{RisingFactorial}(z, k+1)=(z+k)\operatorname{RisingFactorial}(z, k)$$
 
-**Holds when** $z\in\C\land k\in\N$.
+**Holds when** $z\in\mathbb{C}\land k\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`fe9fb7` · Fungrim entry ↗](https://fungrim.org/entry/fe9fb7)
@@ -107272,15 +108996,15 @@ Used by the Compute Engine for simplification.
 
 $$\Gamma(z-1)=\frac{\Gamma(z)}{z-1}$$
 
-**Holds when** $z\in\C\setminus(-\infty..1)$.
+**Holds when** $z\in\mathbb{C}\setminus(-\infty..1)$.
 Used by the Compute Engine for simplification.
 [`14af98` · Fungrim entry ↗](https://fungrim.org/entry/14af98)
 
 ---
 
-$$\vert\Gamma(y\imaginaryI)\vert=\sqrt{(\pi)(y\sinh(\pi y))^{-1}}$$
+$$\left|\Gamma(y\imaginaryI)\right|=\sqrt{\frac{\pi}{y\sinh(\pi y)}}$$
 
-**Holds when** $y\in\R\setminus\lbrace0\rbrace$.
+**Holds when** $y\in\mathbb{R}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`1976db` · Fungrim entry ↗](https://fungrim.org/entry/1976db)
 
@@ -107293,9 +109017,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{GammaLn}(z)=(z-\frac{1}{2})\ln(z)-z+\frac{\ln(2\pi)}{2}+\sum_{k=1}^{n-1}\frac{\mathrm{BernoulliB}(2k)}{2k(2k-1)z^{2k-1}}+\mathrm{StirlingSeriesRemainder}(n, z)$$
+$$\operatorname{GammaLn}(z)=(z-\frac{1}{2})\ln(z)-z+\frac{\ln(2\pi)}{2}+\sum_{k=1}^{n-1}\frac{\operatorname{BernoulliB}(2k)}{2k\times(2k-1)z^{2k-1}}+\operatorname{StirlingSeriesRemainder}(n, z)$$
 
-**Holds when** $z\in\C\land z\notin\lparen-\infty, 0\rbrack\land n\in\N^*$.
+**Holds when** $z\in\mathbb{C}\land z\notin\lparen-\infty, 0\rbrack\land n\in\mathbb{N}^*$.
 **Symbols:** **StirlingSeriesRemainder** — Remainder term in the Stirling series for the logarithmic gamma function.
 Used by the Compute Engine for simplification.
 [`37a95a` · Fungrim entry ↗](https://fungrim.org/entry/37a95a)
@@ -107309,9 +109033,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\Gamma(z+n)=\mathrm{RisingFactorial}(z, n)\Gamma(z)$$
+$$\Gamma(z+n)=\operatorname{RisingFactorial}(z, n)\Gamma(z)$$
 
-**Holds when** $z\in\C\setminus\Z_{\le0}\land n\in\N$.
+**Holds when** $z\in\mathbb{C}\setminus\mathbb{Z}_{\le0}\land n\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`56d710` · Fungrim entry ↗](https://fungrim.org/entry/56d710)
@@ -107320,40 +109044,40 @@ Used by the Compute Engine for simplification.
 
 $$\Gamma(z)=(z-1)\Gamma(z-1)$$
 
-**Holds when** $z\in\C\setminus(-\infty..1)$.
+**Holds when** $z\in\mathbb{C}\setminus(-\infty..1)$.
 Used by the Compute Engine for simplification.
 [`639d91` · Fungrim entry ↗](https://fungrim.org/entry/639d91)
 
 ---
 
-$$\exp(\pi z)=\pi((\Gamma(\frac{1}{2}+\imaginaryI z)\Gamma(1/2-\imaginaryI z))^{-1}+(z)(\Gamma(1+\imaginaryI z)\Gamma(1-\imaginaryI z))^{-1})$$
+$$\exponentialE^{\pi z}=\pi(\frac{1}{\Gamma(\frac{1}{2}+\imaginaryI z)\Gamma(1/2-\imaginaryI z)}+\frac{z}{\Gamma(1+\imaginaryI z)\Gamma(1-\imaginaryI z)})$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`6430cc` · Fungrim entry ↗](https://fungrim.org/entry/6430cc)
 
 ---
 
-$$\mathrm{GammaLn}(1+z)=(\sum_{k=2}^{\infty}\frac{1}{k}(\Zeta(k)(-z)^{k}))-\operatorname{EulerGamma}z$$
+$$\operatorname{GammaLn}(1+z)=(\sum_{k=2}^{\infty}\frac{\zeta(k)}{k}(-z)^{k})-\operatorname{EulerGamma}z$$
 
-**Holds when** $z\in\C\land\vert z\vert\lt1$.
+**Holds when** $z\in\mathbb{C}\land\left|z\right|\lt1$.
 Used by the Compute Engine for simplification.
 [`661054` · Fungrim entry ↗](https://fungrim.org/entry/661054)
 
 ---
 
-$$\Gamma(z)=\sqrt{2\pi}z^{z-\frac{1}{2}}\exp(-z)\exp(\sum_{n=1}^{\infty}(((z+n)-1/2)\ln((z+n)/((z+n)-1))-1))$$
+$$\Gamma(z)=\sqrt{2\pi}z^{z-\frac{1}{2}}\exponentialE^{-z}\exponentialE^{\sum_{n=1}^{\infty}(((z+n)-1/2)\ln((z+n)/((z+n)-1))-1)}$$
 
-**Holds when** $z\in\C\land z\notin\lparen-\infty, 0\rbrack$.
+**Holds when** $z\in\mathbb{C}\land z\notin\lparen-\infty, 0\rbrack$.
 Used by the Compute Engine for simplification.
 **Reference:** B. C. Carlson (1977), Special functions of applied mathematics, Academic Press. Proposition 3.8-1.
 [`6d0a95` · Fungrim entry ↗](https://fungrim.org/entry/6d0a95)
 
 ---
 
-$$\mathrm{GammaLn}(z+1)=\mathrm{GammaLn}(z)+\ln(z)$$
+$$\operatorname{GammaLn}(z+1)=\operatorname{GammaLn}(z)+\ln(z)$$
 
-**Holds when** $z\in\C\setminus\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`774d37` · Fungrim entry ↗](https://fungrim.org/entry/774d37)
 
@@ -107361,23 +109085,23 @@ Used by the Compute Engine for simplification.
 
 $$\Gamma(z+1)=z\Gamma(z)$$
 
-**Holds when** $z\in\C\setminus\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`78f1f4` · Fungrim entry ↗](https://fungrim.org/entry/78f1f4)
 
 ---
 
-$$\vert\Gamma(1+y\imaginaryI)\vert=\sqrt{\frac{\pi y}{\sinh(\pi y)}}$$
+$$\left|\Gamma(1+y\imaginaryI)\right|=\sqrt{\frac{\pi y}{\sinh(\pi y)}}$$
 
-**Holds when** $y\in\R\setminus\lbrace0\rbrace$.
+**Holds when** $y\in\mathbb{R}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`94db60` · Fungrim entry ↗](https://fungrim.org/entry/94db60)
 
 ---
 
-$$\Gamma(z)=\exp(\mathrm{GammaLn}(z))$$
+$$\Gamma(z)=\exponentialE^{\operatorname{GammaLn}(z)}$$
 
-**Holds when** $z\in\C\setminus\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for expansion.
 [`a26ac7` · Fungrim entry ↗](https://fungrim.org/entry/a26ac7)
 
@@ -107385,39 +109109,39 @@ Used by the Compute Engine for expansion.
 
 $$\Gamma(z)\Gamma(z+\frac{1}{2})=2^{1-2z}\sqrt{\pi}\Gamma(2z)$$
 
-**Holds when** $z\in\C\land2z\notin\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\land2z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for expansion.
 [`a787eb` · Fungrim entry ↗](https://fungrim.org/entry/a787eb)
 
 ---
 
-$$\Gamma(z)=(\pi)(\sin(\pi z)\Gamma(1-z))^{-1}$$
+$$\Gamma(z)=\frac{\pi}{\sin(\pi z)\Gamma(1-z)}$$
 
-**Holds when** $z\in\C\setminus\Z$.
+**Holds when** $z\in\mathbb{C}\setminus\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`b510b6` · Fungrim entry ↗](https://fungrim.org/entry/b510b6)
 
 ---
 
-$$\cos(\pi z)=(\pi)(\Gamma(\frac{1}{2}+z)\Gamma(1/2-z))^{-1}$$
+$$\cos(\pi z)=\frac{\pi}{\Gamma(\frac{1}{2}+z)\Gamma(1/2-z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`b7a578` · Fungrim entry ↗](https://fungrim.org/entry/b7a578)
 
 ---
 
-$$\vert\Gamma(\frac{1}{2}+y\imaginaryI)\vert=\sqrt{\frac{\pi}{\cosh(\pi y)}}$$
+$$\left|\Gamma(\frac{1}{2}+y\imaginaryI)\right|=\sqrt{\frac{\pi}{\cosh(\pi y)}}$$
 
-**Holds when** $y\in\R$.
+**Holds when** $y\in\mathbb{R}$.
 Used by the Compute Engine for expansion.
 [`c7b921` · Fungrim entry ↗](https://fungrim.org/entry/c7b921)
 
 ---
 
-$$\mathrm{sinc}(\pi z)=(\Gamma(1+z)\Gamma(1-z))^{-1}$$
+$$\operatorname{sinc}(\pi z)=\frac{1}{\Gamma(1+z)\Gamma(1-z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`d16cb4` · Fungrim entry ↗](https://fungrim.org/entry/d16cb4)
 
@@ -107425,7 +109149,7 @@ Used by the Compute Engine for simplification.
 
 $$\Gamma(\overline{z})=\overline{\Gamma(z)}$$
 
-**Holds when** $z\in\C\setminus\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for expansion.
 [`d7d2a0` · Fungrim entry ↗](https://fungrim.org/entry/d7d2a0)
 
@@ -107440,7 +109164,7 @@ Used by the Compute Engine for simplification.
 
 $$\tan(\pi z)=\frac{\Gamma(\frac{1}{2}+z)\Gamma(1/2-z)}{\Gamma(z)\Gamma(1-z)}$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`ee56b9` · Fungrim entry ↗](https://fungrim.org/entry/ee56b9)
 
@@ -107448,7 +109172,7 @@ Used by the Compute Engine for simplification.
 
 $$\Gamma(n)=(n-1)!$$
 
-**Holds when** $n\in\C\setminus\Z_{\le0}$.
+**Holds when** $n\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
 [`f1d31a` · Fungrim entry ↗](https://fungrim.org/entry/f1d31a)
 
@@ -107472,7 +109196,7 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-modular-theta/
 Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **318 identities** for modular forms and theta functions.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
@@ -107485,7 +109209,7 @@ This page is generated from the compiled Fungrim artifact by `scripts/fungrim/ge
 
 ## Dedekind eta function
 
-$$36\tau\mapsto\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)/\mathrm{DedekindEta}(\tau)^{\prime}(\tau)^2-\frac{1}{\mathrm{DedekindEta}(\tau)}(24\tau\mapsto\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)/\mathrm{DedekindEta}(\tau)^{\doubleprime}(\tau)\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau))+\tau\mapsto\frac{1}{\mathrm{DedekindEta}(\tau)}(\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau))^{\tripleprime}(\tau)=0$$
+$$36(\tau\mapsto(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)/\operatorname{DedekindEta}(\tau))^{\prime}(\tau)^2-24(\tau\mapsto(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)/\operatorname{DedekindEta}(\tau))^{\doubleprime}(\tau)(\frac{1}{\operatorname{DedekindEta}(\tau)}(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau))+(\tau\mapsto\frac{1}{\operatorname{DedekindEta}(\tau)}(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau))^{\tripleprime}(\tau)=0$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107494,7 +109218,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(16\imaginaryI)=\frac{\sqrt[4]{2^{1/4}-1}\sqrt{\sqrt{1+2^{1/2}}-2^{5/8}}}{2^{\frac{113}{64}}\sqrt[16]{1+\sqrt{2}}}\mathrm{DedekindEta}(\imaginaryI)$$
+$$\operatorname{DedekindEta}(16\imaginaryI)=\frac{\sqrt[4]{2^{1/4}-1}}{2^{\frac{113}{64}}\sqrt[16]{1+\sqrt{2}}}\sqrt{\sqrt{1+\sqrt{2}}-2^{\frac{5}{8}}}\operatorname{DedekindEta}(\imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [math.stackexchange.com](https://math.stackexchange.com/questions/1334684/what-is-the-exact-value-of-eta6i/1334940)
@@ -107502,7 +109226,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(\tau+1)=\exp(\frac{\pi\imaginaryI}{12})\mathrm{DedekindEta}(\tau)$$
+$$\operatorname{DedekindEta}(\tau+1)=\exponentialE^{\frac{\pi\imaginaryI}{12}}\operatorname{DedekindEta}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107510,7 +109234,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)=\frac{\imaginaryI\mathrm{DedekindEta}(\tau)\mathrm{WeierstrassZeta}(\frac{1}{2}, \tau)}{2\pi}$$
+$$(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)=\frac{\imaginaryI}{2\pi}\operatorname{DedekindEta}(\tau)\operatorname{WeierstrassZeta}(\frac{1}{2}, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **WeierstrassZeta** — Weierstrass zeta function.
@@ -107519,21 +109243,21 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(\exp(\frac{2\pi\imaginaryI}{3}))=\frac{\exp(-((\pi\imaginaryI)/24))\sqrt[8]{3}\sqrt{\Gamma(1/3)}^{3}}{2\pi}$$
+$$\operatorname{DedekindEta}(\exponentialE^{\frac{2\pi\imaginaryI}{3}})=\exponentialE^{-\frac{\pi\imaginaryI}{24}}\frac{\sqrt[8]{3}\sqrt{\Gamma(1/3)}^{3}}{2\pi}$$
 
 Used by the Compute Engine for simplification.
 [`204acd` · Fungrim entry ↗](https://fungrim.org/entry/204acd)
 
 ---
 
-$$\mathrm{DedekindEta}(4\imaginaryI)=(\mathrm{DedekindEta}(\imaginaryI))(2^{\frac{13}{16}}\sqrt[4]{1+\sqrt{2}})^{-1}$$
+$$\operatorname{DedekindEta}(4\imaginaryI)=\frac{\operatorname{DedekindEta}(\imaginaryI)}{2^{\frac{13}{16}}\sqrt[4]{1+\sqrt{2}}}$$
 
 Used by the Compute Engine for simplification.
 [`3a56d8` · Fungrim entry ↗](https://fungrim.org/entry/3a56d8)
 
 ---
 
-$$\mathrm{DedekindEta}(-(\frac{1}{\tau}))=\sqrt{-(\imaginaryI\tau)}\mathrm{DedekindEta}(\tau)$$
+$$\operatorname{DedekindEta}(-\frac{1}{\tau})=\sqrt{-(\imaginaryI\tau)}\operatorname{DedekindEta}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107541,7 +109265,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(6\imaginaryI)=\frac{\sqrt[6]{\frac{5-3^{1/2}}{2}-\frac{3^{3/4}}{2^{1/2}}}\mathrm{DedekindEta}(\imaginaryI)}{6^{\frac{3}{8}}}$$
+$$\operatorname{DedekindEta}(6\imaginaryI)=\frac{\sqrt[6]{(5-3^{1/2})/2-3^{3/4}/2^{1/2}}}{6^{\frac{3}{8}}}\operatorname{DedekindEta}(\imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [math.stackexchange.com](https://math.stackexchange.com/questions/1334684/what-is-the-exact-value-of-eta6i/1334940)
@@ -107549,7 +109273,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(\tau)=\exp(\frac{\pi\imaginaryI\tau}{12})\mathrm{JacobiTheta}(3, \frac{\tau+1}{2}, 3\tau)$$
+$$\operatorname{DedekindEta}(\tau)=\exponentialE^{\frac{\pi\imaginaryI\tau}{12}}\operatorname{JacobiTheta}(3, \frac{\tau+1}{2}, 3\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107557,7 +109281,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(7\imaginaryI)=(\sqrt[4]{\sqrt{7}-\frac{7}{2}+\frac{1}{2}(\sqrt{4\times7^{1/2}-7})}\mathrm{DedekindEta}(\imaginaryI))/\sqrt{7}$$
+$$\operatorname{DedekindEta}(7\imaginaryI)=(\sqrt[4]{\sqrt{7}-7/2+\frac{1}{2}(4\times7^{1/2}-7)^{1/2}}/\sqrt{7})\operatorname{DedekindEta}(\imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [math.stackexchange.com](https://math.stackexchange.com/questions/1334684/what-is-the-exact-value-of-eta6i/1334940)
@@ -107565,7 +109289,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)=\frac{1}{12}(\imaginaryI\pi\mathrm{DedekindEta}(\tau)\mathrm{EisensteinE}(2, \tau))$$
+$$(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)=\frac{\imaginaryI\pi}{12}\operatorname{DedekindEta}(\tau)\operatorname{EisensteinE}(2, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107573,37 +109297,37 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(2\imaginaryI)=\frac{\mathrm{DedekindEta}(\imaginaryI)}{2^{\frac{3}{8}}}$$
+$$\operatorname{DedekindEta}(2\imaginaryI)=\frac{\operatorname{DedekindEta}(\imaginaryI)}{2^{\frac{3}{8}}}$$
 
 Used by the Compute Engine for simplification.
 [`87e9ed` · Fungrim entry ↗](https://fungrim.org/entry/87e9ed)
 
 ---
 
-$$\mathrm{DedekindEtaEpsilon}(a, b, c, d)=\exp(\pi\imaginaryI((a+d)/(12c)-\mathrm{DedekindSum}(d, c)-\frac{1}{4}))$$
+$$\operatorname{DedekindEtaEpsilon}(a, b, c, d)=\exponentialE^{\pi\imaginaryI((a+d)/(12c)-\operatorname{DedekindSum}(d, c)-\frac{1}{4})}$$
 
-**Holds when** $a\in\Z\land b\in\Z\land c\in\Z\land d\in\Z\land ad-bc=1\land c\gt0$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land c\in\mathbb{Z}\land d\in\mathbb{Z}\land ad-bc=1\land c\gt0$.
 **Symbols:** **DedekindEtaEpsilon** — Root of unity in the functional equation of the Dedekind eta function; **DedekindSum** — Dedekind sum.
 Used by the Compute Engine for expansion.
 [`921ef0` · Fungrim entry ↗](https://fungrim.org/entry/921ef0)
 
 ---
 
-$$\mathrm{DedekindEta}(\imaginaryI)=\frac{\Gamma(\frac{1}{4})}{2\pi^{\frac{3}{4}}}$$
+$$\operatorname{DedekindEta}(\imaginaryI)=\frac{\Gamma(\frac{1}{4})}{2\pi^{\frac{3}{4}}}$$
 
 Used by the Compute Engine for simplification.
 [`9b8c9f` · Fungrim entry ↗](https://fungrim.org/entry/9b8c9f)
 
 ---
 
-$$\mathrm{DedekindEta}(3\imaginaryI)=(\mathrm{DedekindEta}(\imaginaryI))(3^{\frac{3}{8}}\sqrt[12]{2+\sqrt{3}})^{-1}$$
+$$\operatorname{DedekindEta}(3\imaginaryI)=\frac{\operatorname{DedekindEta}(\imaginaryI)}{3^{\frac{3}{8}}\sqrt[12]{2+\sqrt{3}}}$$
 
 Used by the Compute Engine for simplification.
 [`9ce413` · Fungrim entry ↗](https://fungrim.org/entry/9ce413)
 
 ---
 
-$$\mathrm{DedekindEta}(\tau+\frac{1}{2})=\frac{\exp(\frac{\pi\imaginaryI}{24})\mathrm{DedekindEta}(2\tau)^3}{\mathrm{DedekindEta}(\tau)\mathrm{DedekindEta}(4\tau)}$$
+$$\operatorname{DedekindEta}(\tau+\frac{1}{2})=\exponentialE^{\frac{\pi\imaginaryI}{24}}\frac{\operatorname{DedekindEta}(2\tau)^3}{\operatorname{DedekindEta}(\tau)\operatorname{DedekindEta}(4\tau)}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107611,7 +109335,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(\tau+24)=\mathrm{DedekindEta}(\tau)$$
+$$\operatorname{DedekindEta}(\tau+24)=\operatorname{DedekindEta}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107619,7 +109343,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(8\imaginaryI)=\frac{\sqrt{2^{1/4}-1}\mathrm{DedekindEta}(\imaginaryI)}{2^{\frac{41}{32}}\sqrt[8]{1+\sqrt{2}}}$$
+$$\operatorname{DedekindEta}(8\imaginaryI)=\frac{\sqrt{2^{1/4}-1}}{2^{\frac{41}{32}}\sqrt[8]{1+\sqrt{2}}}\operatorname{DedekindEta}(\imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [math.stackexchange.com](https://math.stackexchange.com/questions/1334684/what-is-the-exact-value-of-eta6i/1334940)
@@ -107627,7 +109351,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(5\imaginaryI)=\frac{\mathrm{DedekindEta}(\imaginaryI)}{\sqrt{5\varphi}}$$
+$$\operatorname{DedekindEta}(5\imaginaryI)=\frac{\operatorname{DedekindEta}(\imaginaryI)}{\sqrt{5\varphi}}$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [math.stackexchange.com](https://math.stackexchange.com/questions/1334684/what-is-the-exact-value-of-eta6i/1334940)
@@ -107635,7 +109359,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(\mathrm{DedekindEta}(\tau)^2(33\tau\mapsto\mathrm{DedekindEta}(\tau)^{\doubleprime}(\tau)^2+\mathrm{DedekindEta}(\tau)\tau\mapsto\mathrm{DedekindEta}(\tau)^{(4)}(\tau))-18{\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)}^4+12\mathrm{DedekindEta}(\tau)\tau\mapsto\mathrm{DedekindEta}(\tau)^{\doubleprime}(\tau)\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)^2)-28\mathrm{DedekindEta}(\tau)^2\tau\mapsto\mathrm{DedekindEta}(\tau)^{\tripleprime}(\tau)\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)=0$$
+$$(\operatorname{DedekindEta}(\tau)^2(33(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\doubleprime}(\tau)^2+\operatorname{DedekindEta}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{(4)}(\tau))-18{(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)}^4+12\operatorname{DedekindEta}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\doubleprime}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)^2)-28\operatorname{DedekindEta}(\tau)^2(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\tripleprime}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)=0$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107644,7 +109368,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEta}(\sqrt{3}\imaginaryI)=\frac{\sqrt[8]{3}\sqrt{\Gamma(1/3)}^{3}}{2^{\frac{4}{3}}\pi}$$
+$$\operatorname{DedekindEta}(\sqrt{3}\imaginaryI)=\frac{\sqrt[8]{3}}{2^{\frac{4}{3}}}(\frac{1}{\pi}\sqrt{\Gamma(1/3)}^{3})$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [math.stackexchange.com](https://math.stackexchange.com/questions/1334684/what-is-the-exact-value-of-eta6i/1334940)
@@ -107652,15 +109376,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DedekindEtaEpsilon}(1, b, 0, 1)=\exp(\frac{\pi\imaginaryI b}{12})$$
+$$\operatorname{DedekindEtaEpsilon}(1, b, 0, 1)=\exponentialE^{\frac{\pi\imaginaryI b}{12}}$$
 
 **Symbols:** **DedekindEtaEpsilon** — Root of unity in the functional equation of the Dedekind eta function.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`f04e01` · Fungrim entry ↗](https://fungrim.org/entry/f04e01)
 
 ---
 
-$$\mathrm{DedekindEta}(\tau)=\exp(\frac{\pi\imaginaryI\tau}{12})\mathrm{EulerQSeries}(\exp(2\pi\imaginaryI\tau))$$
+$$\operatorname{DedekindEta}(\tau)=\exponentialE^{\frac{\pi\imaginaryI\tau}{12}}\operatorname{EulerQSeries}(\exponentialE^{2\pi\imaginaryI\tau})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **EulerQSeries** — Euler's q-series.
@@ -107671,7 +109395,7 @@ Used by the Compute Engine for simplification.
 
 ## Illustrations of Eisenstein series
 
-$$\mathrm{EisensteinE}(2, \tau)=-(\frac{12\imaginaryI\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)}{\pi\mathrm{DedekindEta}(\tau)})$$
+$$\operatorname{EisensteinE}(2, \tau)=-(\frac{12\imaginaryI}{\pi}(\frac{1}{\operatorname{DedekindEta}(\tau)}(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)))$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107679,7 +109403,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(8, \tau)=\mathrm{EisensteinE}(4, \tau)^2$$
+$$\operatorname{EisensteinE}(8, \tau)=\operatorname{EisensteinE}(4, \tau)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for expansion.
@@ -107687,16 +109411,16 @@ Used by the Compute Engine for expansion.
 
 ---
 
-$$\mathrm{EisensteinE}(2k, \tau)=\frac{\mathrm{EisensteinG}(2k, \tau)}{2\Zeta(2k)}$$
+$$\operatorname{EisensteinE}(2k, \tau)=\frac{\operatorname{EisensteinG}(2k, \tau)}{2\zeta(2k)}$$
 
-**Holds when** $k\in\N^*\land\Im(\tau)\gt0$.
+**Holds when** $k\in\mathbb{N}^*\land\Im(\tau)\gt0$.
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
 [`0a2120` · Fungrim entry ↗](https://fungrim.org/entry/0a2120)
 
 ---
 
-$$\mathrm{EisensteinE}(6, \tau)=\frac{\mathrm{DedekindEta}(\tau)^{24}}{\mathrm{DedekindEta}(2\tau)^{12}}-480\mathrm{DedekindEta}(2\tau)^{12}-(16\,896\mathrm{DedekindEta}(2\tau)^{12}\mathrm{DedekindEta}(4\tau)^8)/\mathrm{DedekindEta}(\tau)^8+\frac{8\,192\mathrm{DedekindEta}(4\tau)^{24}}{\mathrm{DedekindEta}(2\tau)^{12}}$$
+$$\operatorname{EisensteinE}(6, \tau)=\frac{\operatorname{DedekindEta}(\tau)^{24}}{\operatorname{DedekindEta}(2\tau)^{12}}-480\operatorname{DedekindEta}(2\tau)^{12}-16\,896\times((\operatorname{DedekindEta}(2\tau)^{12}\operatorname{DedekindEta}(4\tau)^8)/\operatorname{DedekindEta}(\tau)^8)+8\,192\times\frac{\operatorname{DedekindEta}(4\tau)^{24}}{\operatorname{DedekindEta}(2\tau)^{12}}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107705,7 +109429,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinG}(6, \exp(\frac{2\pi\imaginaryI}{3}))=\frac{\Gamma(1/3)^{18}}{8\,960\pi^6}$$
+$$\operatorname{EisensteinG}(6, \exponentialE^{\frac{2\pi\imaginaryI}{3}})=\frac{\Gamma(1/3)^{18}}{8\,960\pi^6}$$
 
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
@@ -107713,7 +109437,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(6, \tau)=\frac{1}{2}((\mathrm{JacobiTheta}(3, 0, \tau)^{12}+\mathrm{JacobiTheta}(4, 0, \tau)^{12})-3\mathrm{JacobiTheta}(2, 0, \tau)^8(\mathrm{JacobiTheta}(3, 0, \tau)^4+\mathrm{JacobiTheta}(4, 0, \tau)^4))$$
+$$\operatorname{EisensteinE}(6, \tau)=\frac{1}{2}((\operatorname{JacobiTheta}(3, 0, \tau)^{12}+\operatorname{JacobiTheta}(4, 0, \tau)^{12})-3\operatorname{JacobiTheta}(2, 0, \tau)^8(\operatorname{JacobiTheta}(3, 0, \tau)^4+\operatorname{JacobiTheta}(4, 0, \tau)^4))$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107721,15 +109445,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(2k, \tau)=1-\frac{4k(\sum_{n=1}^{\infty}(\sum_{m=1}^{\infty}n^{2k-1}\exp(2\pi\imaginaryI\tau)^{mn}))}{\mathrm{BernoulliB}(2k)}$$
+$$\operatorname{EisensteinE}(2k, \tau)=1-\frac{4k}{\operatorname{BernoulliB}(2k)}(\sum_{n=1}^{\infty}(\sum_{m=1}^{\infty}n^{2k-1}{\exponentialE^{2\pi\imaginaryI\tau}}^{mn}))$$
 
-**Holds when** $k\in\N^*\land\Im(\tau)\gt0$.
+**Holds when** $k\in\mathbb{N}^*\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`15b347` · Fungrim entry ↗](https://fungrim.org/entry/15b347)
 
 ---
 
-$$\mathrm{EisensteinE}(6, \tau)=1+63(\sum_{m=1}^{\infty}\frac{2\cos(\pi m\tau)^4+11\cos(\pi m\tau)^2+2}{\sin(\pi m\tau)^6})$$
+$$\operatorname{EisensteinE}(6, \tau)=1+63(\sum_{m=1}^{\infty}\frac{2\cos(\pi m\tau)^4+11\cos(\pi m\tau)^2+2}{\sin(\pi m\tau)^6})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107737,7 +109461,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(2, \tau)=1+6(\sum_{m=1}^{\infty}(\sin(\pi m\tau)^2)^{-1})$$
+$$\operatorname{EisensteinE}(2, \tau)=1+6(\sum_{m=1}^{\infty}\frac{1}{\sin(\pi m\tau)^2})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107745,23 +109469,23 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinG}(2k, \tau+n)=\mathrm{EisensteinG}(2k, \tau)$$
+$$\operatorname{EisensteinG}(2k, \tau+n)=\operatorname{EisensteinG}(2k, \tau)$$
 
-**Holds when** $k\in\N^*\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $k\in\mathbb{N}^*\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
 [`23a5e0` · Fungrim entry ↗](https://fungrim.org/entry/23a5e0)
 
 ---
 
-$$\mathrm{EisensteinE}(2, \exp(\frac{2\pi\imaginaryI}{3}))=\frac{2\sqrt{3}}{\pi}$$
+$$\operatorname{EisensteinE}(2, \exponentialE^{\frac{2\pi\imaginaryI}{3}})=\frac{2\sqrt{3}}{\pi}$$
 
 Used by the Compute Engine for simplification.
 [`30a054` · Fungrim entry ↗](https://fungrim.org/entry/30a054)
 
 ---
 
-$$\mathrm{EisensteinG}(4, \exp(\frac{2\pi\imaginaryI}{3}))=\mathrm{EisensteinE}(4, \exp(\frac{2\pi\imaginaryI}{3}))=0$$
+$$\operatorname{EisensteinG}(4, \exponentialE^{\frac{2\pi\imaginaryI}{3}})=\operatorname{EisensteinE}(4, \exponentialE^{\frac{2\pi\imaginaryI}{3}})=0$$
 
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
@@ -107769,7 +109493,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(12, \tau)=\frac{1}{691}(441\mathrm{EisensteinE}(4, \tau)^3+250\mathrm{EisensteinE}(6, \tau)^2)$$
+$$\operatorname{EisensteinE}(12, \tau)=\frac{1}{691}(441\operatorname{EisensteinE}(4, \tau)^3+250\operatorname{EisensteinE}(6, \tau)^2)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107777,7 +109501,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(2, \tau)=(6\mathrm{WeierstrassZeta}(\frac{1}{2}, \tau))/\pi^2$$
+$$\operatorname{EisensteinE}(2, \tau)=\frac{6}{\pi^2}\operatorname{WeierstrassZeta}(\frac{1}{2}, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **WeierstrassZeta** — Weierstrass zeta function.
@@ -107786,7 +109510,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\tau\mapsto\mathrm{EisensteinE}(6, \tau)^{\prime}(\tau)=\frac{1}{2}(2\pi\imaginaryI(\mathrm{EisensteinE}(2, \tau)\mathrm{EisensteinE}(6, \tau)-\mathrm{EisensteinE}(4, \tau)^2))$$
+$$(\tau\mapsto\operatorname{EisensteinE}(6, \tau))^{\prime}(\tau)=2\pi\imaginaryI(\frac{1}{2}(\operatorname{EisensteinE}(2, \tau)\operatorname{EisensteinE}(6, \tau)-\operatorname{EisensteinE}(4, \tau)^2))$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for expansion.
@@ -107795,7 +109519,7 @@ Used by the Compute Engine for expansion.
 
 ---
 
-$$\mathrm{EisensteinE}(4, \tau)=\frac{\mathrm{DedekindEta}(\tau)^{16}}{\mathrm{DedekindEta}(2\tau)^8}+(256\mathrm{DedekindEta}(2\tau)^{16})/\mathrm{DedekindEta}(\tau)^8$$
+$$\operatorname{EisensteinE}(4, \tau)=\frac{\operatorname{DedekindEta}(\tau)^{16}}{\operatorname{DedekindEta}(2\tau)^8}+256\times(\operatorname{DedekindEta}(2\tau)^{16}/\operatorname{DedekindEta}(\tau)^8)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107804,14 +109528,14 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(4, \imaginaryI)=\frac{3\Gamma(1/4)^8}{64\pi^6}$$
+$$\operatorname{EisensteinE}(4, \imaginaryI)=\frac{3\Gamma(1/4)^8}{64\pi^6}$$
 
 Used by the Compute Engine for simplification.
 [`53fcdd` · Fungrim entry ↗](https://fungrim.org/entry/53fcdd)
 
 ---
 
-$$\mathrm{EisensteinG}(2, \imaginaryI)=\pi$$
+$$\operatorname{EisensteinG}(2, \imaginaryI)=\pi$$
 
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
@@ -107819,14 +109543,14 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(6, \exp(\frac{2\pi\imaginaryI}{3}))=\frac{27\Gamma(1/3)^{18}}{512\pi^{12}}$$
+$$\operatorname{EisensteinE}(6, \exponentialE^{\frac{2\pi\imaginaryI}{3}})=\frac{27\Gamma(1/3)^{18}}{512\pi^{12}}$$
 
 Used by the Compute Engine for simplification.
 [`6c71c0` · Fungrim entry ↗](https://fungrim.org/entry/6c71c0)
 
 ---
 
-$$\mathrm{EisensteinE}(8, \tau)=\frac{1}{2}(\mathrm{JacobiTheta}(2, 0, \tau)^{16}+\mathrm{JacobiTheta}(3, 0, \tau)^{16}+\mathrm{JacobiTheta}(4, 0, \tau)^{16})$$
+$$\operatorname{EisensteinE}(8, \tau)=\frac{1}{2}(\operatorname{JacobiTheta}(2, 0, \tau)^{16}+\operatorname{JacobiTheta}(3, 0, \tau)^{16}+\operatorname{JacobiTheta}(4, 0, \tau)^{16})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107834,7 +109558,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(2, \tau)=1-12(\sum_{m=1}^{\infty}(\cos(2\pi m\tau)-1)^{-1})$$
+$$\operatorname{EisensteinE}(2, \tau)=1-12(\sum_{m=1}^{\infty}\frac{1}{\cos(2\pi m\tau)-1})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107842,15 +109566,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(2k, \tau)=1-\frac{4k(\sum_{n=1}^{\infty}\mathrm{DivisorSigma}(2k-1, n)\exp(2\pi\imaginaryI\tau)^{n})}{\mathrm{BernoulliB}(2k)}$$
+$$\operatorname{EisensteinE}(2k, \tau)=1-\frac{4k}{\operatorname{BernoulliB}(2k)}(\sum_{n=1}^{\infty}\operatorname{DivisorSigma}(2k-1, n){\exponentialE^{2\pi\imaginaryI\tau}}^{n})$$
 
-**Holds when** $k\in\N^*\land\Im(\tau)\gt0$.
+**Holds when** $k\in\mathbb{N}^*\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`7c00e6` · Fungrim entry ↗](https://fungrim.org/entry/7c00e6)
 
 ---
 
-$$\tau\mapsto\mathrm{EisensteinE}(2, \tau)^{\prime}(\tau)=\frac{1}{12}(2\pi\imaginaryI(\mathrm{EisensteinE}(2, \tau)^2-\mathrm{EisensteinE}(4, \tau)))$$
+$$(\tau\mapsto\operatorname{EisensteinE}(2, \tau))^{\prime}(\tau)=2\pi\imaginaryI(\frac{1}{12}(\operatorname{EisensteinE}(2, \tau)^2-\operatorname{EisensteinE}(4, \tau)))$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107859,15 +109583,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(2k, \tau)=1-\frac{4k(\sum_{n=1}^{\infty}(n^{2k-1}\exp(2\pi\imaginaryI\tau)^{n})/(1-\exp(2\pi\imaginaryI\tau)^{n}))}{\mathrm{BernoulliB}(2k)}$$
+$$\operatorname{EisensteinE}(2k, \tau)=1-\frac{4k}{\operatorname{BernoulliB}(2k)}(\sum_{n=1}^{\infty}\frac{n^{2k-1}{\exponentialE^{2\pi\imaginaryI\tau}}^{n}}{1-{\exponentialE^{2\pi\imaginaryI\tau}}^{n}})$$
 
-**Holds when** $k\in\N^*\land\Im(\tau)\gt0$.
+**Holds when** $k\in\mathbb{N}^*\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`848d97` · Fungrim entry ↗](https://fungrim.org/entry/848d97)
 
 ---
 
-$$\mathrm{EisensteinE}(14, \tau)=\mathrm{EisensteinE}(4, \tau)\mathrm{EisensteinE}(10, \tau)$$
+$$\operatorname{EisensteinE}(14, \tau)=\operatorname{EisensteinE}(4, \tau)\operatorname{EisensteinE}(10, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107875,7 +109599,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinG}(2, \exp(\frac{2\pi\imaginaryI}{3}))=\frac{2\pi}{\sqrt{3}}$$
+$$\operatorname{EisensteinG}(2, \exponentialE^{\frac{2\pi\imaginaryI}{3}})=\frac{2\pi}{\sqrt{3}}$$
 
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
@@ -107883,7 +109607,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(6, \tau)^2=\frac{1}{8}({(\mathrm{JacobiTheta}(2, 0, \tau)^8+\mathrm{JacobiTheta}(3, 0, \tau)^8+\mathrm{JacobiTheta}(4, 0, \tau)^8)}^3-54(\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau))^8)$$
+$$\operatorname{EisensteinE}(6, \tau)^2=\frac{1}{8}((\operatorname{JacobiTheta}(2, 0, \tau)^8+\operatorname{JacobiTheta}(3, 0, \tau)^8+\operatorname{JacobiTheta}(4, 0, \tau)^8)^3-54(\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau))^8)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107891,7 +109615,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinG}(6, \imaginaryI)=\mathrm{EisensteinE}(6, \imaginaryI)=0$$
+$$\operatorname{EisensteinG}(6, \imaginaryI)=\operatorname{EisensteinE}(6, \imaginaryI)=0$$
 
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
@@ -107899,14 +109623,14 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(2, \imaginaryI)=\frac{3}{\pi}$$
+$$\operatorname{EisensteinE}(2, \imaginaryI)=\frac{3}{\pi}$$
 
 Used by the Compute Engine for simplification.
 [`a691b3` · Fungrim entry ↗](https://fungrim.org/entry/a691b3)
 
 ---
 
-$$\mathrm{EisensteinE}(4, \tau)=1+30(\sum_{m=1}^{\infty}\frac{\cos(\pi m\tau)^2+1}{\sin(\pi m\tau)^4})$$
+$$\operatorname{EisensteinE}(4, \tau)=1+30(\sum_{m=1}^{\infty}\frac{\cos(\pi m\tau)^2+1}{\sin(\pi m\tau)^4})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107914,7 +109638,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(10, \tau)=\mathrm{EisensteinE}(4, \tau)\mathrm{EisensteinE}(6, \tau)$$
+$$\operatorname{EisensteinE}(10, \tau)=\operatorname{EisensteinE}(4, \tau)\operatorname{EisensteinE}(6, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107922,7 +109646,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\tau\mapsto\mathrm{EisensteinE}(4, \tau)^{\prime}(\tau)=\frac{1}{3}(2\pi\imaginaryI(\mathrm{EisensteinE}(2, \tau)\mathrm{EisensteinE}(4, \tau)-\mathrm{EisensteinE}(6, \tau)))$$
+$$(\tau\mapsto\operatorname{EisensteinE}(4, \tau))^{\prime}(\tau)=2\pi\imaginaryI(\frac{1}{3}(\operatorname{EisensteinE}(2, \tau)\operatorname{EisensteinE}(4, \tau)-\operatorname{EisensteinE}(6, \tau)))$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for expansion.
@@ -107931,16 +109655,16 @@ Used by the Compute Engine for expansion.
 
 ---
 
-$$\mathrm{EisensteinG}(2k, \tau)=2\Zeta(2k)+2(\sum_{m=1}^{\infty}(\sum_{n\in \Z}((m\tau+n)^{2k})^{-1}))$$
+$$\operatorname{EisensteinG}(2k, \tau)=2\zeta(2k)+2(\sum_{m=1}^{\infty}(\sum_{n\in \mathbb{Z}}\frac{1}{(m\tau+n)^{2k}}))$$
 
-**Holds when** $k\in\N^*\land\Im(\tau)\gt0$.
+**Holds when** $k\in\mathbb{N}^*\land\Im(\tau)\gt0$.
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
 [`b07750` · Fungrim entry ↗](https://fungrim.org/entry/b07750)
 
 ---
 
-$$\mathrm{EisensteinG}(2, \tau)=2\mathrm{WeierstrassZeta}(\frac{1}{2}, \tau)$$
+$$\operatorname{EisensteinG}(2, \tau)=2\operatorname{WeierstrassZeta}(\frac{1}{2}, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **EisensteinG** — Eisenstein series; **WeierstrassZeta** — Weierstrass zeta function.
@@ -107949,7 +109673,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(4, \tau)^3-\mathrm{EisensteinE}(6, \tau)^2=\frac{1}{4}(27(\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau))^8)$$
+$$\operatorname{EisensteinE}(4, \tau)^3-\operatorname{EisensteinE}(6, \tau)^2=\frac{27}{4}(\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau))^8$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107957,7 +109681,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(4, \tau)=\frac{1}{2}(\mathrm{JacobiTheta}(2, 0, \tau)^8+\mathrm{JacobiTheta}(3, 0, \tau)^8+\mathrm{JacobiTheta}(4, 0, \tau)^8)$$
+$$\operatorname{EisensteinE}(4, \tau)=\frac{1}{2}(\operatorname{JacobiTheta}(2, 0, \tau)^8+\operatorname{JacobiTheta}(3, 0, \tau)^8+\operatorname{JacobiTheta}(4, 0, \tau)^8)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107965,15 +109689,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(2k, \tau+n)=\mathrm{EisensteinE}(2k, \tau)$$
+$$\operatorname{EisensteinE}(2k, \tau+n)=\operatorname{EisensteinE}(2k, \tau)$$
 
-**Holds when** $k\in\N^*\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $k\in\mathbb{N}^*\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`d56eb6` · Fungrim entry ↗](https://fungrim.org/entry/d56eb6)
 
 ---
 
-$$\mathrm{EisensteinG}(2, \tau)=-(\frac{1}{\mathrm{DedekindEta}(\tau)}(4\pi\imaginaryI\tau\mapsto\mathrm{DedekindEta}(\tau)^{\prime}(\tau)))$$
+$$\operatorname{EisensteinG}(2, \tau)=-(4\pi\imaginaryI(\frac{1}{\operatorname{DedekindEta}(\tau)}(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)))$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **EisensteinG** — Eisenstein series.
@@ -107982,7 +109706,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinG}(4, \imaginaryI)=\frac{\Gamma(1/4)^8}{960\pi^2}$$
+$$\operatorname{EisensteinG}(4, \imaginaryI)=\frac{\Gamma(1/4)^8}{960\pi^2}$$
 
 **Symbols:** **EisensteinG** — Eisenstein series.
 Used by the Compute Engine for simplification.
@@ -107990,7 +109714,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(14, \tau)=\mathrm{EisensteinE}(4, \tau)^2\mathrm{EisensteinE}(6, \tau)$$
+$$\operatorname{EisensteinE}(14, \tau)=\operatorname{EisensteinE}(4, \tau)^2\operatorname{EisensteinE}(6, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -107998,7 +109722,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{EisensteinE}(14, \tau)=\mathrm{EisensteinE}(6, \tau)\mathrm{EisensteinE}(8, \tau)$$
+$$\operatorname{EisensteinE}(14, \tau)=\operatorname{EisensteinE}(6, \tau)\operatorname{EisensteinE}(8, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108008,39 +109732,39 @@ Used by the Compute Engine for simplification.
 
 ## Jacobi theta functions
 
-$$\mathrm{JacobiTheta}(3, 4z, 4\tau)=\frac{\mathrm{JacobiTheta}(3, 1/8-z, \tau)\mathrm{JacobiTheta}(3, \frac{1}{8}+z, \tau)\mathrm{JacobiTheta}(3, 3/8-z, \tau)\mathrm{JacobiTheta}(3, \frac{3}{8}+z, \tau)}{\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(3, \frac{1}{4}, \tau)}$$
+$$\operatorname{JacobiTheta}(3, 4z, 4\tau)=\frac{\operatorname{JacobiTheta}(3, 1/8-z, \tau)\operatorname{JacobiTheta}(3, \frac{1}{8}+z, \tau)\operatorname{JacobiTheta}(3, 3/8-z, \tau)\operatorname{JacobiTheta}(3, \frac{3}{8}+z, \tau)}{\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(3, \frac{1}{4}, \tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`0096a8` · Fungrim entry ↗](https://fungrim.org/entry/0096a8)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(1, z, \tau)}^{\prime}(z)=-(\frac{\pi\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(1, z, \tau)^2})$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(1, z, \tau)})^{\prime}(z)=-(\pi\operatorname{JacobiTheta}(3, 0, \tau)^2\frac{\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(1, z, \tau)^2})$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`0373dc` · Fungrim entry ↗](https://fungrim.org/entry/0373dc)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, \tau, 2r+1)=0$$
+$$\operatorname{JacobiTheta}(4, 0, \tau, 2r+1)=0$$
 
-**Holds when** $\Im(\tau)\gt0\land r\in\N$.
+**Holds when** $\Im(\tau)\gt0\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`055b0a` · Fungrim entry ↗](https://fungrim.org/entry/055b0a)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \frac{-1}{\tau})=\sqrt{\frac{\tau}{\imaginaryI}}\exp(\pi\imaginaryI\tau z^2)\mathrm{JacobiTheta}(4, \tau z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z, \frac{-1}{\tau})=\sqrt{\frac{\tau}{\imaginaryI}}\exponentialE^{\pi\imaginaryI\tau z^2}\operatorname{JacobiTheta}(4, \tau z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`06319a` · Fungrim entry ↗](https://fungrim.org/entry/06319a)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)^2=1+4(\sum_{n=1}^{\infty}\frac{\exp(\pi\imaginaryI\tau)^{n}}{1+\exp(\pi\imaginaryI\tau)^{2n}})$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)^2=1+4(\sum_{n=1}^{\infty}\frac{{\exponentialE^{\pi\imaginaryI\tau}}^{n}}{1+{\exponentialE^{\pi\imaginaryI\tau}}^{2n}})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108048,94 +109772,94 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(3, z+w, \tau)\mathrm{JacobiTheta}(4, z-w, \tau)=\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)\mathrm{JacobiTheta}(3, w, \tau)\mathrm{JacobiTheta}(4, w, \tau)-\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(1, w, \tau)\mathrm{JacobiTheta}(2, w, \tau)$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(3, z+w, \tau)\operatorname{JacobiTheta}(4, z-w, \tau)=\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)\operatorname{JacobiTheta}(3, w, \tau)\operatorname{JacobiTheta}(4, w, \tau)-\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(1, w, \tau)\operatorname{JacobiTheta}(2, w, \tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`077394` · Fungrim entry ↗](https://fungrim.org/entry/077394)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \tau)=\exp(\pi\imaginaryI(z+\frac{\tau}{4}))\mathrm{JacobiTheta}(3, z+\frac{\tau}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(2, z, \tau)=\exponentialE^{\pi\imaginaryI(z+\frac{\tau}{4})}\operatorname{JacobiTheta}(3, z+\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`0878a4` · Fungrim entry ↗](https://fungrim.org/entry/0878a4)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau)^4+\mathrm{JacobiTheta}(3, z, \tau)^4=\mathrm{JacobiTheta}(2, z, \tau)^4+\mathrm{JacobiTheta}(4, z, \tau)^4$$
+$$\operatorname{JacobiTheta}(1, z, \tau)^4+\operatorname{JacobiTheta}(3, z, \tau)^4=\operatorname{JacobiTheta}(2, z, \tau)^4+\operatorname{JacobiTheta}(4, z, \tau)^4$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for expansion.
 [`08822c` · Fungrim entry ↗](https://fungrim.org/entry/08822c)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 2z, 2\tau)=\frac{\mathrm{JacobiTheta}(3, 1/4-z, \tau)\mathrm{JacobiTheta}(3, \frac{1}{4}+z, \tau)}{\mathrm{JacobiTheta}(4, 0, 2\tau)}$$
+$$\operatorname{JacobiTheta}(3, 2z, 2\tau)=\frac{\operatorname{JacobiTheta}(3, 1/4-z, \tau)\operatorname{JacobiTheta}(3, \frac{1}{4}+z, \tau)}{\operatorname{JacobiTheta}(4, 0, 2\tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`0a9ec2` · Fungrim entry ↗](https://fungrim.org/entry/0a9ec2)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)^2=\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)^2-\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)^2$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)^2\operatorname{JacobiTheta}(2, z, \tau)^2=\operatorname{JacobiTheta}(2, 0, \tau)^2\operatorname{JacobiTheta}(3, z, \tau)^2-\operatorname{JacobiTheta}(4, 0, \tau)^2\operatorname{JacobiTheta}(1, z, \tau)^2$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`0e2635` · Fungrim entry ↗](https://fungrim.org/entry/0e2635)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z+\tau, \tau)=\exp(-(\pi\imaginaryI(2z+\tau)))\mathrm{JacobiTheta}(3, z, \tau)$$
+$$\operatorname{JacobiTheta}(3, z+\tau, \tau)=\exponentialE^{-(\pi\imaginaryI(2z+\tau))}\operatorname{JacobiTheta}(3, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`103bfb` · Fungrim entry ↗](https://fungrim.org/entry/103bfb)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \tau)=\imaginaryI\exp(\pi\imaginaryI(z+\frac{\tau}{4}))\mathrm{JacobiTheta}(2, z+\frac{1}{2}+\frac{\tau}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(4, z, \tau)=\imaginaryI\exponentialE^{\pi\imaginaryI(z+\frac{\tau}{4})}\operatorname{JacobiTheta}(2, z+\frac{1}{2}+\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`10ca40` · Fungrim entry ↗](https://fungrim.org/entry/10ca40)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \imaginaryI)=\frac{\Gamma(\frac{1}{4})}{\sqrt{2}\pi^{\frac{3}{4}}}$$
+$$\operatorname{JacobiTheta}(3, 0, \imaginaryI)=\frac{\Gamma(\frac{1}{4})}{\sqrt{2}\pi^{\frac{3}{4}}}$$
 
 Used by the Compute Engine for simplification.
 [`1403b5` · Fungrim entry ↗](https://fungrim.org/entry/1403b5)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(1, w, \tau)=\mathrm{JacobiTheta}(3, z+w, 2\tau)\mathrm{JacobiTheta}(2, z-w, 2\tau)-\mathrm{JacobiTheta}(2, z+w, 2\tau)\mathrm{JacobiTheta}(3, z-w, 2\tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(1, w, \tau)=\operatorname{JacobiTheta}(3, z+w, 2\tau)\operatorname{JacobiTheta}(2, z-w, 2\tau)-\operatorname{JacobiTheta}(2, z+w, 2\tau)\operatorname{JacobiTheta}(3, z-w, 2\tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`1792a9` · Fungrim entry ↗](https://fungrim.org/entry/1792a9)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \tau+2n)=\mathrm{JacobiTheta}(4, z, \tau)$$
+$$\operatorname{JacobiTheta}(4, z, \tau+2n)=\operatorname{JacobiTheta}(4, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`19acd8` · Fungrim entry ↗](https://fungrim.org/entry/19acd8)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, 2\tau)(\mathrm{JacobiTheta}(1, z, \tau)^2-\mathrm{JacobiTheta}(2, z, \tau)^2)=\mathrm{JacobiTheta}(3, 0, 2\tau)(\mathrm{JacobiTheta}(4, z, \tau)^2-\mathrm{JacobiTheta}(3, z, \tau)^2)$$
+$$\operatorname{JacobiTheta}(2, 0, 2\tau)(\operatorname{JacobiTheta}(1, z, \tau)^2-\operatorname{JacobiTheta}(2, z, \tau)^2)=\operatorname{JacobiTheta}(3, 0, 2\tau)(\operatorname{JacobiTheta}(4, z, \tau)^2-\operatorname{JacobiTheta}(3, z, \tau)^2)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for expansion.
 [`1c67c8` · Fungrim entry ↗](https://fungrim.org/entry/1c67c8)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, \tau)^4-\mathrm{JacobiTheta}(2, 0, \tau)^4=1-24(\sum_{n=0}^{\infty}\frac{(2n+1)\exp(\pi\imaginaryI\tau)^{2n+1}}{1+\exp(\pi\imaginaryI\tau)^{2n+1}})$$
+$$\operatorname{JacobiTheta}(4, 0, \tau)^4-\operatorname{JacobiTheta}(2, 0, \tau)^4=1-24(\sum_{n=0}^{\infty}\frac{(2n+1){\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}}{1+{\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108143,15 +109867,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau+n)=\exp(\frac{\pi\imaginaryI n}{4})\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau+n)=\exponentialE^{\frac{\pi\imaginaryI n}{4}}\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`1fa8e7` · Fungrim entry ↗](https://fungrim.org/entry/1fa8e7)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)^4=\mathrm{JacobiTheta}(2, 0, \tau)^4+\mathrm{JacobiTheta}(4, 0, \tau)^4$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)^4=\operatorname{JacobiTheta}(2, 0, \tau)^4+\operatorname{JacobiTheta}(4, 0, \tau)^4$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108159,23 +109883,23 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+w, \tau)\mathrm{JacobiTheta}(2, z-w, \tau)\mathrm{JacobiTheta}(2, 0, \tau)^2=\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2=\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2-\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(2, z+w, \tau)\operatorname{JacobiTheta}(2, z-w, \tau)\operatorname{JacobiTheta}(2, 0, \tau)^2=\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2=\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2-\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`1feda6` · Fungrim entry ↗](https://fungrim.org/entry/1feda6)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 2z, \tau)=\frac{\mathrm{JacobiTheta}(1, z, \tau)^4+\mathrm{JacobiTheta}(3, z, \tau)^4}{\mathrm{JacobiTheta}(3, 0, \tau)^3}$$
+$$\operatorname{JacobiTheta}(3, 2z, \tau)=\frac{\operatorname{JacobiTheta}(1, z, \tau)^4+\operatorname{JacobiTheta}(3, z, \tau)^4}{\operatorname{JacobiTheta}(3, 0, \tau)^3}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`20d581` · Fungrim entry ↗](https://fungrim.org/entry/20d581)
 
 ---
 
-$$2\mathrm{JacobiTheta}(2, 0, 2\tau)^2=\mathrm{JacobiTheta}(3, 0, \tau)^2-\mathrm{JacobiTheta}(4, 0, \tau)^2$$
+$$2\operatorname{JacobiTheta}(2, 0, 2\tau)^2=\operatorname{JacobiTheta}(3, 0, \tau)^2-\operatorname{JacobiTheta}(4, 0, \tau)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108183,39 +109907,39 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 2z, \tau)=\frac{\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)^2+\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2}{\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)^2}$$
+$$\operatorname{JacobiTheta}(4, 2z, \tau)=\frac{\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(2, z, \tau)^2+\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2}{\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`21dc98` · Fungrim entry ↗](https://fungrim.org/entry/21dc98)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(3, z, \tau)}^{\prime}(z)=\frac{\pi\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(2, z, \tau)}{\mathrm{JacobiTheta}(3, z, \tau)^2}$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(3, z, \tau)})^{\prime}(z)=\pi\operatorname{JacobiTheta}(2, 0, \tau)^2\frac{\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(2, z, \tau)}{\operatorname{JacobiTheta}(3, z, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`23077c` · Fungrim entry ↗](https://fungrim.org/entry/23077c)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau)=\exp(\pi\imaginaryI(z+\frac{\tau}{4}))\mathrm{JacobiTheta}(1, z+\frac{1}{2}+\frac{\tau}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(3, z, \tau)=\exponentialE^{\pi\imaginaryI(z+\frac{\tau}{4})}\operatorname{JacobiTheta}(1, z+\frac{1}{2}+\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`235d0d` · Fungrim entry ↗](https://fungrim.org/entry/235d0d)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2=\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)^2+\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)^2$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2=\operatorname{JacobiTheta}(3, 0, \tau)^2\operatorname{JacobiTheta}(1, z, \tau)^2+\operatorname{JacobiTheta}(4, 0, \tau)^2\operatorname{JacobiTheta}(2, z, \tau)^2$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`265d9c` · Fungrim entry ↗](https://fungrim.org/entry/265d9c)
 
 ---
 
-$$\frac{\mathrm{JacobiTheta}(1, 0, \tau, 3)}{\mathrm{JacobiTheta}(1, 0, \tau, 1)}=\frac{\mathrm{JacobiTheta}(2, 0, \tau, 2)}{\mathrm{JacobiTheta}(2, 0, \tau)}+\frac{\mathrm{JacobiTheta}(3, 0, \tau, 2)}{\mathrm{JacobiTheta}(3, 0, \tau)}+\frac{\mathrm{JacobiTheta}(4, 0, \tau, 2)}{\mathrm{JacobiTheta}(4, 0, \tau)}$$
+$$\frac{\operatorname{JacobiTheta}(1, 0, \tau, 3)}{\operatorname{JacobiTheta}(1, 0, \tau, 1)}=\frac{\operatorname{JacobiTheta}(2, 0, \tau, 2)}{\operatorname{JacobiTheta}(2, 0, \tau)}+\frac{\operatorname{JacobiTheta}(3, 0, \tau, 2)}{\operatorname{JacobiTheta}(3, 0, \tau)}+\frac{\operatorname{JacobiTheta}(4, 0, \tau, 2)}{\operatorname{JacobiTheta}(4, 0, \tau)}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108223,63 +109947,63 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, 4z, 4\tau)=\frac{\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(1, 1/4-z, \tau)\mathrm{JacobiTheta}(1, \frac{1}{4}+z, \tau)\mathrm{JacobiTheta}(2, z, \tau)}{\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(3, \frac{1}{4}, \tau)}$$
+$$\operatorname{JacobiTheta}(1, 4z, 4\tau)=\frac{\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(1, 1/4-z, \tau)\operatorname{JacobiTheta}(1, \frac{1}{4}+z, \tau)\operatorname{JacobiTheta}(2, z, \tau)}{\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(3, \frac{1}{4}, \tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`27b169` · Fungrim entry ↗](https://fungrim.org/entry/27b169)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(2, z, \tau)}^{\prime}(z)=\frac{\pi\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(2, z, \tau)^2}$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(2, z, \tau)})^{\prime}(z)=\pi\operatorname{JacobiTheta}(4, 0, \tau)^2\frac{\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(2, z, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`2853d4` · Fungrim entry ↗](https://fungrim.org/entry/2853d4)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau+n)=\begin{cases}\mathrm{JacobiTheta}(3, z, \tau)&\mathrm{IsEven}(n)\\\mathrm{JacobiTheta}(4, z, \tau)&\mathrm{IsOdd}(n)\end{cases}$$
+$$\operatorname{JacobiTheta}(3, z, \tau+n)=\begin{cases}\operatorname{JacobiTheta}(3, z, \tau)&\operatorname{IsEven}(n)\\\operatorname{JacobiTheta}(4, z, \tau)&\operatorname{IsOdd}(n)\end{cases}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`28b4c3` · Fungrim entry ↗](https://fungrim.org/entry/28b4c3)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z+\frac{\tau}{2}, \tau)=\exp(-(\pi\imaginaryI(z+\frac{\tau}{4})))\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(3, z+\frac{\tau}{2}, \tau)=\exponentialE^{-(\pi\imaginaryI(z+\frac{\tau}{4}))}\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`2d2dde` · Fungrim entry ↗](https://fungrim.org/entry/2d2dde)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z+m+n\tau, \tau)=\exp(-(\pi\imaginaryI(\tau n^2+2nz)))\mathrm{JacobiTheta}(3, z, \tau)$$
+$$\operatorname{JacobiTheta}(3, z+m+n\tau, \tau)=\exponentialE^{-(\pi\imaginaryI(\tau n^2+2nz))}\operatorname{JacobiTheta}(3, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land m\in\Z\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for expansion.
 [`2e4da0` · Fungrim entry ↗](https://fungrim.org/entry/2e4da0)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, \frac{n}{4}, \imaginaryI)=\begin{cases}0&\mathrm{CongruentMod}(n, 0, 4)\\(-1)^{\lfloor n/4\rfloor}\mathrm{JacobiTheta}(4, 0, \imaginaryI)&\mathrm{CongruentMod}(n, 2, 4)\\(-1)^{\lfloor n/4\rfloor}\frac{\sqrt{2^{1/2}-1}\sqrt[4]{\sqrt{2}+1}}{2^{7/16}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)&\top\end{cases}$$
+$$\operatorname{JacobiTheta}(1, \frac{n}{4}, \imaginaryI)=\begin{cases}0&\operatorname{CongruentMod}(n, 0, 4)\\(-1)^{\lfloor n/4\rfloor}\operatorname{JacobiTheta}(4, 0, \imaginaryI)&\operatorname{CongruentMod}(n, 2, 4)\\(-1)^{\lfloor n/4\rfloor}\frac{\sqrt{2^{1/2}-1}}{2^{7/16}}\sqrt[4]{\sqrt{2}+1}\operatorname{JacobiTheta}(3, 0, \imaginaryI)&\top\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`2f3ed3` · Fungrim entry ↗](https://fungrim.org/entry/2f3ed3)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+2n, \tau)=\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z+2n, \tau)=\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`2faeb9` · Fungrim entry ↗](https://fungrim.org/entry/2faeb9)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 1+\frac{\imaginaryI}{2})=\frac{{(2^{1/2}-1)}^{\frac{2}{3}}\sqrt[12]{4+3\sqrt{2}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{2^{\frac{7}{24}}}$$
+$$\operatorname{JacobiTheta}(3, 0, 1+\frac{\imaginaryI}{2})=\frac{(\sqrt{2}-1)^{\frac{2}{3}}\sqrt[12]{4+3\sqrt{2}}}{2^{\frac{7}{24}}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108287,47 +110011,47 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 2z, 2\tau)=\frac{\mathrm{JacobiTheta}(1, z, \tau)^2+\mathrm{JacobiTheta}(2, z, \tau)^2}{2\mathrm{JacobiTheta}(2, 0, 2\tau)}$$
+$$\operatorname{JacobiTheta}(3, 2z, 2\tau)=\frac{\operatorname{JacobiTheta}(1, z, \tau)^2+\operatorname{JacobiTheta}(2, z, \tau)^2}{2\operatorname{JacobiTheta}(2, 0, 2\tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`3479be` · Fungrim entry ↗](https://fungrim.org/entry/3479be)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(1, z+w, \tau)\mathrm{JacobiTheta}(2, z-w, \tau)=\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(3, w, \tau)\mathrm{JacobiTheta}(4, w, \tau)+\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)\mathrm{JacobiTheta}(1, w, \tau)\mathrm{JacobiTheta}(2, w, \tau)$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(1, z+w, \tau)\operatorname{JacobiTheta}(2, z-w, \tau)=\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(3, w, \tau)\operatorname{JacobiTheta}(4, w, \tau)+\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)\operatorname{JacobiTheta}(1, w, \tau)\operatorname{JacobiTheta}(2, w, \tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`34d1c6` · Fungrim entry ↗](https://fungrim.org/entry/34d1c6)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(4, z, \tau)}^{\prime}(z)=-(\frac{\pi\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(2, z, \tau)}{\mathrm{JacobiTheta}(4, z, \tau)^2})$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(4, z, \tau)})^{\prime}(z)=-(\pi\operatorname{JacobiTheta}(2, 0, \tau)^2\frac{\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(2, z, \tau)}{\operatorname{JacobiTheta}(4, z, \tau)^2})$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`378949` · Fungrim entry ↗](https://fungrim.org/entry/378949)
 
 ---
 
-$$\tau\mapsto\mathrm{JacobiTheta}(j, z, \tau, s)^{\prime}(\tau)=\frac{\mathrm{JacobiTheta}(j, z, \tau, 2r+s)}{(4\pi\imaginaryI)^{r}}$$
+$$(\tau\mapsto\operatorname{JacobiTheta}(j, z, \tau, s))^{(r)}(\tau)=\frac{\operatorname{JacobiTheta}(j, z, \tau, 2r+s)}{(4\pi\imaginaryI)^{r}}$$
 
-**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\C\land\Im(\tau)\gt0\land r\in\N\land s\in\N$.
+**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\mathbb{C}\land\Im(\tau)\gt0\land r\in\mathbb{N}\land s\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`37e644` · Fungrim entry ↗](https://fungrim.org/entry/37e644)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, -z, \tau)=\mathrm{JacobiTheta}(3, z, \tau)$$
+$$\operatorname{JacobiTheta}(3, -z, \tau)=\operatorname{JacobiTheta}(3, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`380076` · Fungrim entry ↗](https://fungrim.org/entry/380076)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 1+10\imaginaryI)=\frac{2^{\frac{7}{8}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{(5^{1/4}-1)\sqrt{5\sqrt{5}+5}}$$
+$$\operatorname{JacobiTheta}(3, 0, 1+10\imaginaryI)=\frac{2^{\frac{7}{8}}}{(\sqrt[4]{5}-1)\sqrt{5\sqrt{5}+5}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108335,31 +110059,31 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 2z, \tau)=\frac{\mathrm{JacobiTheta}(2, z, \tau)^4-\mathrm{JacobiTheta}(1, z, \tau)^4}{\mathrm{JacobiTheta}(2, 0, \tau)^3}$$
+$$\operatorname{JacobiTheta}(2, 2z, \tau)=\frac{\operatorname{JacobiTheta}(2, z, \tau)^4-\operatorname{JacobiTheta}(1, z, \tau)^4}{\operatorname{JacobiTheta}(2, 0, \tau)^3}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`3a77e0` · Fungrim entry ↗](https://fungrim.org/entry/3a77e0)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z+w, \tau)\mathrm{JacobiTheta}(4, z-w, \tau)\mathrm{JacobiTheta}(3, 0, \tau)^2=\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2+\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2=\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2+\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(4, z+w, \tau)\operatorname{JacobiTheta}(4, z-w, \tau)\operatorname{JacobiTheta}(3, 0, \tau)^2=\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2+\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2=\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2+\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`3cac28` · Fungrim entry ↗](https://fungrim.org/entry/3cac28)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, \frac{n}{4}, \imaginaryI)=\begin{cases}\mathrm{JacobiTheta}(3, 0, \imaginaryI)&\mathrm{CongruentMod}(n, 0, 4)\\\mathrm{JacobiTheta}(4, 0, \imaginaryI)&\mathrm{CongruentMod}(n, 2, 4)\\\frac{\sqrt[4]{\sqrt{2}+1}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{2^{7/16}}&\top\end{cases}$$
+$$\operatorname{JacobiTheta}(3, \frac{n}{4}, \imaginaryI)=\begin{cases}\operatorname{JacobiTheta}(3, 0, \imaginaryI)&\operatorname{CongruentMod}(n, 0, 4)\\\operatorname{JacobiTheta}(4, 0, \imaginaryI)&\operatorname{CongruentMod}(n, 2, 4)\\\frac{(2^{1/2}+1)^{1/4}}{2^{7/16}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)&\top\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`3fb309` · Fungrim entry ↗](https://fungrim.org/entry/3fb309)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \frac{\imaginaryI}{2})=\sqrt{\frac{\sqrt{2}+1}{2}}\sqrt[4]{2}\mathrm{JacobiTheta}(3, 0, \imaginaryI)$$
+$$\operatorname{JacobiTheta}(3, 0, \frac{\imaginaryI}{2})=\sqrt{\frac{\sqrt{2}+1}{2}}\sqrt[4]{2}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108367,47 +110091,47 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z+\frac{\tau}{2}, \tau)=\exp(-(\pi\imaginaryI(z+\frac{\tau}{4})))\imaginaryI\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(4, z+\frac{\tau}{2}, \tau)=\exponentialE^{-(\pi\imaginaryI(z+\frac{\tau}{4}))}\imaginaryI\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`429093` · Fungrim entry ↗](https://fungrim.org/entry/429093)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+m+n\tau, \tau)=(-1)^{m+n}\exp(-(\pi\imaginaryI(\tau n^2+2nz)))\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z+m+n\tau, \tau)=(-1)^{m+n}\exponentialE^{-(\pi\imaginaryI(\tau n^2+2nz))}\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land m\in\Z\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`43fa0e` · Fungrim entry ↗](https://fungrim.org/entry/43fa0e)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z+n, \tau)=\mathrm{JacobiTheta}(4, z, \tau)$$
+$$\operatorname{JacobiTheta}(4, z+n, \tau)=\operatorname{JacobiTheta}(4, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`4448f1` · Fungrim entry ↗](https://fungrim.org/entry/4448f1)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+w, \tau)\mathrm{JacobiTheta}(1, z-w, \tau)\mathrm{JacobiTheta}(2, 0, \tau)^2=\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2-\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2=\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2-\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(1, z+w, \tau)\operatorname{JacobiTheta}(1, z-w, \tau)\operatorname{JacobiTheta}(2, 0, \tau)^2=\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2-\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2=\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2-\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`45165c` · Fungrim entry ↗](https://fungrim.org/entry/45165c)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z+w, \tau)\mathrm{JacobiTheta}(4, z-w, \tau)\mathrm{JacobiTheta}(4, 0, \tau)^2=\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2-\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2=\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(4, z+w, \tau)\operatorname{JacobiTheta}(4, z-w, \tau)\operatorname{JacobiTheta}(4, 0, \tau)^2=\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2-\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2=\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`45a130` · Fungrim entry ↗](https://fungrim.org/entry/45a130)
 
 ---
 
-$$2\mathrm{JacobiTheta}(1, 0, 2\tau, 1)\mathrm{JacobiTheta}(4, 0, 2\tau)=\mathrm{JacobiTheta}(1, 0, \tau, 1)\mathrm{JacobiTheta}(2, 0, \tau)$$
+$$2\operatorname{JacobiTheta}(1, 0, 2\tau, 1)\operatorname{JacobiTheta}(4, 0, 2\tau)=\operatorname{JacobiTheta}(1, 0, \tau, 1)\operatorname{JacobiTheta}(2, 0, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108415,15 +110139,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau, 2r+1)=0$$
+$$\operatorname{JacobiTheta}(2, 0, \tau, 2r+1)=0$$
 
-**Holds when** $\Im(\tau)\gt0\land r\in\N$.
+**Holds when** $\Im(\tau)\gt0\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`474c51` · Fungrim entry ↗](https://fungrim.org/entry/474c51)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \frac{\tau}{2})\mathrm{JacobiTheta}(4, 0, \frac{\tau}{2})=\mathrm{JacobiTheta}(4, 0, \tau)^2$$
+$$\operatorname{JacobiTheta}(3, 0, \frac{\tau}{2})\operatorname{JacobiTheta}(4, 0, \frac{\tau}{2})=\operatorname{JacobiTheta}(4, 0, \tau)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108431,15 +110155,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(1, z+w, \tau)\mathrm{JacobiTheta}(3, z-w, \tau)=\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(2, w, \tau)\mathrm{JacobiTheta}(4, w, \tau)+\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)\mathrm{JacobiTheta}(1, w, \tau)\mathrm{JacobiTheta}(3, w, \tau)$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(1, z+w, \tau)\operatorname{JacobiTheta}(3, z-w, \tau)=\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(2, w, \tau)\operatorname{JacobiTheta}(4, w, \tau)+\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)\operatorname{JacobiTheta}(1, w, \tau)\operatorname{JacobiTheta}(3, w, \tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`47e587` · Fungrim entry ↗](https://fungrim.org/entry/47e587)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, y\imaginaryI)=\mathrm{JacobiTheta}(3, 0, 1+\frac{\imaginaryI}{y})/\sqrt{y}$$
+$$\operatorname{JacobiTheta}(2, 0, y\imaginaryI)=\operatorname{JacobiTheta}(3, 0, 1+\frac{\imaginaryI}{y})/\sqrt{y}$$
 
 **Holds when** $y\in\lparen0, \infty\rparen$.
 Used by the Compute Engine for simplification.
@@ -108447,15 +110171,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+\frac{1}{2}, \tau)=-\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z+\frac{1}{2}, \tau)=-\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`47f6dd` · Fungrim entry ↗](https://fungrim.org/entry/47f6dd)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 5\imaginaryI)=\frac{\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt{5\times5^{1/2}-10}}$$
+$$\operatorname{JacobiTheta}(3, 0, 5\imaginaryI)=\frac{\operatorname{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt{5\sqrt{5}-10}}$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108463,23 +110187,23 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+w, \tau)\mathrm{JacobiTheta}(2, z-w, \tau)\mathrm{JacobiTheta}(4, 0, \tau)^2=\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2=\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2-\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(2, z+w, \tau)\operatorname{JacobiTheta}(2, z-w, \tau)\operatorname{JacobiTheta}(4, 0, \tau)^2=\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2=\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2-\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`48a1c6` · Fungrim entry ↗](https://fungrim.org/entry/48a1c6)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau)=-\imaginaryI\exp(\pi\imaginaryI(z+\frac{\tau}{4}))\mathrm{JacobiTheta}(4, z+\frac{\tau}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau)=-\imaginaryI\exponentialE^{\pi\imaginaryI(z+\frac{\tau}{4})}\operatorname{JacobiTheta}(4, z+\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`4c462b` · Fungrim entry ↗](https://fungrim.org/entry/4c462b)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 1+\imaginaryI)=\frac{\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt[4]{2}}$$
+$$\operatorname{JacobiTheta}(3, 0, 1+\imaginaryI)=\frac{\operatorname{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt[4]{2}}$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108487,15 +110211,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \tau+4n)=(-1)^{n}\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z, \tau+4n)=(-1)^{n}\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`4cf228` · Fungrim entry ↗](https://fungrim.org/entry/4cf228)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, \tau)^8=1+16(\sum_{n=1}^{\infty}\frac{(-1)^{n}n^3\exp(\pi\imaginaryI\tau)^{n}}{1-\exp(\pi\imaginaryI\tau)^{n}})$$
+$$\operatorname{JacobiTheta}(4, 0, \tau)^8=1+16(\sum_{n=1}^{\infty}\frac{(-1)^{n}n^3{\exponentialE^{\pi\imaginaryI\tau}}^{n}}{1-{\exponentialE^{\pi\imaginaryI\tau}}^{n}})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108503,15 +110227,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, -z, \tau)=\mathrm{JacobiTheta}(4, z, \tau)$$
+$$\operatorname{JacobiTheta}(4, -z, \tau)=\operatorname{JacobiTheta}(4, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`4f939e` · Fungrim entry ↗](https://fungrim.org/entry/4f939e)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \frac{\imaginaryI}{3})=\sqrt[4]{2\sqrt{3}+3}\mathrm{JacobiTheta}(3, 0, \imaginaryI)$$
+$$\operatorname{JacobiTheta}(3, 0, \frac{\imaginaryI}{3})=\sqrt[4]{2\sqrt{3}+3}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108519,7 +110243,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 1+6\imaginaryI)=\frac{\sqrt[3]{1+\sqrt{3}+\sqrt{2}\sqrt[4]{27}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{2^{\frac{11}{24}}\times3^{\frac{3}{8}}\sqrt[6]{\sqrt{3}-1}}$$
+$$\operatorname{JacobiTheta}(3, 0, 1+6\imaginaryI)=\frac{\sqrt[3]{1+\sqrt{3}+\sqrt{2}\sqrt[4]{27}}}{2^{\frac{11}{24}}\times3^{\frac{3}{8}}\sqrt[6]{\sqrt{3}-1}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108527,15 +110251,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 2z, 4\tau)=\frac{1}{2}(\mathrm{JacobiTheta}(3, z, \tau)+\mathrm{JacobiTheta}(4, z, \tau))$$
+$$\operatorname{JacobiTheta}(3, 2z, 4\tau)=\frac{1}{2}(\operatorname{JacobiTheta}(3, z, \tau)+\operatorname{JacobiTheta}(4, z, \tau))$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`53fef4` · Fungrim entry ↗](https://fungrim.org/entry/53fef4)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)=2\mathrm{DedekindEta}(\tau)^3$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)=2\operatorname{DedekindEta}(\tau)^3$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108543,23 +110267,23 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+\frac{1}{2}, \tau)=\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z+\frac{1}{2}, \tau)=\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`563d18` · Fungrim entry ↗](https://fungrim.org/entry/563d18)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z+w, \tau)\mathrm{JacobiTheta}(3, z-w, \tau)\mathrm{JacobiTheta}(4, 0, \tau)^2=\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2=\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2-\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(3, z+w, \tau)\operatorname{JacobiTheta}(3, z-w, \tau)\operatorname{JacobiTheta}(4, 0, \tau)^2=\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2=\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2-\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`5752b8` · Fungrim entry ↗](https://fungrim.org/entry/5752b8)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, 0, \frac{\tau}{2}, 1)\mathrm{JacobiTheta}(2, 0, \frac{\tau}{2})=2\mathrm{JacobiTheta}(1, 0, \tau, 1)\mathrm{JacobiTheta}(4, 0, \tau)$$
+$$\operatorname{JacobiTheta}(1, 0, \frac{\tau}{2}, 1)\operatorname{JacobiTheta}(2, 0, \frac{\tau}{2})=2\operatorname{JacobiTheta}(1, 0, \tau, 1)\operatorname{JacobiTheta}(4, 0, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108567,15 +110291,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, -z, \tau)=-\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, -z, \tau)=-\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for expansion.
 [`59f8e1` · Fungrim entry ↗](https://fungrim.org/entry/59f8e1)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \frac{\tau}{2})^2=2\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)$$
+$$\operatorname{JacobiTheta}(2, 0, \frac{\tau}{2})^2=2\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108583,71 +110307,71 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau)^4-\mathrm{JacobiTheta}(2, z, \tau)^4=\mathrm{JacobiTheta}(4, z, \tau)^4-\mathrm{JacobiTheta}(3, z, \tau)^4$$
+$$\operatorname{JacobiTheta}(1, z, \tau)^4-\operatorname{JacobiTheta}(2, z, \tau)^4=\operatorname{JacobiTheta}(4, z, \tau)^4-\operatorname{JacobiTheta}(3, z, \tau)^4$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for expansion.
 [`5a3ebf` · Fungrim entry ↗](https://fungrim.org/entry/5a3ebf)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+n, \tau)=(-1)^{n}\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z+n, \tau)=(-1)^{n}\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`5cdae6` · Fungrim entry ↗](https://fungrim.org/entry/5cdae6)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \tau)=\mathrm{JacobiTheta}(3, z+\frac{1}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(4, z, \tau)=\operatorname{JacobiTheta}(3, z+\frac{1}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`5d41b1` · Fungrim entry ↗](https://fungrim.org/entry/5d41b1)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(2, w, \tau)=\mathrm{JacobiTheta}(1, z+w, 2\tau)\mathrm{JacobiTheta}(4, z-w, 2\tau)+\mathrm{JacobiTheta}(4, z+w, 2\tau)\mathrm{JacobiTheta}(1, z-w, 2\tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(2, w, \tau)=\operatorname{JacobiTheta}(1, z+w, 2\tau)\operatorname{JacobiTheta}(4, z-w, 2\tau)+\operatorname{JacobiTheta}(4, z+w, 2\tau)\operatorname{JacobiTheta}(1, z-w, 2\tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`5f9e54` · Fungrim entry ↗](https://fungrim.org/entry/5f9e54)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, 2z, \tau)=\frac{2\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)}$$
+$$\operatorname{JacobiTheta}(1, 2z, \tau)=\frac{2\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`5fe58d` · Fungrim entry ↗](https://fungrim.org/entry/5fe58d)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(2, z, \tau)}{\mathrm{JacobiTheta}(3, z, \tau)}^{\prime}(z)=-(\frac{\pi\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(3, z, \tau)^2})$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(2, z, \tau)}{\operatorname{JacobiTheta}(3, z, \tau)})^{\prime}(z)=-(\pi\operatorname{JacobiTheta}(4, 0, \tau)^2\frac{\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(3, z, \tau)^2})$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`64b65d` · Fungrim entry ↗](https://fungrim.org/entry/64b65d)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \tau+n)=\begin{cases}\mathrm{JacobiTheta}(4, z, \tau)&\mathrm{IsEven}(n)\\\mathrm{JacobiTheta}(3, z, \tau)&\mathrm{IsOdd}(n)\end{cases}$$
+$$\operatorname{JacobiTheta}(4, z, \tau+n)=\begin{cases}\operatorname{JacobiTheta}(4, z, \tau)&\operatorname{IsEven}(n)\\\operatorname{JacobiTheta}(3, z, \tau)&\operatorname{IsOdd}(n)\end{cases}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`64f0a5` · Fungrim entry ↗](https://fungrim.org/entry/64f0a5)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+w, \tau)\mathrm{JacobiTheta}(1, z-w, \tau)\mathrm{JacobiTheta}(4, 0, \tau)^2=\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2-\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2=\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2-\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(1, z+w, \tau)\operatorname{JacobiTheta}(1, z-w, \tau)\operatorname{JacobiTheta}(4, 0, \tau)^2=\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2-\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2=\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2-\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`663a02` · Fungrim entry ↗](https://fungrim.org/entry/663a02)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 6\imaginaryI)=\frac{\sqrt[3]{(3\times2^{1/2}-4+3^{5/4}+2\sqrt{3})-3^{3/4}+2\sqrt{2}\times3^{\frac{3}{4}}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{2\times3^{\frac{3}{8}}\sqrt[6]{(\sqrt{2}-1)(\sqrt{3}-1)}}$$
+$$\operatorname{JacobiTheta}(3, 0, 6\imaginaryI)=\frac{\sqrt[3]{(3\sqrt{2}-4+3^{5/4}+2\sqrt{3})-3^{3/4}+2\sqrt{2}\times3^{3/4}}}{2\times3^{\frac{3}{8}}\sqrt[6]{(\sqrt{2}-1)(\sqrt{3}-1)}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108655,23 +110379,23 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \frac{\tau}{2})=\frac{2\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(2, 0, \frac{\tau}{2})}$$
+$$\operatorname{JacobiTheta}(1, z, \frac{\tau}{2})=\frac{2\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(2, 0, \frac{\tau}{2})}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`66eb8b` · Fungrim entry ↗](https://fungrim.org/entry/66eb8b)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z+w, \tau)\mathrm{JacobiTheta}(3, z-w, \tau)\mathrm{JacobiTheta}(2, 0, \tau)^2=\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2+\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2=\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2+\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(3, z+w, \tau)\operatorname{JacobiTheta}(3, z-w, \tau)\operatorname{JacobiTheta}(2, 0, \tau)^2=\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2+\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2=\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2+\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`66efb8` · Fungrim entry ↗](https://fungrim.org/entry/66efb8)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 1+12\imaginaryI)=\frac{\frac{{(2-3\times2^{1/2}+3^{5/4}+3^{3/4})}^{1/3}}{2^{19/48}\times3^{3/8}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt[12]{\sqrt{2}-1}\sqrt[6]{\sqrt{3}+1}\sqrt[3]{(-1)-\sqrt{3}+\sqrt{2}\times3^{\frac{3}{4}}}}$$
+$$\operatorname{JacobiTheta}(3, 0, 1+12\imaginaryI)=\frac{\frac{(2-3\times2^{1/2}+3^{5/4}+3^{3/4})^{1/3}}{2^{19/48}\times3^{3/8}}}{\sqrt[12]{\sqrt{2}-1}\sqrt[6]{\sqrt{3}+1}\sqrt[3]{-1-\sqrt{3}+\sqrt{2}\times3^{\frac{3}{4}}}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108679,31 +110403,31 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 2z, 2\tau)=\frac{\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(4, 0, 2\tau)}$$
+$$\operatorname{JacobiTheta}(4, 2z, 2\tau)=\frac{\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(4, 0, 2\tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`686ce0` · Fungrim entry ↗](https://fungrim.org/entry/686ce0)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \frac{\tau}{2})=\frac{\mathrm{JacobiTheta}(2, z, \tau)^2+\mathrm{JacobiTheta}(3, z, \tau)^2}{\mathrm{JacobiTheta}(3, 0, \frac{\tau}{2})}$$
+$$\operatorname{JacobiTheta}(3, z, \frac{\tau}{2})=\frac{\operatorname{JacobiTheta}(2, z, \tau)^2+\operatorname{JacobiTheta}(3, z, \tau)^2}{\operatorname{JacobiTheta}(3, 0, \frac{\tau}{2})}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`69b32e` · Fungrim entry ↗](https://fungrim.org/entry/69b32e)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \tau)=\exp(\pi\imaginaryI(z+\frac{\tau}{4}))\mathrm{JacobiTheta}(4, z+\frac{1}{2}+\frac{\tau}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(2, z, \tau)=\exponentialE^{\pi\imaginaryI(z+\frac{\tau}{4})}\operatorname{JacobiTheta}(4, z+\frac{1}{2}+\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`6a7704` · Fungrim entry ↗](https://fungrim.org/entry/6a7704)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 45\imaginaryI)=\frac{(3+\sqrt{5}+(\sqrt{3}+\sqrt{5}+\sqrt[4]{60})\sqrt[3]{2+\sqrt{3}})\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{3\sqrt{10+10\sqrt{5}}}$$
+$$\operatorname{JacobiTheta}(3, 0, 45\imaginaryI)=\frac{3+\sqrt{5}+(\sqrt{3}+\sqrt{5}+\sqrt[4]{60})\sqrt[3]{2+\sqrt{3}}}{3\sqrt{10+10\sqrt{5}}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108711,15 +110435,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau+1)=\exp(\frac{\pi\imaginaryI}{4})\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau+1)=\exponentialE^{\frac{\pi\imaginaryI}{4}}\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`6b2078` · Fungrim entry ↗](https://fungrim.org/entry/6b2078)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 1+4\imaginaryI)=\frac{\sqrt[4]{\sqrt{2}+1}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{2^{\frac{7}{16}}}$$
+$$\operatorname{JacobiTheta}(3, 0, 1+4\imaginaryI)=\frac{\sqrt[4]{\sqrt{2}+1}}{2^{\frac{7}{16}}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108727,55 +110451,55 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \tau)=-\imaginaryI\exp(\pi\imaginaryI(z+\frac{\tau}{4}))\mathrm{JacobiTheta}(1, z+\frac{\tau}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(4, z, \tau)=-\imaginaryI\exponentialE^{\pi\imaginaryI(z+\frac{\tau}{4})}\operatorname{JacobiTheta}(1, z+\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`6d918c` · Fungrim entry ↗](https://fungrim.org/entry/6d918c)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)^2=\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2+\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)^2$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)^2\operatorname{JacobiTheta}(3, z, \tau)^2=\operatorname{JacobiTheta}(4, 0, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2+\operatorname{JacobiTheta}(2, 0, \tau)^2\operatorname{JacobiTheta}(2, z, \tau)^2$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`6fad93` · Fungrim entry ↗](https://fungrim.org/entry/6fad93)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 2z, \tau)=\frac{\mathrm{JacobiTheta}(3, z, \tau)^4-\mathrm{JacobiTheta}(2, z, \tau)^4}{\mathrm{JacobiTheta}(4, 0, \tau)^3}$$
+$$\operatorname{JacobiTheta}(4, 2z, \tau)=\frac{\operatorname{JacobiTheta}(3, z, \tau)^4-\operatorname{JacobiTheta}(2, z, \tau)^4}{\operatorname{JacobiTheta}(4, 0, \tau)^3}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`7131cd` · Fungrim entry ↗](https://fungrim.org/entry/7131cd)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 2z, 2\tau)=\frac{\mathrm{JacobiTheta}(2, z, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2}{2\mathrm{JacobiTheta}(3, 0, 2\tau)}$$
+$$\operatorname{JacobiTheta}(2, 2z, 2\tau)=\frac{\operatorname{JacobiTheta}(2, z, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2}{2\operatorname{JacobiTheta}(3, 0, 2\tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`7137a2` · Fungrim entry ↗](https://fungrim.org/entry/7137a2)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(2, z, \tau)}{\mathrm{JacobiTheta}(1, z, \tau)}^{\prime}(z)=-(\frac{\pi\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(1, z, \tau)^2})$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(2, z, \tau)}{\operatorname{JacobiTheta}(1, z, \tau)})^{\prime}(z)=-(\pi\operatorname{JacobiTheta}(2, 0, \tau)^2\frac{\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(1, z, \tau)^2})$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`713b6b` · Fungrim entry ↗](https://fungrim.org/entry/713b6b)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau)=\exp(\pi\imaginaryI(z+\frac{\tau}{4}))\mathrm{JacobiTheta}(2, z+\frac{\tau}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(3, z, \tau)=\exponentialE^{\pi\imaginaryI(z+\frac{\tau}{4})}\operatorname{JacobiTheta}(2, z+\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`71d5ee` · Fungrim entry ↗](https://fungrim.org/entry/71d5ee)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 7\imaginaryI)=\sqrt{\frac{1}{14}((\sqrt{13+7^{1/2}}+\sqrt{7+3\times7^{1/2}})\sqrt[8]{28})}\mathrm{JacobiTheta}(3, 0, \imaginaryI)$$
+$$\operatorname{JacobiTheta}(3, 0, 7\imaginaryI)=\sqrt{(\frac{1}{14}(\sqrt{13+7^{1/2}}+\sqrt{7+3\times7^{1/2}}))\sqrt[8]{28}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108783,15 +110507,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \tau)\mathrm{JacobiTheta}(4, w, \tau)=\mathrm{JacobiTheta}(3, z+w, 2\tau)\mathrm{JacobiTheta}(3, z-w, 2\tau)-\mathrm{JacobiTheta}(2, z+w, 2\tau)\mathrm{JacobiTheta}(2, z-w, 2\tau)$$
+$$\operatorname{JacobiTheta}(4, z, \tau)\operatorname{JacobiTheta}(4, w, \tau)=\operatorname{JacobiTheta}(3, z+w, 2\tau)\operatorname{JacobiTheta}(3, z-w, 2\tau)-\operatorname{JacobiTheta}(2, z+w, 2\tau)\operatorname{JacobiTheta}(2, z-w, 2\tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`73eb5d` · Fungrim entry ↗](https://fungrim.org/entry/73eb5d)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, \frac{\tau}{2})^2=\mathrm{JacobiTheta}(3, 0, \tau)^2-\mathrm{JacobiTheta}(2, 0, \tau)^2$$
+$$\operatorname{JacobiTheta}(4, 0, \frac{\tau}{2})^2=\operatorname{JacobiTheta}(3, 0, \tau)^2-\operatorname{JacobiTheta}(2, 0, \tau)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108799,39 +110523,39 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+w, \tau)\mathrm{JacobiTheta}(1, z-w, \tau)\mathrm{JacobiTheta}(3, 0, \tau)^2=\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2-\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2=\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2-\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(1, z+w, \tau)\operatorname{JacobiTheta}(1, z-w, \tau)\operatorname{JacobiTheta}(3, 0, \tau)^2=\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2-\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2=\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2-\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`75cb8c` · Fungrim entry ↗](https://fungrim.org/entry/75cb8c)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau+2n)=\mathrm{JacobiTheta}(3, z, \tau)$$
+$$\operatorname{JacobiTheta}(3, z, \tau+2n)=\operatorname{JacobiTheta}(3, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`772c88` · Fungrim entry ↗](https://fungrim.org/entry/772c88)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(2, z, \tau)}^{\prime}(z)=\frac{\pi\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(2, z, \tau)^2}$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(2, z, \tau)})^{\prime}(z)=\pi\operatorname{JacobiTheta}(3, 0, \tau)^2\frac{\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(2, z, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`775637` · Fungrim entry ↗](https://fungrim.org/entry/775637)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 2z, \tau)=\frac{\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)^2+\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2}{\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(2, 0, \tau)^2}$$
+$$\operatorname{JacobiTheta}(3, 2z, \tau)=\frac{\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(3, z, \tau)^2+\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2}{\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(2, 0, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`794106` · Fungrim entry ↗](https://fungrim.org/entry/794106)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \sqrt{6}\imaginaryI)=\sqrt{\frac{1}{\pi}(2\mathrm{EllipticK}((2-3^{1/2})^2(2^{1/2}-3^{1/2})^2))}$$
+$$\operatorname{JacobiTheta}(3, 0, \sqrt{6}\imaginaryI)=\sqrt{\frac{2}{\pi}\operatorname{EllipticK}((2-3^{1/2})^2(2^{1/2}-3^{1/2})^2)}$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [mathworld.wolfram.com](http://mathworld.wolfram.com/PolyasRandomWalkConstants.html)
@@ -108839,22 +110563,22 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \imaginaryI)=\mathrm{JacobiTheta}(4, 0, \imaginaryI)=\frac{\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt[4]{2}}$$
+$$\operatorname{JacobiTheta}(2, 0, \imaginaryI)=\operatorname{JacobiTheta}(4, 0, \imaginaryI)=\frac{\operatorname{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt[4]{2}}$$
 
 Used by the Compute Engine for simplification.
 [`7d7c65` · Fungrim entry ↗](https://fungrim.org/entry/7d7c65)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 2z, 2\tau)=\frac{\mathrm{JacobiTheta}(3, z, \tau)^2+\mathrm{JacobiTheta}(4, z, \tau)^2}{2\mathrm{JacobiTheta}(3, 0, 2\tau)}$$
+$$\operatorname{JacobiTheta}(3, 2z, 2\tau)=\frac{\operatorname{JacobiTheta}(3, z, \tau)^2+\operatorname{JacobiTheta}(4, z, \tau)^2}{2\operatorname{JacobiTheta}(3, 0, 2\tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`7e0002` · Fungrim entry ↗](https://fungrim.org/entry/7e0002)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \frac{\imaginaryI}{4})=\frac{(1+2^{-(1/4)})\sqrt{\frac{2^{1/2}+1}{2}}\sqrt{2}}{\sqrt{1+\sqrt{2}}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)$$
+$$\operatorname{JacobiTheta}(3, 0, \frac{\imaginaryI}{4})=\frac{1+2^{-1/4}}{\sqrt{1+\sqrt{2}}}\sqrt{\frac{\sqrt{2}+1}{2}}\sqrt{2}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108862,7 +110586,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, 1+y\imaginaryI)=\mathrm{JacobiTheta}(3, 0, y\imaginaryI)$$
+$$\operatorname{JacobiTheta}(4, 0, 1+y\imaginaryI)=\operatorname{JacobiTheta}(3, 0, y\imaginaryI)$$
 
 **Holds when** $y\in\lparen0, \infty\rparen$.
 Used by the Compute Engine for simplification.
@@ -108870,7 +110594,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 9\imaginaryI)=\frac{1}{3}((1+\sqrt[3]{2(\sqrt{3}+1)})\mathrm{JacobiTheta}(3, 0, \imaginaryI))$$
+$$\operatorname{JacobiTheta}(3, 0, 9\imaginaryI)=(\frac{1}{3}(1+\sqrt[3]{2(\sqrt{3}+1)}))\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108878,7 +110602,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)=\frac{\mathrm{DedekindEta}((\tau+1)/2)^2}{\mathrm{DedekindEta}(\tau+1)}$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)=\frac{\operatorname{DedekindEta}((\tau+1)/2)^2}{\operatorname{DedekindEta}(\tau+1)}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108886,23 +110610,23 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(2, z, \tau)}{\mathrm{JacobiTheta}(4, z, \tau)}^{\prime}(z)=-(\frac{\pi\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(4, z, \tau)^2})$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(2, z, \tau)}{\operatorname{JacobiTheta}(4, z, \tau)})^{\prime}(z)=-(\pi\operatorname{JacobiTheta}(3, 0, \tau)^2\frac{\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(4, z, \tau)^2})$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`89985a` · Fungrim entry ↗](https://fungrim.org/entry/89985a)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+w, \tau)\mathrm{JacobiTheta}(2, z-w, \tau)\mathrm{JacobiTheta}(3, 0, \tau)^2=\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2-\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2=\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(2, z+w, \tau)\operatorname{JacobiTheta}(2, z-w, \tau)\operatorname{JacobiTheta}(3, 0, \tau)^2=\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2-\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2=\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`89c9e4` · Fungrim entry ↗](https://fungrim.org/entry/89c9e4)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)^4=1+8(\sum_{n=0}^{\infty}\frac{2n\exp(\pi\imaginaryI\tau)^{2n}}{1+\exp(\pi\imaginaryI\tau)^{2n}})+8(\sum_{n=0}^{\infty}\frac{(2n+1)\exp(\pi\imaginaryI\tau)^{2n+1}}{1-\exp(\pi\imaginaryI\tau)^{2n+1}})$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)^4=1+8(\sum_{n=0}^{\infty}\frac{2n{\exponentialE^{\pi\imaginaryI\tau}}^{2n}}{1+{\exponentialE^{\pi\imaginaryI\tau}}^{2n}})+8(\sum_{n=0}^{\infty}\frac{(2n+1){\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}}{1-{\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108910,39 +110634,39 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \tau)=1+2(\sum_{n=1}^{\infty}(-1)^{n}\exp(\pi\imaginaryI\tau)^{n^2}\cos(2n\pi z))$$
+$$\operatorname{JacobiTheta}(4, z, \tau)=1+2(\sum_{n=1}^{\infty}(-1)^{n}{\exponentialE^{\pi\imaginaryI\tau}}^{n^2}\cos(2n\pi z))$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`8a34d1` · Fungrim entry ↗](https://fungrim.org/entry/8a34d1)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 2z, \tau)=\frac{\mathrm{JacobiTheta}(4, z, \tau)^4-\mathrm{JacobiTheta}(1, z, \tau)^4}{\mathrm{JacobiTheta}(4, 0, \tau)^3}$$
+$$\operatorname{JacobiTheta}(4, 2z, \tau)=\frac{\operatorname{JacobiTheta}(4, z, \tau)^4-\operatorname{JacobiTheta}(1, z, \tau)^4}{\operatorname{JacobiTheta}(4, 0, \tau)^3}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`8b825c` · Fungrim entry ↗](https://fungrim.org/entry/8b825c)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, \frac{n}{4}, \imaginaryI)=\begin{cases}\mathrm{JacobiTheta}(4, 0, \imaginaryI)&\mathrm{CongruentMod}(n, 0, 4)\\\mathrm{JacobiTheta}(3, 0, \imaginaryI)&\mathrm{CongruentMod}(n, 2, 4)\\\frac{\sqrt[4]{\sqrt{2}+1}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{2^{7/16}}&\top\end{cases}$$
+$$\operatorname{JacobiTheta}(4, \frac{n}{4}, \imaginaryI)=\begin{cases}\operatorname{JacobiTheta}(4, 0, \imaginaryI)&\operatorname{CongruentMod}(n, 0, 4)\\\operatorname{JacobiTheta}(3, 0, \imaginaryI)&\operatorname{CongruentMod}(n, 2, 4)\\\frac{(2^{1/2}+1)^{1/4}}{2^{7/16}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)&\top\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`8c4ab4` · Fungrim entry ↗](https://fungrim.org/entry/8c4ab4)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z+m+n\tau, \tau)=(-1)^{n}\exp(-(\pi\imaginaryI(\tau n^2+2nz)))\mathrm{JacobiTheta}(4, z, \tau)$$
+$$\operatorname{JacobiTheta}(4, z+m+n\tau, \tau)=(-1)^{n}\exponentialE^{-(\pi\imaginaryI(\tau n^2+2nz))}\operatorname{JacobiTheta}(4, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land m\in\Z\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for expansion.
 [`8d6a1d` · Fungrim entry ↗](https://fungrim.org/entry/8d6a1d)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, 0, \tau)=0$$
+$$\operatorname{JacobiTheta}(1, 0, \tau)=0$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108950,15 +110674,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 2z, \tau)=\frac{\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)^2+\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2}{\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(2, 0, \tau)^2}$$
+$$\operatorname{JacobiTheta}(4, 2z, \tau)=\frac{\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(3, z, \tau)^2+\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2}{\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(2, 0, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`931201` · Fungrim entry ↗](https://fungrim.org/entry/931201)
 
 ---
 
-$$(30{\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{\prime}(\tau)}^3-15\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{(0)}(\tau)\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{\prime}(\tau)\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{\doubleprime}(\tau)+\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{(0)}(\tau)^2\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{\tripleprime}(\tau))^2+32{(\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{(0)}(\tau)\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{\doubleprime}(\tau)-3\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{\prime}(\tau)^2)}^3+\pi^2(\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{(0)}(\tau)\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{\doubleprime}(\tau)-3\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{\prime}(\tau)^2)^2{\tau\mapsto\mathrm{JacobiTheta}(j, 0, \tau)^{(0)}(\tau)}^{10}=0$$
+$$(30{(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)}^3-15(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)+(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)^2(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\tripleprime}(\tau))^2+32((\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)-3(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)^2)^3+\pi^2((\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)-3(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)^2)^2{(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)}^{10}=0$$
 
 **Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108966,7 +110690,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, \tau)=\frac{1}{\mathrm{DedekindEta}(\tau)}(\mathrm{DedekindEta}(\tau/2)^2)$$
+$$\operatorname{JacobiTheta}(4, 0, \tau)=\frac{1}{\operatorname{DedekindEta}(\tau)}\operatorname{DedekindEta}(\tau/2)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -108974,23 +110698,23 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau)=-\mathrm{JacobiTheta}(2, z+\frac{1}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau)=-\operatorname{JacobiTheta}(2, z+\frac{1}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`95988c` · Fungrim entry ↗](https://fungrim.org/entry/95988c)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \frac{\tau}{2})=\frac{\mathrm{JacobiTheta}(3, z, \tau)^2-\mathrm{JacobiTheta}(2, z, \tau)^2}{\mathrm{JacobiTheta}(4, 0, \frac{\tau}{2})}$$
+$$\operatorname{JacobiTheta}(4, z, \frac{\tau}{2})=\frac{\operatorname{JacobiTheta}(3, z, \tau)^2-\operatorname{JacobiTheta}(2, z, \tau)^2}{\operatorname{JacobiTheta}(4, 0, \frac{\tau}{2})}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`95e508` · Fungrim entry ↗](https://fungrim.org/entry/95e508)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 4\imaginaryI)=\frac{1}{2}((1+2^{-(1/4)})\mathrm{JacobiTheta}(3, 0, \imaginaryI))$$
+$$\operatorname{JacobiTheta}(3, 0, 4\imaginaryI)=(\frac{1}{2}(1+2^{-1/4}))\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -108998,15 +110722,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(2, z+w, \tau)\mathrm{JacobiTheta}(4, z-w, \tau)=\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)\mathrm{JacobiTheta}(2, w, \tau)\mathrm{JacobiTheta}(4, w, \tau)-\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(1, w, \tau)\mathrm{JacobiTheta}(3, w, \tau)$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(2, z+w, \tau)\operatorname{JacobiTheta}(4, z-w, \tau)=\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)\operatorname{JacobiTheta}(2, w, \tau)\operatorname{JacobiTheta}(4, w, \tau)-\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(1, w, \tau)\operatorname{JacobiTheta}(3, w, \tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`9973ef` · Fungrim entry ↗](https://fungrim.org/entry/9973ef)
 
 ---
 
-$$2\mathrm{JacobiTheta}(2, 0, 2\tau)\mathrm{JacobiTheta}(3, 0, 2\tau)=\mathrm{JacobiTheta}(2, 0, \tau)^2$$
+$$2\operatorname{JacobiTheta}(2, 0, 2\tau)\operatorname{JacobiTheta}(3, 0, 2\tau)=\operatorname{JacobiTheta}(2, 0, \tau)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109014,103 +110738,103 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(2, w, \tau)=\mathrm{JacobiTheta}(2, z+w, 2\tau)\mathrm{JacobiTheta}(3, z-w, 2\tau)+\mathrm{JacobiTheta}(3, z+w, 2\tau)\mathrm{JacobiTheta}(2, z-w, 2\tau)$$
+$$\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(2, w, \tau)=\operatorname{JacobiTheta}(2, z+w, 2\tau)\operatorname{JacobiTheta}(3, z-w, 2\tau)+\operatorname{JacobiTheta}(3, z+w, 2\tau)\operatorname{JacobiTheta}(2, z-w, 2\tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`9a9487` · Fungrim entry ↗](https://fungrim.org/entry/9a9487)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z+w, \tau)\mathrm{JacobiTheta}(3, z-w, \tau)\mathrm{JacobiTheta}(3, 0, \tau)^2=\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2+\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2=\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2+\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(3, z+w, \tau)\operatorname{JacobiTheta}(3, z-w, \tau)\operatorname{JacobiTheta}(3, 0, \tau)^2=\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2+\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2=\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2+\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`9aa437` · Fungrim entry ↗](https://fungrim.org/entry/9aa437)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau+1)=\mathrm{JacobiTheta}(4, z, \tau)$$
+$$\operatorname{JacobiTheta}(3, z, \tau+1)=\operatorname{JacobiTheta}(4, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`9c1e9a` · Fungrim entry ↗](https://fungrim.org/entry/9c1e9a)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(1, z, \tau)}^{\prime}(z)=-(\frac{\pi\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(1, z, \tau)^2})$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(1, z, \tau)})^{\prime}(z)=-(\pi\operatorname{JacobiTheta}(4, 0, \tau)^2\frac{\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(1, z, \tau)^2})$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`a0552b` · Fungrim entry ↗](https://fungrim.org/entry/a0552b)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 2z, 4\tau)=\frac{1}{2}(\mathrm{JacobiTheta}(3, z, \tau)-\mathrm{JacobiTheta}(4, z, \tau))$$
+$$\operatorname{JacobiTheta}(2, 2z, 4\tau)=\frac{1}{2}(\operatorname{JacobiTheta}(3, z, \tau)-\operatorname{JacobiTheta}(4, z, \tau))$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`a0a1ee` · Fungrim entry ↗](https://fungrim.org/entry/a0a1ee)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau, 2r+1)=0$$
+$$\operatorname{JacobiTheta}(3, 0, \tau, 2r+1)=0$$
 
-**Holds when** $\Im(\tau)\gt0\land r\in\N$.
+**Holds when** $\Im(\tau)\gt0\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`a19141` · Fungrim entry ↗](https://fungrim.org/entry/a19141)
 
 ---
 
-$$z\mapsto\mathrm{JacobiTheta}(j, z, \tau)^{\prime}(z)=\mathrm{JacobiTheta}(j, z, \tau, r)$$
+$$(z\mapsto\operatorname{JacobiTheta}(j, z, \tau))^{(r)}(z)=\operatorname{JacobiTheta}(j, z, \tau, r)$$
 
-**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\C\land\Im(\tau)\gt0\land r\in\N$.
+**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\mathbb{C}\land\Im(\tau)\gt0\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`a222ed` · Fungrim entry ↗](https://fungrim.org/entry/a222ed)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 4z, 4\tau)=\frac{\mathrm{JacobiTheta}(2, 1/8-z, \tau)\mathrm{JacobiTheta}(2, \frac{1}{8}+z, \tau)\mathrm{JacobiTheta}(2, 3/8-z, \tau)\mathrm{JacobiTheta}(2, \frac{3}{8}+z, \tau)}{\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(3, \frac{1}{4}, \tau)}$$
+$$\operatorname{JacobiTheta}(2, 4z, 4\tau)=\frac{\operatorname{JacobiTheta}(2, 1/8-z, \tau)\operatorname{JacobiTheta}(2, \frac{1}{8}+z, \tau)\operatorname{JacobiTheta}(2, 3/8-z, \tau)\operatorname{JacobiTheta}(2, \frac{3}{8}+z, \tau)}{\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(3, \frac{1}{4}, \tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`a255e1` · Fungrim entry ↗](https://fungrim.org/entry/a255e1)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(1, z, \tau)}{\mathrm{JacobiTheta}(4, z, \tau)}^{\prime}(z)=\frac{\pi\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(4, z, \tau)^2}$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(1, z, \tau)}{\operatorname{JacobiTheta}(4, z, \tau)})^{\prime}(z)=\pi\operatorname{JacobiTheta}(4, 0, \tau)^2\frac{\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(4, z, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`a4eecf` · Fungrim entry ↗](https://fungrim.org/entry/a4eecf)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \tau+1)=\mathrm{JacobiTheta}(3, z, \tau)$$
+$$\operatorname{JacobiTheta}(4, z, \tau+1)=\operatorname{JacobiTheta}(3, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`a5c258` · Fungrim entry ↗](https://fungrim.org/entry/a5c258)
 
 ---
 
-$$\mathrm{JacobiTheta}(j, \overline{z}, \tau)=\overline{\mathrm{JacobiTheta}(j, z, -\overline{\tau})}$$
+$$\operatorname{JacobiTheta}(j, \overline{z}, \tau)=\overline{\operatorname{JacobiTheta}(j, z, -\overline{\tau})}$$
 
-**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`a891da` · Fungrim entry ↗](https://fungrim.org/entry/a891da)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 2z, \tau)=\frac{\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)^2}{\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)^2}$$
+$$\operatorname{JacobiTheta}(3, 2z, \tau)=\frac{\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(2, z, \tau)^2}{\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`a94b43` · Fungrim entry ↗](https://fungrim.org/entry/a94b43)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)=\frac{1}{\mathrm{DedekindEta}(\tau)}(2\mathrm{DedekindEta}(2\tau)^2)$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)=\frac{1}{\operatorname{DedekindEta}(\tau)}\times2\operatorname{DedekindEta}(2\tau)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109118,71 +110842,71 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \frac{\tau}{2})=\frac{2\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(2, 0, \frac{\tau}{2})}$$
+$$\operatorname{JacobiTheta}(2, z, \frac{\tau}{2})=\frac{2\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(2, 0, \frac{\tau}{2})}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`a9cdda` · Fungrim entry ↗](https://fungrim.org/entry/a9cdda)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 2z, \tau)=\frac{\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2}{\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)^2}$$
+$$\operatorname{JacobiTheta}(2, 2z, \tau)=\frac{\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(3, z, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2}{\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`aaa582` · Fungrim entry ↗](https://fungrim.org/entry/aaa582)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2=\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)^2+\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)^2$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2=\operatorname{JacobiTheta}(2, 0, \tau)^2\operatorname{JacobiTheta}(1, z, \tau)^2+\operatorname{JacobiTheta}(4, 0, \tau)^2\operatorname{JacobiTheta}(3, z, \tau)^2$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`abbe42` · Fungrim entry ↗](https://fungrim.org/entry/abbe42)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau+8n)=\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau+8n)=\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`abc1e7` · Fungrim entry ↗](https://fungrim.org/entry/abc1e7)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 2z, \tau)=\frac{\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(4, z, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)^2}{\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)^2}$$
+$$\operatorname{JacobiTheta}(2, 2z, \tau)=\frac{\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(4, z, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(3, z, \tau)^2}{\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`b1d07b` · Fungrim entry ↗](https://fungrim.org/entry/b1d07b)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, 0, \tau, 2r)=0$$
+$$\operatorname{JacobiTheta}(1, 0, \tau, 2r)=0$$
 
-**Holds when** $\Im(\tau)\gt0\land r\in\N$.
+**Holds when** $\Im(\tau)\gt0\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`b3c440` · Fungrim entry ↗](https://fungrim.org/entry/b3c440)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau)=\mathrm{JacobiTheta}(4, z+\frac{1}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(3, z, \tau)=\operatorname{JacobiTheta}(4, z+\frac{1}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`b3fc6d` · Fungrim entry ↗](https://fungrim.org/entry/b3fc6d)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+2n, \tau)=\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z+2n, \tau)=\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`b46534` · Fungrim entry ↗](https://fungrim.org/entry/b46534)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 1+2\imaginaryI)=\frac{\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt[8]{2}}$$
+$$\operatorname{JacobiTheta}(3, 0, 1+2\imaginaryI)=\frac{\operatorname{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt[8]{2}}$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -109190,31 +110914,31 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z+\tau, \tau)=-\exp(-(\pi\imaginaryI(2z+\tau)))\mathrm{JacobiTheta}(4, z, \tau)$$
+$$\operatorname{JacobiTheta}(4, z+\tau, \tau)=-\exponentialE^{-(\pi\imaginaryI(2z+\tau))}\operatorname{JacobiTheta}(4, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`b83f63` · Fungrim entry ↗](https://fungrim.org/entry/b83f63)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau+2n)=\imaginaryI^{n}\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau+2n)=\imaginaryI^{n}\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`b978f0` · Fungrim entry ↗](https://fungrim.org/entry/b978f0)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau+4n)=(-1)^{n}\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau+4n)=(-1)^{n}\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`b9c650` · Fungrim entry ↗](https://fungrim.org/entry/b9c650)
 
 ---
 
-$$2\mathrm{JacobiTheta}(3, 0, 2\tau)^2=\mathrm{JacobiTheta}(3, 0, \tau)^2+\mathrm{JacobiTheta}(4, 0, \tau)^2$$
+$$2\operatorname{JacobiTheta}(3, 0, 2\tau)^2=\operatorname{JacobiTheta}(3, 0, \tau)^2+\operatorname{JacobiTheta}(4, 0, \tau)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109222,15 +110946,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \frac{-1}{\tau})=\sqrt{\frac{\tau}{\imaginaryI}}\exp(\pi\imaginaryI\tau z^2)\mathrm{JacobiTheta}(3, \tau z, \tau)$$
+$$\operatorname{JacobiTheta}(3, z, \frac{-1}{\tau})=\sqrt{\frac{\tau}{\imaginaryI}}\exponentialE^{\pi\imaginaryI\tau z^2}\operatorname{JacobiTheta}(3, \tau z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`c4b16c` · Fungrim entry ↗](https://fungrim.org/entry/c4b16c)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \sqrt{6}\imaginaryI)=\sqrt[4]{\frac{\sqrt{6}\Gamma(1/24)\Gamma(5/24)\Gamma(7/24)\Gamma(11/24)}{96\pi^3((18+12\times2^{1/2})-10\times3^{1/2}-7\times6^{1/2})}}$$
+$$\operatorname{JacobiTheta}(3, 0, \sqrt{6}\imaginaryI)=\sqrt[4]{\frac{\sqrt{6}}{96\pi^3}\frac{\Gamma(1/24)\Gamma(5/24)\Gamma(7/24)\Gamma(11/24)}{(18+12\sqrt{2})-10\sqrt{3}-7\sqrt{6}}}$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [mathworld.wolfram.com](http://mathworld.wolfram.com/PolyasRandomWalkConstants.html)
@@ -109238,7 +110962,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)^4=8(\sum_{n=0}^{\infty}\frac{(2n+1)\exp(\pi\imaginaryI\tau)^{2n+1}}{1+\exp(\pi\imaginaryI\tau)^{2n+1}})+8(\sum_{n=0}^{\infty}\frac{(2n+1)\exp(\pi\imaginaryI\tau)^{2n+1}}{1-\exp(\pi\imaginaryI\tau)^{2n+1}})$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)^4=8(\sum_{n=0}^{\infty}\frac{(2n+1){\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}}{1+{\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}})+8(\sum_{n=0}^{\infty}\frac{(2n+1){\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}}{1-{\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109246,39 +110970,39 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\frac{\mathrm{JacobiTheta}(2, z, \tau, 1)}{\pi\mathrm{JacobiTheta}(2, z, \tau)}=4(\sum_{n=1}^{\infty}\frac{(-1)^{n}\exp(\pi\imaginaryI\tau)^{2n}\sin(2\pi nz)}{1-\exp(\pi\imaginaryI\tau)^{2n}})-\tan(\pi z)$$
+$$\frac{\operatorname{JacobiTheta}(2, z, \tau, 1)}{\pi\operatorname{JacobiTheta}(2, z, \tau)}=4(\sum_{n=1}^{\infty}(-1)^{n}\times\frac{{\exponentialE^{\pi\imaginaryI\tau}}^{2n}}{1-{\exponentialE^{\pi\imaginaryI\tau}}^{2n}}\sin(2\pi nz))-\tan(\pi z)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land\vert\Im(z)\vert\lt\vert\Im(\tau)\vert\land\cos(\pi z)\ne0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land\left|\Im(z)\right|\lt\left|\Im(\tau)\right|\land\cos(\pi z)\ne0$.
 Used by the Compute Engine for simplification.
 [`c7f7a5` · Fungrim entry ↗](https://fungrim.org/entry/c7f7a5)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z+w, \tau)\mathrm{JacobiTheta}(4, z-w, \tau)\mathrm{JacobiTheta}(2, 0, \tau)^2=\mathrm{JacobiTheta}(4, z, \tau)^2\mathrm{JacobiTheta}(2, w, \tau)^2+\mathrm{JacobiTheta}(3, z, \tau)^2\mathrm{JacobiTheta}(1, w, \tau)^2=\mathrm{JacobiTheta}(1, z, \tau)^2\mathrm{JacobiTheta}(3, w, \tau)^2+\mathrm{JacobiTheta}(2, z, \tau)^2\mathrm{JacobiTheta}(4, w, \tau)^2$$
+$$\operatorname{JacobiTheta}(4, z+w, \tau)\operatorname{JacobiTheta}(4, z-w, \tau)\operatorname{JacobiTheta}(2, 0, \tau)^2=\operatorname{JacobiTheta}(4, z, \tau)^2\operatorname{JacobiTheta}(2, w, \tau)^2+\operatorname{JacobiTheta}(3, z, \tau)^2\operatorname{JacobiTheta}(1, w, \tau)^2=\operatorname{JacobiTheta}(1, z, \tau)^2\operatorname{JacobiTheta}(3, w, \tau)^2+\operatorname{JacobiTheta}(2, z, \tau)^2\operatorname{JacobiTheta}(4, w, \tau)^2$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`c891a1` · Fungrim entry ↗](https://fungrim.org/entry/c891a1)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \frac{\tau}{2})=\frac{\mathrm{JacobiTheta}(4, z, \tau)^2+\mathrm{JacobiTheta}(1, z, \tau)^2}{\mathrm{JacobiTheta}(3, 0, \frac{\tau}{2})}$$
+$$\operatorname{JacobiTheta}(4, z, \frac{\tau}{2})=\frac{\operatorname{JacobiTheta}(4, z, \tau)^2+\operatorname{JacobiTheta}(1, z, \tau)^2}{\operatorname{JacobiTheta}(3, 0, \frac{\tau}{2})}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`c92a6f` · Fungrim entry ↗](https://fungrim.org/entry/c92a6f)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(1, z, \tau)}{\mathrm{JacobiTheta}(2, z, \tau)}^{\prime}(z)=\frac{\pi\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(2, z, \tau)^2}$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(1, z, \tau)}{\operatorname{JacobiTheta}(2, z, \tau)})^{\prime}(z)=\pi\operatorname{JacobiTheta}(2, 0, \tau)^2\frac{\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(2, z, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`cb493d` · Fungrim entry ↗](https://fungrim.org/entry/cb493d)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 5\imaginaryI)=\frac{\sqrt{5+2\sqrt{5}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{5^{\frac{3}{4}}}$$
+$$\operatorname{JacobiTheta}(3, 0, 5\imaginaryI)=\frac{\sqrt{5+2\sqrt{5}}}{5^{\frac{3}{4}}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -109286,31 +111010,31 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+\frac{\tau}{2}, \tau)=\exp(-(\pi\imaginaryI(z+\frac{\tau}{4})))\mathrm{JacobiTheta}(3, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z+\frac{\tau}{2}, \tau)=\exponentialE^{-(\pi\imaginaryI(z+\frac{\tau}{4}))}\operatorname{JacobiTheta}(3, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`cc6d21` · Fungrim entry ↗](https://fungrim.org/entry/cc6d21)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+\tau, \tau)=\exp(-(\pi\imaginaryI(2z+\tau)))\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z+\tau, \tau)=\exponentialE^{-(\pi\imaginaryI(2z+\tau))}\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`cd5f45` · Fungrim entry ↗](https://fungrim.org/entry/cd5f45)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \tau+1)=\exp(\frac{\pi\imaginaryI}{4})\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z, \tau+1)=\exponentialE^{\frac{\pi\imaginaryI}{4}}\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`cde93e` · Fungrim entry ↗](https://fungrim.org/entry/cde93e)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 2\imaginaryI)=\frac{1}{2}(\sqrt{\sqrt{2}+2}\mathrm{JacobiTheta}(3, 0, \imaginaryI))$$
+$$\operatorname{JacobiTheta}(3, 0, 2\imaginaryI)=\frac{\sqrt{\sqrt{2}+2}}{2}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -109318,7 +111042,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, y\imaginaryI)=\mathrm{JacobiTheta}(3, 0, 1+y\imaginaryI)$$
+$$\operatorname{JacobiTheta}(4, 0, y\imaginaryI)=\operatorname{JacobiTheta}(3, 0, 1+y\imaginaryI)$$
 
 **Holds when** $y\in\lparen0, \infty\rparen$.
 Used by the Compute Engine for simplification.
@@ -109326,78 +111050,78 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \tau+n)=\exp(\frac{\pi\imaginaryI n}{4})\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z, \tau+n)=\exponentialE^{\frac{\pi\imaginaryI n}{4}}\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`d0dfba` · Fungrim entry ↗](https://fungrim.org/entry/d0dfba)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \tau+2n)=\imaginaryI^{n}\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z, \tau+2n)=\imaginaryI^{n}\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`d11b7f` · Fungrim entry ↗](https://fungrim.org/entry/d11b7f)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \imaginaryI)=\frac{\sqrt[4]{\pi}}{\Gamma(\frac{3}{4})}$$
+$$\operatorname{JacobiTheta}(3, 0, \imaginaryI)=\frac{\sqrt[4]{\pi}}{\Gamma(\frac{3}{4})}$$
 
 Used by the Compute Engine for simplification.
 [`d15f11` · Fungrim entry ↗](https://fungrim.org/entry/d15f11)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+m+n\tau, \tau)=(-1)^{m}\exp(-(\pi\imaginaryI(\tau n^2+2nz)))\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z+m+n\tau, \tau)=(-1)^{m}\exponentialE^{-(\pi\imaginaryI(\tau n^2+2nz))}\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land m\in\Z\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`d29148` · Fungrim entry ↗](https://fungrim.org/entry/d29148)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(4, w, \tau)=\mathrm{JacobiTheta}(4, z+w, 2\tau)\mathrm{JacobiTheta}(4, z-w, 2\tau)-\mathrm{JacobiTheta}(1, z+w, 2\tau)\mathrm{JacobiTheta}(1, z-w, 2\tau)$$
+$$\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(4, w, \tau)=\operatorname{JacobiTheta}(4, z+w, 2\tau)\operatorname{JacobiTheta}(4, z-w, 2\tau)-\operatorname{JacobiTheta}(1, z+w, 2\tau)\operatorname{JacobiTheta}(1, z-w, 2\tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`d36e97` · Fungrim entry ↗](https://fungrim.org/entry/d36e97)
 
 ---
 
-$$z\mapsto\frac{\mathrm{JacobiTheta}(1, z, \tau)}{\mathrm{JacobiTheta}(3, z, \tau)}^{\prime}(z)=\frac{\pi\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)}{\mathrm{JacobiTheta}(3, z, \tau)^2}$$
+$$(z\mapsto\frac{\operatorname{JacobiTheta}(1, z, \tau)}{\operatorname{JacobiTheta}(3, z, \tau)})^{\prime}(z)=\pi\operatorname{JacobiTheta}(3, 0, \tau)^2\frac{\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)}{\operatorname{JacobiTheta}(3, z, \tau)^2}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`d41a95` · Fungrim entry ↗](https://fungrim.org/entry/d41a95)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+\frac{\tau}{2}, \tau)=\exp(-(\pi\imaginaryI(z+\frac{\tau}{4})))\imaginaryI\mathrm{JacobiTheta}(4, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z+\frac{\tau}{2}, \tau)=\exponentialE^{-(\pi\imaginaryI(z+\frac{\tau}{4}))}\imaginaryI\operatorname{JacobiTheta}(4, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`d5a29e` · Fungrim entry ↗](https://fungrim.org/entry/d5a29e)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z+\tau, \tau)=-\exp(-(\pi\imaginaryI(2z+\tau)))\mathrm{JacobiTheta}(1, z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z+\tau, \tau)=-\exponentialE^{-(\pi\imaginaryI(2z+\tau))}\operatorname{JacobiTheta}(1, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`d989cd` · Fungrim entry ↗](https://fungrim.org/entry/d989cd)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 2z, 2\tau)=\frac{\mathrm{JacobiTheta}(3, z, \tau)^2-\mathrm{JacobiTheta}(4, z, \tau)^2}{2\mathrm{JacobiTheta}(2, 0, 2\tau)}$$
+$$\operatorname{JacobiTheta}(2, 2z, 2\tau)=\frac{\operatorname{JacobiTheta}(3, z, \tau)^2-\operatorname{JacobiTheta}(4, z, \tau)^2}{2\operatorname{JacobiTheta}(2, 0, 2\tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`db4e29` · Fungrim entry ↗](https://fungrim.org/entry/db4e29)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, \tau)^4=(1+8(\sum_{n=0}^{\infty}\frac{2n\exp(\pi\imaginaryI\tau)^{2n}}{1+\exp(\pi\imaginaryI\tau)^{2n}}))-8(\sum_{n=0}^{\infty}\frac{(2n+1)\exp(\pi\imaginaryI\tau)^{2n+1}}{1+\exp(\pi\imaginaryI\tau)^{2n+1}})$$
+$$\operatorname{JacobiTheta}(4, 0, \tau)^4=(1+8(\sum_{n=0}^{\infty}\frac{2n{\exponentialE^{\pi\imaginaryI\tau}}^{2n}}{1+{\exponentialE^{\pi\imaginaryI\tau}}^{2n}}))-8(\sum_{n=0}^{\infty}\frac{(2n+1){\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}}{1+{\exponentialE^{\pi\imaginaryI\tau}}^{2n+1}})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109405,15 +111129,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, \frac{n}{4}, \imaginaryI)=\begin{cases}(-1)^{\lfloor(n+1)/4\rfloor}\mathrm{JacobiTheta}(4, 0, \imaginaryI)&\mathrm{CongruentMod}(n, 0, 4)\\0&\mathrm{CongruentMod}(n, 2, 4)\\(-1)^{\lfloor(n+1)/4\rfloor}\frac{\sqrt{2^{1/2}-1}\sqrt[4]{\sqrt{2}+1}}{2^{7/16}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)&\top\end{cases}$$
+$$\operatorname{JacobiTheta}(2, \frac{n}{4}, \imaginaryI)=\begin{cases}(-1)^{\lfloor(n+1)/4\rfloor}\operatorname{JacobiTheta}(4, 0, \imaginaryI)&\operatorname{CongruentMod}(n, 0, 4)\\0&\operatorname{CongruentMod}(n, 2, 4)\\(-1)^{\lfloor(n+1)/4\rfloor}\frac{\sqrt{2^{1/2}-1}}{2^{7/16}}\sqrt[4]{\sqrt{2}+1}\operatorname{JacobiTheta}(3, 0, \imaginaryI)&\top\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`dd5f43` · Fungrim entry ↗](https://fungrim.org/entry/dd5f43)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \frac{\tau}{2})^2=\mathrm{JacobiTheta}(2, 0, \tau)^2+\mathrm{JacobiTheta}(3, 0, \tau)^2$$
+$$\operatorname{JacobiTheta}(3, 0, \frac{\tau}{2})^2=\operatorname{JacobiTheta}(2, 0, \tau)^2+\operatorname{JacobiTheta}(3, 0, \tau)^2$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109421,39 +111145,39 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\frac{\mathrm{JacobiTheta}(1, z, \tau, 1)}{\pi\mathrm{JacobiTheta}(1, z, \tau)}=\cot(\pi z)+4(\sum_{n=1}^{\infty}\frac{\exp(\pi\imaginaryI\tau)^{2n}\sin(2\pi nz)}{1-\exp(\pi\imaginaryI\tau)^{2n}})$$
+$$\frac{\operatorname{JacobiTheta}(1, z, \tau, 1)}{\pi\operatorname{JacobiTheta}(1, z, \tau)}=\cot(\pi z)+4(\sum_{n=1}^{\infty}\frac{{\exponentialE^{\pi\imaginaryI\tau}}^{2n}}{1-{\exponentialE^{\pi\imaginaryI\tau}}^{2n}}\sin(2\pi nz))$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land\vert\Im(z)\vert\lt\vert\Im(\tau)\vert\land\sin(\pi z)\ne0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land\left|\Im(z)\right|\lt\left|\Im(\tau)\right|\land\sin(\pi z)\ne0$.
 Used by the Compute Engine for simplification.
 [`dfbddd` · Fungrim entry ↗](https://fungrim.org/entry/dfbddd)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(2, z+w, \tau)\mathrm{JacobiTheta}(3, z-w, \tau)=\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(2, w, \tau)\mathrm{JacobiTheta}(3, w, \tau)-\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)\mathrm{JacobiTheta}(1, w, \tau)\mathrm{JacobiTheta}(4, w, \tau)$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(2, z+w, \tau)\operatorname{JacobiTheta}(3, z-w, \tau)=\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(2, w, \tau)\operatorname{JacobiTheta}(3, w, \tau)-\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)\operatorname{JacobiTheta}(1, w, \tau)\operatorname{JacobiTheta}(4, w, \tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`dfea7d` · Fungrim entry ↗](https://fungrim.org/entry/dfea7d)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau)^4-\mathrm{JacobiTheta}(4, z, \tau)^4=\mathrm{JacobiTheta}(2, z, \tau)^4-\mathrm{JacobiTheta}(3, z, \tau)^4$$
+$$\operatorname{JacobiTheta}(1, z, \tau)^4-\operatorname{JacobiTheta}(4, z, \tau)^4=\operatorname{JacobiTheta}(2, z, \tau)^4-\operatorname{JacobiTheta}(3, z, \tau)^4$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for expansion.
 [`e08bb4` · Fungrim entry ↗](https://fungrim.org/entry/e08bb4)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, 2z, 2\tau)=\frac{\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(2, z, \tau)}{\mathrm{JacobiTheta}(4, 0, 2\tau)}$$
+$$\operatorname{JacobiTheta}(1, 2z, 2\tau)=\frac{\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(2, z, \tau)}{\operatorname{JacobiTheta}(4, 0, 2\tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`e13fe9` · Fungrim entry ↗](https://fungrim.org/entry/e13fe9)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, 1+y\imaginaryI)=\frac{(1+\imaginaryI)\mathrm{JacobiTheta}(3, 0, 1+\frac{\imaginaryI}{y})}{\sqrt{2y}}$$
+$$\operatorname{JacobiTheta}(2, 0, 1+y\imaginaryI)=\frac{1+\imaginaryI}{\sqrt{2y}}\operatorname{JacobiTheta}(3, 0, 1+\frac{\imaginaryI}{y})$$
 
 **Holds when** $y\in\lparen0, \infty\rparen$.
 Used by the Compute Engine for simplification.
@@ -109461,7 +111185,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 1+8\imaginaryI)=\frac{\sqrt[8]{16+15\sqrt[4]{2}+12\sqrt{2}+9\sqrt[4]{8}}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{2^{\frac{7}{8}}}$$
+$$\operatorname{JacobiTheta}(3, 0, 1+8\imaginaryI)=\frac{\sqrt[8]{16+15\sqrt[4]{2}+12\sqrt{2}+9\sqrt[4]{8}}}{2^{\frac{7}{8}}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -109469,7 +111193,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)=1+2(\sum_{n=1}^{\infty}\frac{\mathrm{LiouvilleLambda}(n)\exp(\pi\imaginaryI\tau)^{n}}{1-\exp(\pi\imaginaryI\tau)^{n}})$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)=1+2(\sum_{n=1}^{\infty}\frac{\operatorname{LiouvilleLambda}(n){\exponentialE^{\pi\imaginaryI\tau}}^{n}}{1-{\exponentialE^{\pi\imaginaryI\tau}}^{n}})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109477,87 +111201,87 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z+n, \tau)=\mathrm{JacobiTheta}(3, z, \tau)$$
+$$\operatorname{JacobiTheta}(3, z+n, \tau)=\operatorname{JacobiTheta}(3, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`e56f77` · Fungrim entry ↗](https://fungrim.org/entry/e56f77)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \frac{\tau}{2})=\frac{\mathrm{JacobiTheta}(4, z, \tau)^2-\mathrm{JacobiTheta}(1, z, \tau)^2}{\mathrm{JacobiTheta}(4, 0, \frac{\tau}{2})}$$
+$$\operatorname{JacobiTheta}(3, z, \frac{\tau}{2})=\frac{\operatorname{JacobiTheta}(4, z, \tau)^2-\operatorname{JacobiTheta}(1, z, \tau)^2}{\operatorname{JacobiTheta}(4, 0, \frac{\tau}{2})}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`e6d333` · Fungrim entry ↗](https://fungrim.org/entry/e6d333)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 2z, \tau)=\frac{\mathrm{JacobiTheta}(3, z, \tau)^4-\mathrm{JacobiTheta}(4, z, \tau)^4}{\mathrm{JacobiTheta}(2, 0, \tau)^3}$$
+$$\operatorname{JacobiTheta}(2, 2z, \tau)=\frac{\operatorname{JacobiTheta}(3, z, \tau)^4-\operatorname{JacobiTheta}(4, z, \tau)^4}{\operatorname{JacobiTheta}(2, 0, \tau)^3}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`e6dc09` · Fungrim entry ↗](https://fungrim.org/entry/e6dc09)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \frac{-1}{\tau})=-\imaginaryI\sqrt{\frac{\tau}{\imaginaryI}}\exp(\pi\imaginaryI\tau z^2)\mathrm{JacobiTheta}(1, \tau z, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \frac{-1}{\tau})=-\imaginaryI\sqrt{\frac{\tau}{\imaginaryI}}\exponentialE^{\pi\imaginaryI\tau z^2}\operatorname{JacobiTheta}(1, \tau z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`e8ce0b` · Fungrim entry ↗](https://fungrim.org/entry/e8ce0b)
 
 ---
 
-$$\mathrm{JacobiTheta}(j, z, \tau, 2)-4\pi\imaginaryI\tau\mapsto\mathrm{JacobiTheta}(j, z, \tau)^{\prime}(\tau)=0$$
+$$\operatorname{JacobiTheta}(j, z, \tau, 2)-4\pi\imaginaryI(\tau\mapsto\operatorname{JacobiTheta}(j, z, \tau))^{\prime}(\tau)=0$$
 
-**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`ebc673` · Fungrim entry ↗](https://fungrim.org/entry/ebc673)
 
 ---
 
-$$\mathrm{JacobiTheta}(1, z, \tau)=-\imaginaryI\exp(\pi\imaginaryI(z+\frac{\tau}{4}))\mathrm{JacobiTheta}(3, z+\frac{1}{2}+\frac{\tau}{2}, \tau)$$
+$$\operatorname{JacobiTheta}(1, z, \tau)=-\imaginaryI\exponentialE^{\pi\imaginaryI(z+\frac{\tau}{4})}\operatorname{JacobiTheta}(3, z+\frac{1}{2}+\frac{\tau}{2}, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`ed0756` · Fungrim entry ↗](https://fungrim.org/entry/ed0756)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 2z, \tau)=\frac{\mathrm{JacobiTheta}(2, z, \tau)^4+\mathrm{JacobiTheta}(4, z, \tau)^4}{\mathrm{JacobiTheta}(3, 0, \tau)^3}$$
+$$\operatorname{JacobiTheta}(3, 2z, \tau)=\frac{\operatorname{JacobiTheta}(2, z, \tau)^4+\operatorname{JacobiTheta}(4, z, \tau)^4}{\operatorname{JacobiTheta}(3, 0, \tau)^3}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`ed3ff9` · Fungrim entry ↗](https://fungrim.org/entry/ed3ff9)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, z, \frac{-1}{\tau})=\sqrt{\frac{\tau}{\imaginaryI}}\exp(\pi\imaginaryI\tau z^2)\mathrm{JacobiTheta}(2, \tau z, \tau)$$
+$$\operatorname{JacobiTheta}(4, z, \frac{-1}{\tau})=\sqrt{\frac{\tau}{\imaginaryI}}\exponentialE^{\pi\imaginaryI\tau z^2}\operatorname{JacobiTheta}(2, \tau z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`ed8ba7` · Fungrim entry ↗](https://fungrim.org/entry/ed8ba7)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(1, z+w, \tau)\mathrm{JacobiTheta}(4, z-w, \tau)=\mathrm{JacobiTheta}(1, z, \tau)\mathrm{JacobiTheta}(4, z, \tau)\mathrm{JacobiTheta}(2, w, \tau)\mathrm{JacobiTheta}(3, w, \tau)+\mathrm{JacobiTheta}(2, z, \tau)\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(1, w, \tau)\mathrm{JacobiTheta}(4, w, \tau)$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(1, z+w, \tau)\operatorname{JacobiTheta}(4, z-w, \tau)=\operatorname{JacobiTheta}(1, z, \tau)\operatorname{JacobiTheta}(4, z, \tau)\operatorname{JacobiTheta}(2, w, \tau)\operatorname{JacobiTheta}(3, w, \tau)+\operatorname{JacobiTheta}(2, z, \tau)\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(1, w, \tau)\operatorname{JacobiTheta}(4, w, \tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`ee8617` · Fungrim entry ↗](https://fungrim.org/entry/ee8617)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 2z, 2\tau)=\frac{\mathrm{JacobiTheta}(1, 1/4-z, \tau)\mathrm{JacobiTheta}(1, \frac{1}{4}+z, \tau)}{\mathrm{JacobiTheta}(4, 0, 2\tau)}$$
+$$\operatorname{JacobiTheta}(2, 2z, 2\tau)=\frac{\operatorname{JacobiTheta}(1, 1/4-z, \tau)\operatorname{JacobiTheta}(1, \frac{1}{4}+z, \tau)}{\operatorname{JacobiTheta}(4, 0, 2\tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`f12569` · Fungrim entry ↗](https://fungrim.org/entry/f12569)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, 3\imaginaryI)=\frac{\sqrt{\sqrt{3}+1}\mathrm{JacobiTheta}(3, 0, \imaginaryI)}{\sqrt[4]{2}\times3^{\frac{3}{8}}}$$
+$$\operatorname{JacobiTheta}(3, 0, 3\imaginaryI)=\frac{\sqrt{\sqrt{3}+1}}{\sqrt[4]{2}\times3^{\frac{3}{8}}}\operatorname{JacobiTheta}(3, 0, \imaginaryI)$$
 
 Used by the Compute Engine for simplification.
 **Reference:** [doi.org](https://doi.org/10.1016/j.jmaa.2003.12.009)
@@ -109565,7 +111289,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 0, 2\tau)^2=\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)$$
+$$\operatorname{JacobiTheta}(4, 0, 2\tau)^2=\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109573,7 +111297,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(1, 0, \tau, 1)=\pi\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)$$
+$$\operatorname{JacobiTheta}(1, 0, \tau, 1)=\pi\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109581,31 +111305,31 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau)=1+2(\sum_{n=1}^{\infty}\exp(\pi\imaginaryI\tau)^{n^2}\cos(2n\pi z))$$
+$$\operatorname{JacobiTheta}(3, z, \tau)=1+2(\sum_{n=1}^{\infty}{\exponentialE^{\pi\imaginaryI\tau}}^{n^2}\cos(2n\pi z))$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`f3e75c` · Fungrim entry ↗](https://fungrim.org/entry/f3e75c)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, z, \tau)\mathrm{JacobiTheta}(3, w, \tau)=\mathrm{JacobiTheta}(3, z+w, 2\tau)\mathrm{JacobiTheta}(3, z-w, 2\tau)+\mathrm{JacobiTheta}(2, z+w, 2\tau)\mathrm{JacobiTheta}(2, z-w, 2\tau)$$
+$$\operatorname{JacobiTheta}(3, z, \tau)\operatorname{JacobiTheta}(3, w, \tau)=\operatorname{JacobiTheta}(3, z+w, 2\tau)\operatorname{JacobiTheta}(3, z-w, 2\tau)+\operatorname{JacobiTheta}(2, z+w, 2\tau)\operatorname{JacobiTheta}(2, z-w, 2\tau)$$
 
-**Holds when** $z\in\C\land w\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land w\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`f4554f` · Fungrim entry ↗](https://fungrim.org/entry/f4554f)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z+n, \tau)=(-1)^{n}\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z+n, \tau)=(-1)^{n}\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`f697d5` · Fungrim entry ↗](https://fungrim.org/entry/f697d5)
 
 ---
 
-$$\mathrm{JacobiTheta}(3, 0, \tau)^2=1+2(\sum_{n=1}^{\infty}(\cos(\pi\tau n))^{-1})$$
+$$\operatorname{JacobiTheta}(3, 0, \tau)^2=1+2(\sum_{n=1}^{\infty}\frac{1}{\cos(\pi\tau n)})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -109613,41 +111337,41 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{JacobiTheta}(2, 0, \tau)^2\mathrm{JacobiTheta}(3, z, \tau)^2=\mathrm{JacobiTheta}(4, 0, \tau)^2\mathrm{JacobiTheta}(1, z, \tau)^2+\mathrm{JacobiTheta}(3, 0, \tau)^2\mathrm{JacobiTheta}(2, z, \tau)^2$$
+$$\operatorname{JacobiTheta}(2, 0, \tau)^2\operatorname{JacobiTheta}(3, z, \tau)^2=\operatorname{JacobiTheta}(4, 0, \tau)^2\operatorname{JacobiTheta}(1, z, \tau)^2+\operatorname{JacobiTheta}(3, 0, \tau)^2\operatorname{JacobiTheta}(2, z, \tau)^2$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`fa7251` · Fungrim entry ↗](https://fungrim.org/entry/fa7251)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, z, \tau+8n)=\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, z, \tau+8n)=\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0\land n\in\Z$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`fb4b1b` · Fungrim entry ↗](https://fungrim.org/entry/fb4b1b)
 
 ---
 
-$$\mathrm{JacobiTheta}(2, -z, \tau)=\mathrm{JacobiTheta}(2, z, \tau)$$
+$$\operatorname{JacobiTheta}(2, -z, \tau)=\operatorname{JacobiTheta}(2, z, \tau)$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
-Used by the Compute Engine for expansion.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
+Used by the Compute Engine for simplification.
 [`fb55cb` · Fungrim entry ↗](https://fungrim.org/entry/fb55cb)
 
 ---
 
-$$\mathrm{JacobiTheta}(4, 4z, 4\tau)=\frac{\mathrm{JacobiTheta}(4, z, \tau)\mathrm{JacobiTheta}(4, 1/4-z, \tau)\mathrm{JacobiTheta}(4, \frac{1}{4}+z, \tau)\mathrm{JacobiTheta}(3, z, \tau)}{\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau)\mathrm{JacobiTheta}(3, \frac{1}{4}, \tau)}$$
+$$\operatorname{JacobiTheta}(4, 4z, 4\tau)=\frac{\operatorname{JacobiTheta}(4, z, \tau)\operatorname{JacobiTheta}(4, 1/4-z, \tau)\operatorname{JacobiTheta}(4, \frac{1}{4}+z, \tau)\operatorname{JacobiTheta}(3, z, \tau)}{\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau)\operatorname{JacobiTheta}(3, \frac{1}{4}, \tau)}$$
 
-**Holds when** $z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`fc3c44` · Fungrim entry ↗](https://fungrim.org/entry/fc3c44)
 
 ---
 
-$$\mathrm{JacobiTheta}(j, z, -\overline{\tau})=\overline{\mathrm{JacobiTheta}(j, \overline{z}, \tau)}$$
+$$\operatorname{JacobiTheta}(j, z, -\overline{\tau})=\overline{\operatorname{JacobiTheta}(j, \overline{z}, \tau)}$$
 
-**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\C\land\Im(\tau)\gt0$.
+**Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\mathbb{C}\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
 [`fe1b96` · Fungrim entry ↗](https://fungrim.org/entry/fe1b96)
 
@@ -109655,7 +111379,7 @@ Used by the Compute Engine for simplification.
 
 ## Modular j-invariant
 
-$$\mathrm{ModularJ}(\sqrt{2}\imaginaryI)=20^3=8\,000$$
+$$\operatorname{ModularJ}(\sqrt{2}\imaginaryI)=20^3=8\,000$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109663,7 +111387,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\frac{1}{2}(1+\sqrt{163}\imaginaryI))=-640\,320^3$$
+$$\operatorname{ModularJ}(\frac{1}{2}(1+\sqrt{163}\imaginaryI))=-640\,320^3$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109671,7 +111395,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(2\imaginaryI)=66^3=287\,496$$
+$$\operatorname{ModularJ}(2\imaginaryI)=66^3=287\,496$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109679,7 +111403,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\frac{1}{2}(1+\sqrt{7}\imaginaryI))=-15^3$$
+$$\operatorname{ModularJ}(\frac{1}{2}(1+\sqrt{7}\imaginaryI))=-15^3$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109687,7 +111411,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(4\imaginaryI)=27(724+513\sqrt{2})^3$$
+$$\operatorname{ModularJ}(4\imaginaryI)=27(724+513\sqrt{2})^3$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109695,16 +111419,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\tau\mapsto\mathrm{ModularJ}(\tau)^{\prime}(\tau)=\frac{-2\pi\imaginaryI\mathrm{EisensteinE}(6, \tau)\mathrm{ModularJ}(\tau)}{\mathrm{EisensteinE}(4, \tau)}$$
+$$(\tau\mapsto\operatorname{ModularJ}(\tau))^{\prime}(\tau)=-2\pi\imaginaryI\frac{\operatorname{EisensteinE}(6, \tau)}{\operatorname{EisensteinE}(4, \tau)}\operatorname{ModularJ}(\tau)$$
 
-**Holds when** $\Im(\tau)\gt0\land\mathrm{EisensteinE}(4, \tau)\ne0$.
+**Holds when** $\Im(\tau)\gt0\land\operatorname{EisensteinE}(4, \tau)\ne0$.
 **Symbols:** **ModularJ** — Modular j-invariant.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`348b26` · Fungrim entry ↗](https://fungrim.org/entry/348b26)
 
 ---
 
-$$\mathrm{ModularJ}(\frac{1}{2}(1+\sqrt{19}\imaginaryI))=-96^3$$
+$$\operatorname{ModularJ}(\frac{1}{2}(1+\sqrt{19}\imaginaryI))=-96^3$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109712,7 +111436,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(-(\frac{1}{\tau}))=\mathrm{ModularJ}(\tau)$$
+$$\operatorname{ModularJ}(-\frac{1}{\tau})=\operatorname{ModularJ}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularJ** — Modular j-invariant.
@@ -109721,16 +111445,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Count}(\mathrm{Solutions}(\tau\mapsto\mathrm{ModularJ}(\tau)=z, \mathrm{ModularGroupFundamentalDomain}))=1$$
+$$\left|\operatorname{Solutions}(\tau\mapsto\operatorname{ModularJ}(\tau)=z, \mathrm{ModularGroupFundamentalDomain})\right|=1$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 **Symbols:** **ModularGroupFundamentalDomain** — Fundamental domain for action of the modular group; **ModularJ** — Modular j-invariant; **Solutions** — Solution set.
 Used by the Compute Engine for simplification.
 [`441301` · Fungrim entry ↗](https://fungrim.org/entry/441301)
 
 ---
 
-$$\mathrm{ModularJ}(\frac{1}{2}(1+\sqrt{43}\imaginaryI))=-960^3$$
+$$\operatorname{ModularJ}(\frac{1}{2}(1+\sqrt{43}\imaginaryI))=-960^3$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109738,7 +111462,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\tau)={(\frac{\mathrm{DedekindEta}(\tau)}{\mathrm{DedekindEta}(2\tau)}^8+2^8\frac{\mathrm{DedekindEta}(2\tau)}{\mathrm{DedekindEta}(\tau)}^{16})}^3$$
+$$\operatorname{ModularJ}(\tau)=((\frac{\operatorname{DedekindEta}(\tau)}{\operatorname{DedekindEta}(2\tau)})^8+2^8(\frac{\operatorname{DedekindEta}(2\tau)}{\operatorname{DedekindEta}(\tau)})^{16})^3$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularJ** — Modular j-invariant.
@@ -109747,7 +111471,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(3\imaginaryI)=64(2+\sqrt{3})^2(21+20\sqrt{3})^3$$
+$$\operatorname{ModularJ}(3\imaginaryI)=64(2+\sqrt{3})^2(21+20\sqrt{3})^3$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109755,7 +111479,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\frac{1}{2}(1+\sqrt{67}\imaginaryI))=-5\,280^3$$
+$$\operatorname{ModularJ}(\frac{1}{2}(1+\sqrt{67}\imaginaryI))=-5\,280^3$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109763,7 +111487,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\exp(\frac{\pi\imaginaryI}{3}))=0$$
+$$\operatorname{ModularJ}(\exponentialE^{\frac{\pi\imaginaryI}{3}})=0$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109771,7 +111495,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\frac{1}{2}(1+\sqrt{11}\imaginaryI))=-32^3$$
+$$\operatorname{ModularJ}(\frac{1}{2}(1+\sqrt{11}\imaginaryI))=-32^3$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109779,7 +111503,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\tau+1)=\mathrm{ModularJ}(\tau)$$
+$$\operatorname{ModularJ}(\tau+1)=\operatorname{ModularJ}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularJ** — Modular j-invariant.
@@ -109788,7 +111512,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\imaginaryI)=1\,728$$
+$$\operatorname{ModularJ}(\imaginaryI)=1\,728$$
 
 **Symbols:** **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109796,7 +111520,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\tau)=\frac{32{(\mathrm{JacobiTheta}(2, 0, \tau)^8+\mathrm{JacobiTheta}(3, 0, \tau)^8+\mathrm{JacobiTheta}(4, 0, \tau)^8)}^3}{(\mathrm{JacobiTheta}(2, 0, \tau)\mathrm{JacobiTheta}(3, 0, \tau)\mathrm{JacobiTheta}(4, 0, \tau))^8}$$
+$$\operatorname{ModularJ}(\tau)=\frac{32(\operatorname{JacobiTheta}(2, 0, \tau)^8+\operatorname{JacobiTheta}(3, 0, \tau)^8+\operatorname{JacobiTheta}(4, 0, \tau)^8)^3}{(\operatorname{JacobiTheta}(2, 0, \tau)\operatorname{JacobiTheta}(3, 0, \tau)\operatorname{JacobiTheta}(4, 0, \tau))^8}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularJ** — Modular j-invariant.
@@ -109805,7 +111529,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\tau)=\frac{\mathrm{EisensteinE}(4, \tau)^3}{\mathrm{DedekindEta}(\tau)^{24}}$$
+$$\operatorname{ModularJ}(\tau)=\frac{\operatorname{EisensteinE}(4, \tau)^3}{\operatorname{DedekindEta}(\tau)^{24}}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularJ** — Modular j-invariant.
@@ -109814,7 +111538,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Map}(\tau\mapsto\mathrm{ModularJ}(\tau), \mathrm{ModularGroupFundamentalDomain})=\C$$
+$$\operatorname{Map}(\tau\mapsto\operatorname{ModularJ}(\tau), \mathrm{ModularGroupFundamentalDomain})=\mathbb{C}$$
 
 **Symbols:** **ModularGroupFundamentalDomain** — Fundamental domain for action of the modular group; **ModularJ** — Modular j-invariant.
 Used by the Compute Engine for simplification.
@@ -109822,7 +111546,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\tau\mapsto\mathrm{ModularJ}(\tau)^{\prime}(\tau)=(-2\pi\imaginaryI\mathrm{EisensteinE}(14, \tau))/\mathrm{DedekindEta}(\tau)^{24}$$
+$$(\tau\mapsto\operatorname{ModularJ}(\tau))^{\prime}(\tau)=-2\pi\imaginaryI\frac{\operatorname{EisensteinE}(14, \tau)}{\operatorname{DedekindEta}(\tau)^{24}}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularJ** — Modular j-invariant.
@@ -109833,7 +111557,7 @@ Used by the Compute Engine for simplification.
 
 ## Modular lambda function
 
-$$\frac{1}{\mathrm{ModularLambda}(\tau)}=\frac{\mathrm{DedekindEta}(\tau/2)^8}{16\mathrm{DedekindEta}(2\tau)^8}+1$$
+$$\frac{1}{\operatorname{ModularLambda}(\tau)}=\frac{\operatorname{DedekindEta}(\tau/2)^8}{16\operatorname{DedekindEta}(2\tau)^8}+1$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109842,7 +111566,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$1-\mathrm{ModularLambda}(\tau)=\frac{\mathrm{JacobiTheta}(4, 0, \tau)^4}{\mathrm{JacobiTheta}(3, 0, \tau)^4}$$
+$$1-\operatorname{ModularLambda}(\tau)=\frac{\operatorname{JacobiTheta}(4, 0, \tau)^4}{\operatorname{JacobiTheta}(3, 0, \tau)^4}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109851,7 +111575,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\frac{1+\imaginaryI}{2})=2$$
+$$\operatorname{ModularLambda}(\frac{1+\imaginaryI}{2})=2$$
 
 **Symbols:** **ModularLambda** — Modular lambda function.
 Used by the Compute Engine for simplification.
@@ -109859,7 +111583,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(-(\frac{1}{\tau}))=1-\mathrm{ModularLambda}(\tau)$$
+$$\operatorname{ModularLambda}(-\frac{1}{\tau})=1-\operatorname{ModularLambda}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109868,7 +111592,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\tau)=\frac{\mathrm{WeierstrassP}((1+\tau)/2, \tau)-\mathrm{WeierstrassP}(\tau/2, \tau)}{\mathrm{WeierstrassP}(1/2, \tau)-\mathrm{WeierstrassP}(\tau/2, \tau)}$$
+$$\operatorname{ModularLambda}(\tau)=\frac{\operatorname{WeierstrassP}((1+\tau)/2, \tau)-\operatorname{WeierstrassP}(\tau/2, \tau)}{\operatorname{WeierstrassP}(1/2, \tau)-\operatorname{WeierstrassP}(\tau/2, \tau)}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function; **WeierstrassP** — Weierstrass elliptic function.
@@ -109877,7 +111601,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\tau\mapsto\mathrm{ModularLambda}(\tau)^{\prime}(\tau)=\frac{1}{3}(\pi\imaginaryI((\mathrm{EisensteinE}(2, \tau/2)+8\mathrm{EisensteinE}(2, 2\tau))-6\mathrm{EisensteinE}(2, \tau))\mathrm{ModularLambda}(\tau))$$
+$$(\tau\mapsto\operatorname{ModularLambda}(\tau))^{\prime}(\tau)=\frac{\pi\imaginaryI}{3}((\operatorname{EisensteinE}(2, \frac{\tau}{2})+8\operatorname{EisensteinE}(2, 2\tau))-6\operatorname{EisensteinE}(2, \tau))\operatorname{ModularLambda}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109886,7 +111610,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\frac{1}{1-\tau})=\frac{1}{1-\mathrm{ModularLambda}(\tau)}$$
+$$\operatorname{ModularLambda}(\frac{1}{1-\tau})=\frac{1}{1-\operatorname{ModularLambda}(\tau)}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109895,7 +111619,7 @@ Used by the Compute Engine for expansion.
 
 ---
 
-$$\mathrm{ModularLambda}(2\imaginaryI)=17-12\sqrt{2}$$
+$$\operatorname{ModularLambda}(2\imaginaryI)=17-12\sqrt{2}$$
 
 **Symbols:** **ModularLambda** — Modular lambda function.
 Used by the Compute Engine for simplification.
@@ -109903,7 +111627,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\frac{\tau-1}{\tau})=\frac{\mathrm{ModularLambda}(\tau)-1}{\mathrm{ModularLambda}(\tau)}$$
+$$\operatorname{ModularLambda}(\frac{\tau-1}{\tau})=\frac{\operatorname{ModularLambda}(\tau)-1}{\operatorname{ModularLambda}(\tau)}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109912,7 +111636,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularJ}(\tau)=\frac{256{(1-\mathrm{ModularLambda}(\tau)+\mathrm{ModularLambda}(\tau)^2)}^3}{\mathrm{ModularLambda}(\tau)^2(1-\mathrm{ModularLambda}(\tau))^2}$$
+$$\operatorname{ModularJ}(\tau)=256\times\frac{(1-\operatorname{ModularLambda}(\tau)+\operatorname{ModularLambda}(\tau)^2)^3}{\operatorname{ModularLambda}(\tau)^2(1-\operatorname{ModularLambda}(\tau))^2}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularJ** — Modular j-invariant; **ModularLambda** — Modular lambda function.
@@ -109921,7 +111645,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\frac{\imaginaryI}{2})=12\sqrt{2}-16$$
+$$\operatorname{ModularLambda}(\frac{\imaginaryI}{2})=12\sqrt{2}-16$$
 
 **Symbols:** **ModularLambda** — Modular lambda function.
 Used by the Compute Engine for simplification.
@@ -109929,7 +111653,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Map}(\tau\mapsto\mathrm{ModularLambda}(\tau), \mathrm{Filter}(\mathrm{HH}, \tau\mapsto\Re(\tau)=-1))=\rbrack-\infty, 0\lbrack$$
+$$\operatorname{Map}(\tau\mapsto\operatorname{ModularLambda}(\tau), \operatorname{Filter}(\mathrm{HH}, \tau\mapsto\Re(\tau)=-1))=\rbrack-\infty, 0\lbrack$$
 
 **Symbols:** **HH** — Upper complex half-plane; **ModularLambda** — Modular lambda function.
 Used by the Compute Engine for simplification.
@@ -109938,7 +111662,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\tau)=\frac{\mathrm{JacobiTheta}(2, 0, \tau)^4}{\mathrm{JacobiTheta}(3, 0, \tau)^4}$$
+$$\operatorname{ModularLambda}(\tau)=\frac{\operatorname{JacobiTheta}(2, 0, \tau)^4}{\operatorname{JacobiTheta}(3, 0, \tau)^4}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109947,7 +111671,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\tau)=(16\mathrm{DedekindEta}(\tau/2)^8\mathrm{DedekindEta}(2\tau)^{16})/\mathrm{DedekindEta}(\tau)^{24}$$
+$$\operatorname{ModularLambda}(\tau)=16\times((\operatorname{DedekindEta}(\tau/2)^8\operatorname{DedekindEta}(2\tau)^{16})/\operatorname{DedekindEta}(\tau)^{24})$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109956,7 +111680,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\tau+2)=\mathrm{ModularLambda}(\tau)$$
+$$\operatorname{ModularLambda}(\tau+2)=\operatorname{ModularLambda}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109965,7 +111689,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambdaFundamentalDomain}=\mathrm{Filter}(\mathrm{HH}, \tau\mapsto\Re(\tau)\in\lparen-1, 1\rparen\land\min(\vert\tau-1/2\vert, \vert z+1/2\vert)\gt1/2\lor\Re(\tau)=-1\lor\vert\tau+1/2\vert=1/2)$$
+$$\mathrm{ModularLambdaFundamentalDomain}=\operatorname{Filter}(\mathrm{HH}, \tau\mapsto\Re(\tau)\in\lparen-1, 1\rparen\land\min(\left|\tau-1/2\right|, \left|z+1/2\right|)\gt1/2\lor\Re(\tau)=-1\lor\left|\tau+1/2\right|=1/2)$$
 
 **Symbols:** **HH** — Upper complex half-plane; **ModularLambdaFundamentalDomain** — Fundamental domain of the modular lambda function.
 Used by the Compute Engine for simplification.
@@ -109974,7 +111698,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Map}(\tau\mapsto\mathrm{ModularLambda}(\tau), \mathrm{Interior}(\mathrm{ModularLambdaFundamentalDomain}))=\C\setminus(\lparen-\infty, 0\rbrack\cup\lbrack1, \infty\rparen)$$
+$$\operatorname{Map}(\tau\mapsto\operatorname{ModularLambda}(\tau), \operatorname{Interior}(\mathrm{ModularLambdaFundamentalDomain}))=\mathbb{C}\setminus(\lparen-\infty, 0\rbrack\cup\lbrack1, \infty\rparen)$$
 
 **Symbols:** **ModularLambda** — Modular lambda function; **ModularLambdaFundamentalDomain** — Fundamental domain of the modular lambda function.
 Used by the Compute Engine for simplification.
@@ -109983,7 +111707,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\frac{\mathrm{ModularLambda}(\tau)}{\mathrm{ModularLambda}(\tau)-1}=-(\frac{\mathrm{JacobiTheta}(2, 0, \tau)^4}{\mathrm{JacobiTheta}(4, 0, \tau)^4})$$
+$$\frac{\operatorname{ModularLambda}(\tau)}{\operatorname{ModularLambda}(\tau)-1}=-\frac{\operatorname{JacobiTheta}(2, 0, \tau)^4}{\operatorname{JacobiTheta}(4, 0, \tau)^4}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -109992,7 +111716,7 @@ Used by the Compute Engine for expansion.
 
 ---
 
-$$\mathrm{Map}(\tau\mapsto\mathrm{ModularLambda}(\tau), \mathrm{HH})=\mathrm{Map}(\tau\mapsto\mathrm{ModularLambda}(\tau), \mathrm{ModularLambdaFundamentalDomain})=\C\setminus\lbrace0, 1\rbrace$$
+$$\operatorname{Map}(\tau\mapsto\operatorname{ModularLambda}(\tau), \mathrm{HH})=\operatorname{Map}(\tau\mapsto\operatorname{ModularLambda}(\tau), \mathrm{ModularLambdaFundamentalDomain})=\mathbb{C}\setminus\lbrace0, 1\rbrace$$
 
 **Symbols:** **HH** — Upper complex half-plane; **ModularLambda** — Modular lambda function; **ModularLambdaFundamentalDomain** — Fundamental domain of the modular lambda function.
 Used by the Compute Engine for simplification.
@@ -110000,7 +111724,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\imaginaryI)=\frac{1}{2}$$
+$$\operatorname{ModularLambda}(\imaginaryI)=\frac{1}{2}$$
 
 **Symbols:** **ModularLambda** — Modular lambda function.
 Used by the Compute Engine for simplification.
@@ -110008,7 +111732,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\exp(\frac{2\pi\imaginaryI}{3}))=-\exp(\frac{2\pi\imaginaryI}{3})$$
+$$\operatorname{ModularLambda}(\exponentialE^{\frac{2\pi\imaginaryI}{3}})=-\exponentialE^{\frac{2\pi\imaginaryI}{3}}$$
 
 **Symbols:** **ModularLambda** — Modular lambda function.
 Used by the Compute Engine for simplification.
@@ -110016,7 +111740,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\tau+1)=\frac{\mathrm{ModularLambda}(\tau)}{\mathrm{ModularLambda}(\tau)-1}$$
+$$\operatorname{ModularLambda}(\tau+1)=\frac{\operatorname{ModularLambda}(\tau)}{\operatorname{ModularLambda}(\tau)-1}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -110025,7 +111749,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\tau\mapsto\mathrm{ModularLambda}(\tau)^{\prime}(\tau)=\frac{1}{\pi}(2\imaginaryI((\mathrm{WeierstrassZeta}(1/2, \tau/2)+8\mathrm{WeierstrassZeta}(1/2, 2\tau))-6\mathrm{WeierstrassZeta}(1/2, \tau))\mathrm{ModularLambda}(\tau))$$
+$$(\tau\mapsto\operatorname{ModularLambda}(\tau))^{\prime}(\tau)=\frac{2\imaginaryI}{\pi}((\operatorname{WeierstrassZeta}(\frac{1}{2}, \frac{\tau}{2})+8\operatorname{WeierstrassZeta}(\frac{1}{2}, 2\tau))-6\operatorname{WeierstrassZeta}(\frac{1}{2}, \tau))\operatorname{ModularLambda}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function; **WeierstrassZeta** — Weierstrass zeta function.
@@ -110034,7 +111758,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Map}(\tau\mapsto\mathrm{ModularLambda}(\tau), \mathrm{Filter}(\mathrm{HH}, \tau\mapsto\vert\tau+1/2\vert=1/2))=\rbrack1, \infty\lbrack$$
+$$\operatorname{Map}(\tau\mapsto\operatorname{ModularLambda}(\tau), \operatorname{Filter}(\mathrm{HH}, \tau\mapsto\left|\tau+1/2\right|=1/2))=\rbrack1, \infty\lbrack$$
 
 **Symbols:** **HH** — Upper complex half-plane; **ModularLambda** — Modular lambda function.
 Used by the Compute Engine for simplification.
@@ -110043,7 +111767,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\frac{\tau}{1-\tau})=\frac{1}{\mathrm{ModularLambda}(\tau)}$$
+$$\operatorname{ModularLambda}(\frac{\tau}{1-\tau})=\frac{1}{\operatorname{ModularLambda}(\tau)}$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -110052,7 +111776,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(\frac{\tau}{2\tau+1})=\mathrm{ModularLambda}(\tau)$$
+$$\operatorname{ModularLambda}(\frac{\tau}{2\tau+1})=\operatorname{ModularLambda}(\tau)$$
 
 **Holds when** $\Im(\tau)\gt0$.
 **Symbols:** **ModularLambda** — Modular lambda function.
@@ -110061,7 +111785,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ModularLambda}(1+\imaginaryI)=-1$$
+$$\operatorname{ModularLambda}(1+\imaginaryI)=-1$$
 
 **Symbols:** **ModularLambda** — Modular lambda function.
 Used by the Compute Engine for simplification.
@@ -110077,15 +111801,15 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-number-theory/
 
 # Number theory
 
-Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **70 identities** for number theory.
+Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **72 identities** for number theory.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
 
-- [Greatest common divisor](#greatest-common-divisor) (56)
+- [Greatest common divisor](#greatest-common-divisor) (58)
 - [Prime numbers](#prime-numbers) (1)
 - [Totient function](#totient-function) (13)
 
@@ -110101,57 +111825,57 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a+nb, b)=\gcd(a, b)$$
 
-**Holds when** $a\in\Z\land b\in\Z\land n\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`07ac4a` · Fungrim entry ↗](https://fungrim.org/entry/07ac4a)
 
 ---
 
-$$\lcm(a, 0)=0$$
+$$\operatorname{lcm}(a, 0)=0$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`0a7aff` · Fungrim entry ↗](https://fungrim.org/entry/0a7aff)
 
 ---
 
-$$\mathrm{XGCD}(a, -a)=(\vert a\vert,0,-\mathrm{sgn}(a))$$
+$$\operatorname{XGCD}(a, -a)=(\left|a\right|,0,-\operatorname{sgn}(a))$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 **Symbols:** **XGCD** — Extended greatest common divisor.
 Used by the Compute Engine for simplification.
 [`0bb73e` · Fungrim entry ↗](https://fungrim.org/entry/0bb73e)
 
 ---
 
-$$\gcd(a, a)=\vert a\vert$$
+$$\gcd(a, a)=\left|a\right|$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`0f26cc` · Fungrim entry ↗](https://fungrim.org/entry/0f26cc)
 
 ---
 
-$$\mathrm{XGCD}(a, 1)=(1,0,1)$$
+$$\operatorname{XGCD}(a, 1)=(1,0,1)$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 **Symbols:** **XGCD** — Extended greatest common divisor.
 Used by the Compute Engine for expansion.
 [`13ed5e` · Fungrim entry ↗](https://fungrim.org/entry/13ed5e)
 
 ---
 
-$$\lcm(a, b)=\lcm(b, a)$$
+$$\operatorname{lcm}(a, b)=\operatorname{lcm}(b, a)$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for expansion.
 [`14b96c` · Fungrim entry ↗](https://fungrim.org/entry/14b96c)
 
 ---
 
-$$\lcm(a, 2)=\vert a\vert(1+\frac{1-(-1)^{a}}{2})$$
+$$\operatorname{lcm}(a, 2)=\left|a\right|(1+\frac{1-(-1)^{a}}{2})$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`157c33` · Fungrim entry ↗](https://fungrim.org/entry/157c33)
 
@@ -110164,42 +111888,42 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{XGCD}(-1, b)=(1,-\vert\mathrm{sgn}((b-1)(b+1))\vert,\mathrm{sgn}(b)(\mathrm{sgn}(b+1)-\mathrm{sgn}(b-1)))$$
+$$\operatorname{XGCD}(-1, b)=(1,-\left|\operatorname{sgn}((b-1)(b+1))\right|,\operatorname{sgn}(b)(\operatorname{sgn}(b+1)-\operatorname{sgn}(b-1)))$$
 
-**Holds when** $b\in\Z$.
+**Holds when** $b\in\mathbb{Z}$.
 **Symbols:** **XGCD** — Extended greatest common divisor.
 Used by the Compute Engine for simplification.
 [`1b47db` · Fungrim entry ↗](https://fungrim.org/entry/1b47db)
 
 ---
 
-$$\lcm(a+nb, b)=\frac{1}{\vert a\vert}(\vert a+nb\vert\lcm(a, b))$$
+$$\operatorname{lcm}(a+nb, b)=\frac{1}{\left|a\right|}\left|a+nb\right|\operatorname{lcm}(a, b)$$
 
-**Holds when** $a\in\Z\setminus\lbrace0\rbrace\land b\in\Z\land n\in\Z$.
+**Holds when** $a\in\mathbb{Z}\setminus\lbrace0\rbrace\land b\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`1bbdaf` · Fungrim entry ↗](https://fungrim.org/entry/1bbdaf)
 
 ---
 
-$$\lcm(a, \lcm(b, c))=\lcm(\lcm(a, b), c)$$
+$$\operatorname{lcm}(a, \operatorname{lcm}(b, c))=\operatorname{lcm}(\operatorname{lcm}(a, b), c)$$
 
-**Holds when** $a\in\Z\land b\in\Z\land c\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land c\in\mathbb{Z}$.
 Used by the Compute Engine for expansion.
 [`1cde02` · Fungrim entry ↗](https://fungrim.org/entry/1cde02)
 
 ---
 
-$$\gcd(a, \lcm(a, b))=\vert a\vert$$
+$$\gcd(a, \operatorname{lcm}(a, b))=\left|a\right|$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`1d1653` · Fungrim entry ↗](https://fungrim.org/entry/1d1653)
 
 ---
 
-$$\lcm(r, s)=\vert rs\vert$$
+$$\operatorname{lcm}(r, s)=\left|rs\right|$$
 
-**Holds when** $r\in\Z\land s\in\Z\land\gcd(r, s)=1$.
+**Holds when** $r\in\mathbb{Z}\land s\in\mathbb{Z}\land\gcd(r, s)=1$.
 Used by the Compute Engine for expansion.
 [`250a45` · Fungrim entry ↗](https://fungrim.org/entry/250a45)
 
@@ -110207,13 +111931,13 @@ Used by the Compute Engine for expansion.
 
 $$\gcd(a, b)=\gcd(b, a)$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for expansion.
 [`258fc7` · Fungrim entry ↗](https://fungrim.org/entry/258fc7)
 
 ---
 
-$$\lcm(1, 1)=1$$
+$$\operatorname{lcm}(1, 1)=1$$
 
 Used by the Compute Engine for simplification.
 [`34378a` · Fungrim entry ↗](https://fungrim.org/entry/34378a)
@@ -110222,7 +111946,7 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a, \gcd(b, c))=\gcd(\gcd(a, b), c)$$
 
-**Holds when** $a\in\Z\land b\in\Z\land c\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land c\in\mathbb{Z}$.
 Used by the Compute Engine for expansion.
 [`4366b2` · Fungrim entry ↗](https://fungrim.org/entry/4366b2)
 
@@ -110230,15 +111954,15 @@ Used by the Compute Engine for expansion.
 
 $$\gcd(p^{m}, q^{n})=1$$
 
-**Holds when** $p\in\mathbb{P}\land q\in\mathbb{P}\land p\ne q\land m\in\N\land n\in\N$.
+**Holds when** $p\in\mathbb{P}\land q\in\mathbb{P}\land p\ne q\land m\in\mathbb{N}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`499cfc` · Fungrim entry ↗](https://fungrim.org/entry/499cfc)
 
 ---
 
-$$\gcd(a, b)\lcm(a, b)=\vert ab\vert$$
+$$\gcd(a, b)\operatorname{lcm}(a, b)=\left|ab\right|$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`4d3127` · Fungrim entry ↗](https://fungrim.org/entry/4d3127)
 
@@ -110251,9 +111975,9 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\lcm(a+b, b)=\frac{1}{\vert a\vert}(\vert a+b\vert\lcm(a, b))$$
+$$\operatorname{lcm}(a+b, b)=\frac{1}{\left|a\right|}\left|a+b\right|\operatorname{lcm}(a, b)$$
 
-**Holds when** $a\in\Z\setminus\lbrace0\rbrace\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\setminus\lbrace0\rbrace\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`5781de` · Fungrim entry ↗](https://fungrim.org/entry/5781de)
 
@@ -110261,40 +111985,48 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a, 2)=1+\frac{1+(-1)^{a}}{2}$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`5fb5e2` · Fungrim entry ↗](https://fungrim.org/entry/5fb5e2)
 
 ---
 
-$$\gcd(\frac{a}{d}, \frac{b}{d})=\frac{\gcd(a, b)}{\vert d\vert}$$
+$$\gcd(\frac{a}{d}, \frac{b}{d})=\frac{\gcd(a, b)}{\left|d\right|}$$
 
-**Holds when** $a\in\Z\land b\in\Z\land d\in\Z\land(d\mid a)\land(d\mid b)$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land d\in\mathbb{Z}\land(d\mid a)\land(d\mid b)$.
 Used by the Compute Engine for simplification.
 [`646745` · Fungrim entry ↗](https://fungrim.org/entry/646745)
 
 ---
 
-$$\gcd(a, b)=\frac{\vert ab\vert}{\lcm(a, b)}$$
+$$\gcd(a, b)=\frac{\left|ab\right|}{\operatorname{lcm}(a, b)}$$
 
-**Holds when** $a\in\Z\land b\in\Z\land a\ne0\land b\ne0$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land a\ne0\land b\ne0$.
 Used by the Compute Engine for simplification.
 [`6572c5` · Fungrim entry ↗](https://fungrim.org/entry/6572c5)
 
 ---
 
-$$\mathrm{XGCD}(0, b)=(\vert b\vert,0,\mathrm{sgn}(b))$$
+$$\gcd(a, b)=\max(\operatorname{Filter}(\mathbb{N}^*, d\mapsto(d\mid a)\land(d\mid b)))$$
 
-**Holds when** $b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land(a\ne0\lor b\ne0)$.
+Used by the Compute Engine for simplification.
+[`6880d0` · Fungrim entry ↗](https://fungrim.org/entry/6880d0)
+
+---
+
+$$\operatorname{XGCD}(0, b)=(\left|b\right|,0,\operatorname{sgn}(b))$$
+
+**Holds when** $b\in\mathbb{Z}$.
 **Symbols:** **XGCD** — Extended greatest common divisor.
 Used by the Compute Engine for simplification.
 [`6fd925` · Fungrim entry ↗](https://fungrim.org/entry/6fd925)
 
 ---
 
-$$\lcm(a, \gcd(a, b))=\vert a\vert$$
+$$\operatorname{lcm}(a, \gcd(a, b))=\left|a\right|$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`7009cc` · Fungrim entry ↗](https://fungrim.org/entry/7009cc)
 
@@ -110302,31 +112034,31 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a, 1)=1$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`720766` · Fungrim entry ↗](https://fungrim.org/entry/720766)
 
 ---
 
-$$\lcm(a, a-2)=\frac{1}{2}(\vert a\times(a-2)\vert(1+\frac{1-(-1)^{a}}{2}))$$
+$$\operatorname{lcm}(a, a-2)=(\frac{1}{2}\left|a\times(a-2)\right|)(1+\frac{1-(-1)^{a}}{2})$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`7a1799` · Fungrim entry ↗](https://fungrim.org/entry/7a1799)
 
 ---
 
-$$\mathrm{Count}(\mathrm{Filter}(1..n, k\mapsto\gcd(n, k)=1))=\mathrm{Totient}(n)$$
+$$\operatorname{Count}(\operatorname{Filter}(1..n, k\mapsto\gcd(n, k)=1))=\operatorname{Totient}(n)$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`7b27cd` · Fungrim entry ↗](https://fungrim.org/entry/7b27cd)
 
 ---
 
-$$\lcm(a, b)=\min(\mathrm{Filter}(\N^*, m\mapsto(a\mid m)\land(b\mid m)))$$
+$$\operatorname{lcm}(a, b)=\min(\operatorname{Filter}(\mathbb{N}^*, m\mapsto(a\mid m)\land(b\mid m)))$$
 
-**Holds when** $a\in\Z\setminus\lbrace0\rbrace\land b\in\Z\setminus\lbrace0\rbrace$.
+**Holds when** $a\in\mathbb{Z}\setminus\lbrace0\rbrace\land b\in\mathbb{Z}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`805c7a` · Fungrim entry ↗](https://fungrim.org/entry/805c7a)
 
@@ -110334,7 +112066,7 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a, a-2)=1+\frac{1+(-1)^{a}}{2}$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`80f20f` · Fungrim entry ↗](https://fungrim.org/entry/80f20f)
 
@@ -110342,40 +112074,48 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(rs, c)=\gcd(r, c)\gcd(s, c)$$
 
-**Holds when** $r\in\Z\land s\in\Z\land c\in\Z\land\gcd(r, s)=1$.
+**Holds when** $r\in\mathbb{Z}\land s\in\mathbb{Z}\land c\in\mathbb{Z}\land\gcd(r, s)=1$.
 Used by the Compute Engine for simplification.
 [`8621f6` · Fungrim entry ↗](https://fungrim.org/entry/8621f6)
 
 ---
 
-$$\lcm(a, 1)=\vert a\vert$$
+$$\operatorname{lcm}(a, 1)=\left|a\right|$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`8d90e9` · Fungrim entry ↗](https://fungrim.org/entry/8d90e9)
 
 ---
 
-$$\gcd(a, \lcm(b, c))=\lcm(\gcd(a, b), \gcd(a, c))$$
+$$\gcd(a, \operatorname{lcm}(b, c))=\operatorname{lcm}(\gcd(a, b), \gcd(a, c))$$
 
-**Holds when** $a\in\Z\land b\in\Z\land c\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land c\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`8dc1c9` · Fungrim entry ↗](https://fungrim.org/entry/8dc1c9)
 
 ---
 
-$$\mathrm{XGCD}(a, a)=(\vert a\vert,0,\mathrm{sgn}(a))$$
+$$\operatorname{lcm}(a, b)=\frac{\left|ab\right|}{\gcd(a, b)}$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land(a\ne0\lor b\ne0)$.
+Used by the Compute Engine for simplification.
+[`927e6e` · Fungrim entry ↗](https://fungrim.org/entry/927e6e)
+
+---
+
+$$\operatorname{XGCD}(a, a)=(\left|a\right|,0,\operatorname{sgn}(a))$$
+
+**Holds when** $a\in\mathbb{Z}$.
 **Symbols:** **XGCD** — Extended greatest common divisor.
 Used by the Compute Engine for simplification.
 [`945be9` · Fungrim entry ↗](https://fungrim.org/entry/945be9)
 
 ---
 
-$$\lcm(na, nb)=\vert n\vert\lcm(a, b)$$
+$$\operatorname{lcm}(na, nb)=\left|n\right|\operatorname{lcm}(a, b)$$
 
-**Holds when** $a\in\Z\land b\in\Z\land n\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`9500d3` · Fungrim entry ↗](https://fungrim.org/entry/9500d3)
 
@@ -110383,13 +112123,13 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a\bmod b, b)=\gcd(a, b)$$
 
-**Holds when** $a\in\Z\land b\in\Z\land b\ne0$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land b\ne0$.
 Used by the Compute Engine for simplification.
 [`959a25` · Fungrim entry ↗](https://fungrim.org/entry/959a25)
 
 ---
 
-$$\lcm(0, 0)=0$$
+$$\operatorname{lcm}(0, 0)=0$$
 
 Used by the Compute Engine for simplification.
 [`af512f` · Fungrim entry ↗](https://fungrim.org/entry/af512f)
@@ -110398,49 +112138,49 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a-b, b)=\gcd(a, b)$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`b36dba` · Fungrim entry ↗](https://fungrim.org/entry/b36dba)
 
 ---
 
-$$\mathrm{XGCD}(a, -1)=(1,0,-1)$$
+$$\operatorname{XGCD}(a, -1)=(1,0,-1)$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 **Symbols:** **XGCD** — Extended greatest common divisor.
 Used by the Compute Engine for expansion.
 [`b66d1e` · Fungrim entry ↗](https://fungrim.org/entry/b66d1e)
 
 ---
 
-$$\mathrm{XGCD}(1, b)=(1,\vert\mathrm{sgn}((b-1)(b+1))\vert,\mathrm{sgn}(b)(\mathrm{sgn}(b+1)-\mathrm{sgn}(b-1)))$$
+$$\operatorname{XGCD}(1, b)=(1,\left|\operatorname{sgn}((b-1)(b+1))\right|,\operatorname{sgn}(b)(\operatorname{sgn}(b+1)-\operatorname{sgn}(b-1)))$$
 
-**Holds when** $b\in\Z$.
+**Holds when** $b\in\mathbb{Z}$.
 **Symbols:** **XGCD** — Extended greatest common divisor.
 Used by the Compute Engine for simplification.
 [`bf877e` · Fungrim entry ↗](https://fungrim.org/entry/bf877e)
 
 ---
 
-$$\gcd(a, 0)=\vert a\vert$$
+$$\gcd(a, 0)=\left|a\right|$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`c40be0` · Fungrim entry ↗](https://fungrim.org/entry/c40be0)
 
 ---
 
-$$\lcm(a, \gcd(b, c))=\gcd(\lcm(a, b), \lcm(a, c))$$
+$$\operatorname{lcm}(a, \gcd(b, c))=\gcd(\operatorname{lcm}(a, b), \operatorname{lcm}(a, c))$$
 
-**Holds when** $a\in\Z\land b\in\Z\land c\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land c\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`c4a892` · Fungrim entry ↗](https://fungrim.org/entry/c4a892)
 
 ---
 
-$$\lcm(a, a)=\vert a\vert$$
+$$\operatorname{lcm}(a, a)=\left|a\right|$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`c6631e` · Fungrim entry ↗](https://fungrim.org/entry/c6631e)
 
@@ -110448,55 +112188,55 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a, a-1)=1$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`c70178` · Fungrim entry ↗](https://fungrim.org/entry/c70178)
 
 ---
 
-$$\lcm(\frac{a}{d}, \frac{b}{d})=\frac{\lcm(a, b)}{\vert d\vert}$$
+$$\operatorname{lcm}(\frac{a}{d}, \frac{b}{d})=\frac{\operatorname{lcm}(a, b)}{\left|d\right|}$$
 
-**Holds when** $a\in\Z\land b\in\Z\land d\in\Z\land(d\mid a)\land(d\mid b)$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land d\in\mathbb{Z}\land(d\mid a)\land(d\mid b)$.
 Used by the Compute Engine for simplification.
 [`cb9f61` · Fungrim entry ↗](https://fungrim.org/entry/cb9f61)
 
 ---
 
-$$\gcd(na, nb)=\vert n\vert\gcd(a, b)$$
+$$\gcd(na, nb)=\left|n\right|\gcd(a, b)$$
 
-**Holds when** $a\in\Z\land b\in\Z\land n\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`d4852c` · Fungrim entry ↗](https://fungrim.org/entry/d4852c)
 
 ---
 
-$$\gcd(\mathrm{Fibonacci}(m), \mathrm{Fibonacci}(n))=\mathrm{Fibonacci}(\gcd(m, n))$$
+$$\gcd(\operatorname{Fibonacci}(m), \operatorname{Fibonacci}(n))=\operatorname{Fibonacci}(\gcd(m, n))$$
 
-**Holds when** $m\in\Z\land n\in\Z$.
+**Holds when** $m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`da45c0` · Fungrim entry ↗](https://fungrim.org/entry/da45c0)
 
 ---
 
-$$\lcm(a, b)=\lcm(-a, b)=\lcm(a, -b)=\lcm(-a, -b)$$
+$$\operatorname{lcm}(a, b)=\operatorname{lcm}(-a, b)=\operatorname{lcm}(a, -b)=\operatorname{lcm}(-a, -b)$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`dc0823` · Fungrim entry ↗](https://fungrim.org/entry/dc0823)
 
 ---
 
-$$\lcm(a, a-1)=a\times(a-1)$$
+$$\operatorname{lcm}(a, a-1)=a\times(a-1)$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`e19e40` · Fungrim entry ↗](https://fungrim.org/entry/e19e40)
 
 ---
 
-$$\mathrm{XGCD}(a, 0)=(\vert a\vert,\mathrm{sgn}(a),0)$$
+$$\operatorname{XGCD}(a, 0)=(\left|a\right|,\operatorname{sgn}(a),0)$$
 
-**Holds when** $a\in\Z$.
+**Holds when** $a\in\mathbb{Z}$.
 **Symbols:** **XGCD** — Extended greatest common divisor.
 Used by the Compute Engine for simplification.
 [`e352ca` · Fungrim entry ↗](https://fungrim.org/entry/e352ca)
@@ -110505,15 +112245,15 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a+b, b)=\gcd(a, b)$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`e65763` · Fungrim entry ↗](https://fungrim.org/entry/e65763)
 
 ---
 
-$$\lcm(a-b, b)=\frac{1}{\vert a\vert}(\vert a-b\vert\lcm(a, b))$$
+$$\operatorname{lcm}(a-b, b)=\frac{1}{\left|a\right|}\left|a-b\right|\operatorname{lcm}(a, b)$$
 
-**Holds when** $a\in\Z\setminus\lbrace0\rbrace\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\setminus\lbrace0\rbrace\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`e74d86` · Fungrim entry ↗](https://fungrim.org/entry/e74d86)
 
@@ -110521,15 +112261,15 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(a, b)=\gcd(-a, b)=\gcd(a, -b)=\gcd(-a, -b)$$
 
-**Holds when** $a\in\Z\land b\in\Z$.
+**Holds when** $a\in\mathbb{Z}\land b\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`f1817f` · Fungrim entry ↗](https://fungrim.org/entry/f1817f)
 
 ---
 
-$$\lcm(rs, c)=\frac{1}{\vert c\vert}(\lcm(r, c)\lcm(s, c))$$
+$$\operatorname{lcm}(rs, c)=\frac{1}{\left|c\right|}\operatorname{lcm}(r, c)\operatorname{lcm}(s, c)$$
 
-**Holds when** $r\in\Z\land s\in\Z\land c\in\Z\land\gcd(r, s)=1\land c\ne0$.
+**Holds when** $r\in\mathbb{Z}\land s\in\mathbb{Z}\land c\in\mathbb{Z}\land\gcd(r, s)=1\land c\ne0$.
 Used by the Compute Engine for simplification.
 [`fbe121` · Fungrim entry ↗](https://fungrim.org/entry/fbe121)
 
@@ -110537,7 +112277,7 @@ Used by the Compute Engine for simplification.
 
 $$\gcd(n^{a}-1, n^{b}-1)=n^{\gcd(a, b)}-1$$
 
-**Holds when** $a\in\N\land b\in\N\land n\in\N^*$.
+**Holds when** $a\in\mathbb{N}\land b\in\mathbb{N}\land n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`fdae67` · Fungrim entry ↗](https://fungrim.org/entry/fdae67)
 
@@ -110545,9 +112285,9 @@ Used by the Compute Engine for simplification.
 
 ## Prime numbers
 
-$$\mathrm{PrimePi}(x)=\mathrm{Count}(\mathrm{Filter}(\mathbb{P}, p\mapsto p\le x))$$
+$$\operatorname{PrimePi}(x)=\left|\operatorname{Filter}(\mathbb{P}, p\mapsto p\le x)\right|$$
 
-**Holds when** $x\in\R$.
+**Holds when** $x\in\mathbb{R}$.
 Used by the Compute Engine for simplification.
 [`04427b` · Fungrim entry ↗](https://fungrim.org/entry/04427b)
 
@@ -110555,47 +112295,47 @@ Used by the Compute Engine for simplification.
 
 ## Totient function
 
-$$\mathrm{Totient}(m^{n})=m^{n-1}\mathrm{Totient}(m)$$
+$$\operatorname{Totient}(m^{n})=m^{n-1}\operatorname{Totient}(m)$$
 
-**Holds when** $m\in\N\land n\in\N^*$.
+**Holds when** $m\in\mathbb{N}\land n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`05e9ae` · Fungrim entry ↗](https://fungrim.org/entry/05e9ae)
 
 ---
 
-$$\mathrm{Totient}(2^{n})=2^{n-1}$$
+$$\operatorname{Totient}(2^{n})=2^{n-1}$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`081abd` · Fungrim entry ↗](https://fungrim.org/entry/081abd)
 
 ---
 
-$$\mathrm{Totient}(n)=n-(\sum_{d\in \mathrm{Divisors}(n)}\mathrm{Totient}(d))$$
+$$\operatorname{Totient}(n)=n-(\sum_{d\in \operatorname{Divisors}(n), d\lt n}\operatorname{Totient}(d))$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`08ff0b` · Fungrim entry ↗](https://fungrim.org/entry/08ff0b)
 
 ---
 
-$$\mathrm{Totient}(-n)=\mathrm{Totient}(n)$$
+$$\operatorname{Totient}(-n)=\operatorname{Totient}(n)$$
 
-**Holds when** $n\in\Z$.
-Used by the Compute Engine for expansion.
+**Holds when** $n\in\mathbb{Z}$.
+Used by the Compute Engine for simplification.
 [`11a56b` · Fungrim entry ↗](https://fungrim.org/entry/11a56b)
 
 ---
 
-$$\mathrm{Totient}(p^{k})=p^{k-1}(p-1)$$
+$$\operatorname{Totient}(p^{k})=p^{k-1}(p-1)$$
 
-**Holds when** $p\in\mathbb{P}\land k\in\N^*$.
+**Holds when** $p\in\mathbb{P}\land k\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`1d731f` · Fungrim entry ↗](https://fungrim.org/entry/1d731f)
 
 ---
 
-$$\mathrm{SequenceLimitInferior}(n\mapsto\frac{\mathrm{Totient}(n+1)}{\mathrm{Totient}(n)}, \infty)=0$$
+$$\operatorname{SequenceLimitInferior}(n\mapsto\frac{\operatorname{Totient}(n+1)}{\operatorname{Totient}(n)}, \infty)=0$$
 
 **Symbols:** **SequenceLimitInferior** — Limit inferior of sequence.
 Used by the Compute Engine for simplification.
@@ -110603,15 +112343,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Totient}(mn)=\frac{\mathrm{Totient}(m)\mathrm{Totient}(n)\gcd(m, n)}{\mathrm{Totient}(\gcd(m, n))}$$
+$$\operatorname{Totient}(mn)=\frac{\operatorname{Totient}(m)\operatorname{Totient}(n)\gcd(m, n)}{\operatorname{Totient}(\gcd(m, n))}$$
 
-**Holds when** $m\in\N^*\land n\in\N^*$.
+**Holds when** $m\in\mathbb{N}^*\land n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`56d7fe` · Fungrim entry ↗](https://fungrim.org/entry/56d7fe)
 
 ---
 
-$$\mathrm{SequenceLimitInferior}(n\mapsto\frac{1}{n}(\mathrm{Totient}(n)\ln(\ln(n))), \infty)=\exp(-\operatorname{EulerGamma})$$
+$$\operatorname{SequenceLimitInferior}(n\mapsto\frac{1}{n}\operatorname{Totient}(n)\ln(\ln(n)), \infty)=\exponentialE^{-\operatorname{EulerGamma}}$$
 
 **Symbols:** **SequenceLimitInferior** — Limit inferior of sequence.
 Used by the Compute Engine for simplification.
@@ -110619,15 +112359,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Totient}(2n)=\begin{cases}2\mathrm{Totient}(n)&\mathrm{IsEven}(n)\\\mathrm{Totient}(n)&\mathrm{IsOdd}(n)\end{cases}$$
+$$\operatorname{Totient}(2n)=\begin{cases}2\operatorname{Totient}(n)&\operatorname{IsEven}(n)\\\operatorname{Totient}(n)&\operatorname{IsOdd}(n)\end{cases}$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`c0e088` · Fungrim entry ↗](https://fungrim.org/entry/c0e088)
 
 ---
 
-$$\mathrm{Totient}(p)=p-1$$
+$$\operatorname{Totient}(p)=p-1$$
 
 **Holds when** $p\in\mathbb{P}$.
 Used by the Compute Engine for simplification.
@@ -110635,7 +112375,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{SequenceLimitSuperior}(n\mapsto\frac{\mathrm{Totient}(n)}{n}, \infty)=1$$
+$$\operatorname{SequenceLimitSuperior}(n\mapsto\frac{\operatorname{Totient}(n)}{n}, \infty)=1$$
 
 **Symbols:** **SequenceLimitSuperior** — Limit superior of sequence.
 Used by the Compute Engine for simplification.
@@ -110643,15 +112383,15 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Totient}(\lcm(m, n))\mathrm{Totient}(\gcd(m, n))=\mathrm{Totient}(m)\mathrm{Totient}(n)$$
+$$\operatorname{Totient}(\operatorname{lcm}(m, n))\operatorname{Totient}(\gcd(m, n))=\operatorname{Totient}(m)\operatorname{Totient}(n)$$
 
-**Holds when** $m\in\N\land n\in\N$.
+**Holds when** $m\in\mathbb{N}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`d1ea57` · Fungrim entry ↗](https://fungrim.org/entry/d1ea57)
 
 ---
 
-$$\mathrm{SequenceLimitSuperior}(n\mapsto\frac{\mathrm{Totient}(n+1)}{\mathrm{Totient}(n)}, \infty)=\infty$$
+$$\operatorname{SequenceLimitSuperior}(n\mapsto\frac{\operatorname{Totient}(n+1)}{\operatorname{Totient}(n)}, \infty)=\infty$$
 
 **Symbols:** **SequenceLimitSuperior** — Limit superior of sequence.
 Used by the Compute Engine for simplification.
@@ -110667,185 +112407,212 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-orthogonal-polynomial
 
 # Orthogonal polynomials
 
-Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **74 identities** for orthogonal polynomials.
+Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **78 identities** for orthogonal polynomials.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
 
-- [Chebyshev polynomials](#chebyshev-polynomials) (51)
+- [Chebyshev polynomials](#chebyshev-polynomials) (55)
 - [Gaussian quadrature](#gaussian-quadrature) (1)
 - [Legendre polynomials](#legendre-polynomials) (22)
 
 ## Chebyshev polynomials
 
-$$x\mapsto\mathrm{ChebyshevT}(n, x)^{\doubleprime}(x)=\frac{n\times(n\mathrm{ChebyshevT}(n, x)-x\mathrm{ChebyshevU}(n-1, x))}{x^2-1}$$
+$$(x\mapsto\operatorname{ChebyshevT}(n, x))^{\doubleprime}(x)=\frac{n\times(n\operatorname{ChebyshevT}(n, x)-x\operatorname{ChebyshevU}(n-1, x))}{x^2-1}$$
 
-**Holds when** $n\in\Z\land x\in\C\setminus\lbrace-1, 1\rbrace$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}\setminus\lbrace-1, 1\rbrace$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`05fe07` · Fungrim entry ↗](https://fungrim.org/entry/05fe07)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=\frac{1}{2}(\mathrm{ChebyshevU}(n, x)-\mathrm{ChebyshevU}(n-2, x))$$
+$$\operatorname{ChebyshevT}(n, x)=\frac{1}{2}(\operatorname{ChebyshevU}(n, x)-\operatorname{ChebyshevU}(n-2, x))$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`0649c9` · Fungrim entry ↗](https://fungrim.org/entry/0649c9)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=\frac{1}{2}({(x+\sqrt{x^2-1})}^{n}+{(x-{(x^2-1)}^{1/2})}^{n})$$
+$$\operatorname{ChebyshevT}(n, x)=\frac{1}{2}((x+\sqrt{x^2-1})^{n}+(x-\sqrt{x^2-1})^{n})$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`0cbe75` · Fungrim entry ↗](https://fungrim.org/entry/0cbe75)
 
 ---
 
-$$x\mapsto\mathrm{ChebyshevT}(n, x)^{\prime}(x)=n\mathrm{ChebyshevU}(n-1, x)$$
+$$(1-x^2)(x\mapsto c_1\operatorname{ChebyshevT}(n, x)+c_2\operatorname{ChebyshevU}(n-1, x)\sqrt{1-x^2})^{\doubleprime}(x)-x\times(x\mapsto c_1\operatorname{ChebyshevT}(n, x)+c_2\operatorname{ChebyshevU}(n-1, x)\sqrt{1-x^2})^{\prime}(x)+n^2(c_1\operatorname{ChebyshevT}(n, x)+c_2\operatorname{ChebyshevU}(n-1, x)\sqrt{1-x^2})=0$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}\land c_1\in\mathbb{C}\land c_2\in\mathbb{C}\land(c_2=0\lor x\notin\lparen-\infty, 1\rbrack\cup\lbrack1, \infty\rparen)$.
+**Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
+Used by the Compute Engine for simplification.
+[`0ed026` · Fungrim entry ↗](https://fungrim.org/entry/0ed026)
+
+---
+
+$$(x\mapsto\operatorname{ChebyshevT}(n, x))^{(r)}(x)=\frac{\operatorname{RisingFactorial}(n, r)\operatorname{RisingFactorial}(n-r+1, r)}{(2r-1)!!}\operatorname{Hypergeometric2F1}(r+n, r-n, \frac{1}{2}+r, \frac{1-x}{2})$$
+
+**Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}\land x\in\mathbb{C}\land(r\le n\lor x\ne-1)$.
+**Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **RisingFactorial** — Rising factorial.
+Used by the Compute Engine for simplification.
+[`12ce84` · Fungrim entry ↗](https://fungrim.org/entry/12ce84)
+
+---
+
+$$(x\mapsto\operatorname{ChebyshevT}(n, x))^{\prime}(x)=n\operatorname{ChebyshevU}(n-1, x)$$
+
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`1a0d11` · Fungrim entry ↗](https://fungrim.org/entry/1a0d11)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, -1)=(-1)^{n}$$
+$$\operatorname{ChebyshevT}(n, -1)=(-1)^{n}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`2760e7` · Fungrim entry ↗](https://fungrim.org/entry/2760e7)
 
 ---
 
-$$\mathrm{ChebyshevU}(2n, 0)=(-1)^{n}$$
+$$\operatorname{ChebyshevU}(2n, 0)=(-1)^{n}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`2a5337` · Fungrim entry ↗](https://fungrim.org/entry/2a5337)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=\cosh(n\mathrm{arcosh}(x))$$
+$$\operatorname{ChebyshevT}(n, x)=\cosh(n\mathrm{arcosh}(x))$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`2fc479` · Fungrim entry ↗](https://fungrim.org/entry/2fc479)
 
 ---
 
-$$\mathrm{ChebyshevU}(n, x)=2x\mathrm{ChebyshevU}(n+1, x)-\mathrm{ChebyshevU}(n+2, x)$$
+$$\operatorname{ChebyshevU}(n, x)=2x\operatorname{ChebyshevU}(n+1, x)-\operatorname{ChebyshevU}(n+2, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`303204` · Fungrim entry ↗](https://fungrim.org/entry/303204)
 
 ---
 
-$$x\mapsto\mathrm{ChebyshevU}(n, x)^{\prime}(x)=\frac{(n+1)\mathrm{ChebyshevT}(n+1, x)-x\mathrm{ChebyshevU}(n, x)}{x^2-1}$$
+$$(1-x^2)(x\mapsto c_1\operatorname{ChebyshevU}(n, x)+c_2\times(\operatorname{ChebyshevT}(n+1, x)/(1-x^2)^{1/2}))^{\doubleprime}(x)-3x\times(x\mapsto c_1\operatorname{ChebyshevU}(n, x)+c_2\times(\operatorname{ChebyshevT}(n+1, x)/(1-x^2)^{1/2}))^{\prime}(x)+n\times(n+2)(c_1\operatorname{ChebyshevU}(n, x)+c_2\frac{\operatorname{ChebyshevT}(n+1, x)}{\sqrt{1-x^2}})=0$$
 
-**Holds when** $n\in\Z\land x\in\C\setminus\lbrace-1, 1\rbrace$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}\land c_1\in\mathbb{C}\land c_2\in\mathbb{C}\land(c_2=0\lor x\notin\lparen-\infty, 1\rbrack\cup\lbrack1, \infty\rparen)\land x\notin\lbrace-1, 1\rbrace$.
+**Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
+Used by the Compute Engine for simplification.
+[`30b67b` · Fungrim entry ↗](https://fungrim.org/entry/30b67b)
+
+---
+
+$$(x\mapsto\operatorname{ChebyshevU}(n, x))^{\prime}(x)=\frac{(n+1)\operatorname{ChebyshevT}(n+1, x)-x\operatorname{ChebyshevU}(n, x)}{x^2-1}$$
+
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}\setminus\lbrace-1, 1\rbrace$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`35e13b` · Fungrim entry ↗](https://fungrim.org/entry/35e13b)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=\mathrm{Hypergeometric2F1}(-n, n, \frac{1}{2}, \frac{1-x}{2})$$
+$$\operatorname{ChebyshevT}(n, x)=\operatorname{Hypergeometric2F1}(-n, n, \frac{1}{2}, \frac{1-x}{2})$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`382679` · Fungrim entry ↗](https://fungrim.org/entry/382679)
 
 ---
 
-$$\mathrm{ChebyshevT}(2n+1, 0)=0$$
+$$\operatorname{ChebyshevT}(2n+1, 0)=0$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`42102c` · Fungrim entry ↗](https://fungrim.org/entry/42102c)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)^2+(x^2-1)\mathrm{ChebyshevU}(n-1, x)^2=1$$
+$$\operatorname{ChebyshevT}(n, x)^2-(x^2-1)\operatorname{ChebyshevU}(n-1, x)^2=1$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`42eb01` · Fungrim entry ↗](https://fungrim.org/entry/42eb01)
 
 ---
 
-$$\mathrm{ChebyshevU}(0, x)=1$$
+$$\operatorname{ChebyshevU}(0, x)=1$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`48765b` · Fungrim entry ↗](https://fungrim.org/entry/48765b)
 
 ---
 
-$$\mathrm{ChebyshevT}(2n, x)=2\mathrm{ChebyshevT}(n, x)^2-1$$
+$$\operatorname{ChebyshevT}(2n, x)=2\operatorname{ChebyshevT}(n, x)^2-1$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`4b83c6` · Fungrim entry ↗](https://fungrim.org/entry/4b83c6)
 
 ---
 
-$$\mathrm{ChebyshevU}(n, \cos(x))\sin(x)=\sin(nx)$$
+$$\operatorname{ChebyshevU}(n-1, \cos(x))\sin(x)=\sin(nx)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`4c7aeb` · Fungrim entry ↗](https://fungrim.org/entry/4c7aeb)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, \frac{x+\frac{1}{x}}{2})=\frac{1}{2}(x^{n}+x^{-n})$$
+$$\operatorname{ChebyshevT}(n, \frac{x+\frac{1}{x}}{2})=\frac{1}{2}(x^{n}+x^{-n})$$
 
-**Holds when** $n\in\Z\land x\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}\setminus\lbrace0\rbrace$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for expansion.
 [`5bd0ec` · Fungrim entry ↗](https://fungrim.org/entry/5bd0ec)
 
 ---
 
-$$\mathrm{ChebyshevU}(2n, x)=\mathrm{ChebyshevT}(n, 2x^2-1)+\mathrm{ChebyshevU}(n-1, 2x^2-1)$$
+$$\operatorname{ChebyshevU}(2n, x)=\operatorname{ChebyshevU}(n, 2x^2-1)+\operatorname{ChebyshevU}(n-1, 2x^2-1)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
-**Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
+**Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`5f09f4` · Fungrim entry ↗](https://fungrim.org/entry/5f09f4)
 
 ---
 
-$$\mathrm{ChebyshevU}(n-1, x)\sqrt{x^2-1}=\frac{1}{2}({(x+{(x^2-1)}^{1/2})}^{n}-{(x-{(x^2-1)}^{1/2})}^{n})$$
+$$\operatorname{ChebyshevU}(n-1, x)\sqrt{x^2-1}=\frac{1}{2}((x+\sqrt{x^2-1})^{n}-(x-\sqrt{x^2-1})^{n})$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`61375f` · Fungrim entry ↗](https://fungrim.org/entry/61375f)
 
 ---
 
-$$x\mapsto\mathrm{ChebyshevT}(n, x)^{\prime}(x)=\frac{\sqrt{\pi}\mathrm{Hypergeometric3F2Regularized}(1, -n, n, \frac{1}{2}, 1-r, \frac{1-x}{2})}{(x-1)^{r}}$$
+$$(x\mapsto\operatorname{ChebyshevT}(n, x))^{(r)}(x)=\frac{\sqrt{\pi}}{(x-1)^{r}}\operatorname{Hypergeometric3F2Regularized}(1, -n, n, \frac{1}{2}, 1-r, \frac{1-x}{2})$$
 
-**Holds when** $n\in\Z\land r\in\N\land x\in\C\setminus\lbrace-1, 1\rbrace$.
+**Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}\land x\in\mathbb{C}\setminus\lbrace-1, 1\rbrace$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for expansion.
 **Reference:** [functions.wolfram.com](http://functions.wolfram.com/Polynomials/ChebyshevT/20/02/01/0002/)
@@ -110853,234 +112620,243 @@ Used by the Compute Engine for expansion.
 
 ---
 
-$$\mathrm{ChebyshevT}(n, -x)=(-1)^{n}\mathrm{ChebyshevT}(n, x)$$
+$$\operatorname{ChebyshevT}(n, -x)=(-1)^{n}\operatorname{ChebyshevT}(n, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`6a24ab` · Fungrim entry ↗](https://fungrim.org/entry/6a24ab)
 
 ---
 
-$$\mathrm{ChebyshevU}(1, x)=2x$$
+$$\operatorname{ChebyshevU}(1, x)=2x$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`75eacb` · Fungrim entry ↗](https://fungrim.org/entry/75eacb)
 
 ---
 
-$$\mathrm{ChebyshevU}(-n, x)=-\mathrm{ChebyshevU}(n-2, x)$$
+$$\operatorname{ChebyshevU}(-n, x)=-\operatorname{ChebyshevU}(n-2, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`78f5bb` · Fungrim entry ↗](https://fungrim.org/entry/78f5bb)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=x\mathrm{ChebyshevT}(n-1, x)-(1-x^2)\mathrm{ChebyshevU}(n-2, x)$$
+$$\operatorname{ChebyshevT}(n, x)=x\operatorname{ChebyshevT}(n-1, x)-(1-x^2)\operatorname{ChebyshevU}(n-2, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`7b2c26` · Fungrim entry ↗](https://fungrim.org/entry/7b2c26)
 
 ---
 
-$$\mathrm{ChebyshevU}(2n+1, 0)=0$$
+$$\operatorname{ChebyshevU}(2n+1, 0)=0$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`7d111e` · Fungrim entry ↗](https://fungrim.org/entry/7d111e)
 
 ---
 
-$$\mathrm{ChebyshevT}(m, \mathrm{ChebyshevT}(n, x))=\mathrm{ChebyshevT}(mn, x)$$
+$$\operatorname{ChebyshevT}(m, \operatorname{ChebyshevT}(n, x))=\operatorname{ChebyshevT}(mn, x)$$
 
-**Holds when** $m\in\Z\land n\in\Z\land x\in\C$.
+**Holds when** $m\in\mathbb{Z}\land n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`7e882c` · Fungrim entry ↗](https://fungrim.org/entry/7e882c)
 
 ---
 
-$$\mathrm{ChebyshevT}(2n, x)=\mathrm{ChebyshevT}(n, 2x^2-1)$$
+$$\operatorname{ChebyshevT}(2n, x)=\operatorname{ChebyshevT}(n, 2x^2-1)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`82288c` · Fungrim entry ↗](https://fungrim.org/entry/82288c)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=\mathrm{ChebyshevU}(n, x)-x\mathrm{ChebyshevU}(n-1, x)$$
+$$\operatorname{ChebyshevT}(n, x)=\operatorname{ChebyshevU}(n, x)-x\operatorname{ChebyshevU}(n-1, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`844561` · Fungrim entry ↗](https://fungrim.org/entry/844561)
 
 ---
 
-$$\mathrm{ChebyshevU}(n, -x)=(-1)^{n}\mathrm{ChebyshevU}(n, x)$$
+$$\operatorname{ChebyshevU}(n, -x)=(-1)^{n}\operatorname{ChebyshevU}(n, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`88aeb6` · Fungrim entry ↗](https://fungrim.org/entry/88aeb6)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=2x\mathrm{ChebyshevT}(n+1, x)-\mathrm{ChebyshevT}(n+2, x)$$
+$$\operatorname{ChebyshevT}(n, x)=2x\operatorname{ChebyshevT}(n+1, x)-\operatorname{ChebyshevT}(n+2, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`8a785a` · Fungrim entry ↗](https://fungrim.org/entry/8a785a)
 
 ---
 
-$$\mathrm{ChebyshevU}(-1, x)=0$$
+$$\operatorname{ChebyshevU}(-1, x)=0$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`9001e6` · Fungrim entry ↗](https://fungrim.org/entry/9001e6)
 
 ---
 
-$$\mathrm{ChebyshevT}(-n, x)=\mathrm{ChebyshevT}(n, x)$$
+$$\operatorname{ChebyshevT}(-n, x)=\operatorname{ChebyshevT}(n, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`9093a3` · Fungrim entry ↗](https://fungrim.org/entry/9093a3)
 
 ---
 
-$$\mathrm{ChebyshevT}(2n+1, \sin(x))=(-1)^{n}\sin((2n+1)x)$$
+$$\operatorname{ChebyshevT}(2n+1, \sin(x))=(-1)^{n}\sin((2n+1)x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`9789ee` · Fungrim entry ↗](https://fungrim.org/entry/9789ee)
 
 ---
 
-$$\mathrm{ChebyshevT}(2n, 0)=(-1)^{n}$$
+$$(x\mapsto\operatorname{ChebyshevU}(n, x))^{(r)}(x)=\frac{\operatorname{RisingFactorial}(n+1, r+1)\operatorname{RisingFactorial}(n-r+1, r)}{(2r+1)!!}\operatorname{Hypergeometric2F1}(r+n+2, r-n, \frac{3}{2}+r, \frac{1-x}{2})$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}\land x\in\mathbb{C}\land(r\le n\lor x\ne-1)$.
+**Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind; **RisingFactorial** — Rising factorial.
+Used by the Compute Engine for simplification.
+[`9d66de` · Fungrim entry ↗](https://fungrim.org/entry/9d66de)
+
+---
+
+$$\operatorname{ChebyshevT}(2n, 0)=(-1)^{n}$$
+
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`a46d91` · Fungrim entry ↗](https://fungrim.org/entry/a46d91)
 
 ---
 
-$$x\mapsto\mathrm{ChebyshevT}(n, x)^{\prime}(1)=\frac{\mathrm{RisingFactorial}(n, r)\mathrm{RisingFactorial}(n-r+1, r)}{(2r-1)!!}$$
+$$(x\mapsto\operatorname{ChebyshevT}(n, x))^{(r)}(1)=\frac{\operatorname{RisingFactorial}(n, r)\operatorname{RisingFactorial}(n-r+1, r)}{(2r-1)!!}$$
 
-**Holds when** $n\in\Z\land r\in\N$.
+**Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`a68f0e` · Fungrim entry ↗](https://fungrim.org/entry/a68f0e)
 
 ---
 
-$$x\mapsto\mathrm{ChebyshevU}(n, x)^{\prime}(1)=\frac{\mathrm{RisingFactorial}(n+1, r+1)\mathrm{RisingFactorial}(n-r+1, r)}{(2r+1)!!}$$
+$$(x\mapsto\operatorname{ChebyshevU}(n, x))^{(r)}(1)=\frac{\operatorname{RisingFactorial}(n+1, r+1)\operatorname{RisingFactorial}(n-r+1, r)}{(2r+1)!!}$$
 
-**Holds when** $n\in\Z\land r\in\N$.
+**Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind; **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`b6b014` · Fungrim entry ↗](https://fungrim.org/entry/b6b014)
 
 ---
 
-$$\mathrm{ChebyshevU}(n-1, x)\sqrt{1-x^2}=\sin(n\arccos(x))$$
+$$\operatorname{ChebyshevU}(n-1, x)\sqrt{1-x^2}=\sin(n\arccos(x))$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`b8fdcd` · Fungrim entry ↗](https://fungrim.org/entry/b8fdcd)
 
 ---
 
-$$\mathrm{ChebyshevT}(1, x)=x$$
+$$\operatorname{ChebyshevT}(1, x)=x$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`be5652` · Fungrim entry ↗](https://fungrim.org/entry/be5652)
 
 ---
 
-$$\mathrm{ChebyshevU}(n, -1)=(-1)^{n}(n+1)$$
+$$\operatorname{ChebyshevU}(n, -1)=(-1)^{n}(n+1)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for expansion.
 [`be9a45` · Fungrim entry ↗](https://fungrim.org/entry/be9a45)
 
 ---
 
-$$\mathrm{ChebyshevT}(0, x)=1$$
+$$\operatorname{ChebyshevT}(0, x)=1$$
 
-**Holds when** $x\in\C$.
+**Holds when** $x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`c76e72` · Fungrim entry ↗](https://fungrim.org/entry/c76e72)
 
 ---
 
-$$\mathrm{ChebyshevU}(n, x)=x\mathrm{ChebyshevU}(n-1, x)+\mathrm{ChebyshevT}(n, x)$$
+$$\operatorname{ChebyshevU}(n, x)=x\operatorname{ChebyshevU}(n-1, x)+\operatorname{ChebyshevT}(n, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`ce5e03` · Fungrim entry ↗](https://fungrim.org/entry/ce5e03)
 
 ---
 
-$$\mathrm{ChebyshevU}(n, x)=(n+1)\mathrm{Hypergeometric2F1}(-n, n+2, \frac{3}{2}, \frac{1-x}{2})$$
+$$\operatorname{ChebyshevU}(n, x)=(n+1)\operatorname{Hypergeometric2F1}(-n, n+2, \frac{3}{2}, \frac{1-x}{2})$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`ce9a39` · Fungrim entry ↗](https://fungrim.org/entry/ce9a39)
 
 ---
 
-$$\mathrm{ChebyshevU}(n, x)=2x\mathrm{ChebyshevU}(n-1, x)-\mathrm{ChebyshevU}(n-2, x)$$
+$$\operatorname{ChebyshevU}(n, x)=2x\operatorname{ChebyshevU}(n-1, x)-\operatorname{ChebyshevU}(n-2, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`d1ef91` · Fungrim entry ↗](https://fungrim.org/entry/d1ef91)
 
 ---
 
-$$\mathrm{ChebyshevT}(2n+1, x)=2\mathrm{ChebyshevT}(n+1, x)\mathrm{ChebyshevT}(n, x)-x$$
+$$\operatorname{ChebyshevT}(2n+1, x)=2\operatorname{ChebyshevT}(n+1, x)\operatorname{ChebyshevT}(n, x)-x$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`de0968` · Fungrim entry ↗](https://fungrim.org/entry/de0968)
 
 ---
 
-$$\mathrm{ChebyshevU}(n, 1)=n+1$$
+$$\operatorname{ChebyshevU}(n, 1)=n+1$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`e03fa4` · Fungrim entry ↗](https://fungrim.org/entry/e03fa4)
 
 ---
 
-$$x\mapsto\mathrm{ChebyshevU}(n, x)^{\prime}(x)=\frac{\sqrt{\pi}(n+1)\mathrm{Hypergeometric3F2Regularized}(1, -n, n+2, \frac{3}{2}, 1-r, \frac{1-x}{2})}{2(x-1)^{r}}$$
+$$(x\mapsto\operatorname{ChebyshevU}(n, x))^{(r)}(x)=\frac{\sqrt{\pi}(n+1)}{2(x-1)^{r}}\operatorname{Hypergeometric3F2Regularized}(1, -n, n+2, \frac{3}{2}, 1-r, \frac{1-x}{2})$$
 
-**Holds when** $n\in\Z\land r\in\N\land x\in\C\setminus\lbrace-1, 1\rbrace$.
+**Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}\land x\in\mathbb{C}\setminus\lbrace-1, 1\rbrace$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 **Reference:** [functions.wolfram.com](http://functions.wolfram.com/Polynomials/ChebyshevU/20/02/01/0002/)
@@ -111088,54 +112864,54 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{ChebyshevT}(m, x)\mathrm{ChebyshevT}(n, x)=\frac{1}{2}(\mathrm{ChebyshevT}(m+n, x)+\mathrm{ChebyshevT}(\vert m-n\vert, x))$$
+$$\operatorname{ChebyshevT}(m, x)\operatorname{ChebyshevT}(n, x)=\frac{1}{2}(\operatorname{ChebyshevT}(m+n, x)+\operatorname{ChebyshevT}(\left|m-n\right|, x))$$
 
-**Holds when** $m\in\Z\land n\in\Z\land x\in\C$.
+**Holds when** $m\in\mathbb{Z}\land n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`ed5222` · Fungrim entry ↗](https://fungrim.org/entry/ed5222)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, \cos(x))=\cos(nx)$$
+$$\operatorname{ChebyshevT}(n, \cos(x))=\cos(nx)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`f4b3fa` · Fungrim entry ↗](https://fungrim.org/entry/f4b3fa)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=2x\mathrm{ChebyshevT}(n-1, x)-\mathrm{ChebyshevT}(n-2, x)$$
+$$\operatorname{ChebyshevT}(n, x)=2x\operatorname{ChebyshevT}(n-1, x)-\operatorname{ChebyshevT}(n-2, x)$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`faeed9` · Fungrim entry ↗](https://fungrim.org/entry/faeed9)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, 1)=1$$
+$$\operatorname{ChebyshevT}(n, 1)=1$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`fc5d42` · Fungrim entry ↗](https://fungrim.org/entry/fc5d42)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)=\cos(n\arccos(x))$$
+$$\operatorname{ChebyshevT}(n, x)=\cos(n\arccos(x))$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`fda800` · Fungrim entry ↗](https://fungrim.org/entry/fda800)
 
 ---
 
-$$\mathrm{ChebyshevT}(n, x)+\mathrm{ChebyshevU}(n-1, x)\sqrt{x^2-1}={(x+\sqrt{x^2-1})}^{n}$$
+$$\operatorname{ChebyshevT}(n, x)+\operatorname{ChebyshevU}(n-1, x)\sqrt{x^2-1}=(x+\sqrt{x^2-1})^{n}$$
 
-**Holds when** $n\in\Z\land x\in\C$.
+**Holds when** $n\in\mathbb{Z}\land x\in\mathbb{C}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`fdf80d` · Fungrim entry ↗](https://fungrim.org/entry/fdf80d)
@@ -111144,9 +112920,9 @@ Used by the Compute Engine for simplification.
 
 ## Gaussian quadrature
 
-$$\mathrm{GaussLegendreWeight}(n, k)=(2)((1-\mathrm{LegendrePolynomialZero}(n, k)^2)t\mapsto\mathrm{LegendrePolynomial}(n, t)^{\prime}(\mathrm{LegendrePolynomialZero}(n, k))^2)^{-1}$$
+$$\operatorname{GaussLegendreWeight}(n, k)=\frac{2}{(1-\operatorname{LegendrePolynomialZero}(n, k)^2)(t\mapsto\operatorname{LegendrePolynomial}(n, t))^{\prime}(\operatorname{LegendrePolynomialZero}(n, k))^2}$$
 
-**Holds when** $n\in\N^*\land k\in1..n$.
+**Holds when** $n\in\mathbb{N}^*\land k\in1..n$.
 Used by the Compute Engine for simplification.
 [`ea4754` · Fungrim entry ↗](https://fungrim.org/entry/ea4754)
 
@@ -111154,178 +112930,178 @@ Used by the Compute Engine for simplification.
 
 ## Legendre polynomials
 
-$$\mathrm{LegendrePolynomial}(n, -z)=(-1)^{n}\mathrm{LegendrePolynomial}(n, z)$$
+$$\operatorname{LegendrePolynomial}(n, -z)=(-1)^{n}\operatorname{LegendrePolynomial}(n, z)$$
 
-**Holds when** $n\in\N\land z\in\C$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`0010f3` · Fungrim entry ↗](https://fungrim.org/entry/0010f3)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(5, z)=\frac{1}{8}(63z^5-70z^3+15z)$$
+$$\operatorname{LegendrePolynomial}(5, z)=\frac{1}{8}(63z^5-70z^3+15z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`13f971` · Fungrim entry ↗](https://fungrim.org/entry/13f971)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(1, z)=z$$
+$$\operatorname{LegendrePolynomial}(1, z)=z$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`217521` · Fungrim entry ↗](https://fungrim.org/entry/217521)
 
 ---
 
-$$(1-z^2)z\mapsto\mathrm{LegendrePolynomial}(n, z)^{\doubleprime}(z)-2zz\mapsto\mathrm{LegendrePolynomial}(n, z)^{\prime}(z)+n\times(n+1)\mathrm{LegendrePolynomial}(n, z)=0$$
+$$(1-z^2)(z\mapsto\operatorname{LegendrePolynomial}(n, z))^{\doubleprime}(z)-2z\times(z\mapsto\operatorname{LegendrePolynomial}(n, z))^{\prime}(z)+n\times(n+1)\operatorname{LegendrePolynomial}(n, z)=0$$
 
-**Holds when** $n\in\N\land z\in\C$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`27688e` · Fungrim entry ↗](https://fungrim.org/entry/27688e)
 
 ---
 
-$$(n+1)\mathrm{LegendrePolynomial}(n+1, z)-(2n+1)z\mathrm{LegendrePolynomial}(n, z)+n\mathrm{LegendrePolynomial}(n-1, z)=0$$
+$$(n+1)\operatorname{LegendrePolynomial}(n+1, z)-(2n+1)z\operatorname{LegendrePolynomial}(n, z)+n\operatorname{LegendrePolynomial}(n-1, z)=0$$
 
-**Holds when** $n\in\N^*\land z\in\C$.
+**Holds when** $n\in\mathbb{N}^*\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`367ac2` · Fungrim entry ↗](https://fungrim.org/entry/367ac2)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(n, z)=\frac{z-1}{2}^{n}\mathrm{Hypergeometric2F1}(-n, -n, 1, \frac{z+1}{z-1})$$
+$$\operatorname{LegendrePolynomial}(n, z)=(\frac{z-1}{2})^{n}\operatorname{Hypergeometric2F1}(-n, -n, 1, \frac{z+1}{z-1})$$
 
-**Holds when** $n\in\N\land z\in\C\setminus\lbrace1\rbrace$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}\setminus\lbrace1\rbrace$.
 Used by the Compute Engine for simplification.
 [`3c87b9` · Fungrim entry ↗](https://fungrim.org/entry/3c87b9)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(n, -1)=(-1)^{n}$$
+$$\operatorname{LegendrePolynomial}(n, -1)=(-1)^{n}$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`3df748` · Fungrim entry ↗](https://fungrim.org/entry/3df748)
 
 ---
 
-$$\mathrm{Count}(\mathrm{Zeros}(z\mapsto\mathrm{LegendrePolynomial}(n, z), \C))=n$$
+$$\left|\operatorname{ZerosOf}(z\mapsto\operatorname{LegendrePolynomial}(n, z), \mathbb{C})\right|=n$$
 
-**Holds when** $n\in\N$.
-**Symbols:** **Zeros** — Zeros (roots) of function.
+**Holds when** $n\in\mathbb{N}$.
+**Symbols:** **ZerosOf** — Zeros (roots) of function.
 Used by the Compute Engine for simplification.
 [`415911` · Fungrim entry ↗](https://fungrim.org/entry/415911)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(n, z)=\frac{t\mapsto{(t^2-1)}^{n}^{\prime}(z)}{2^{n}n!}$$
+$$\operatorname{LegendrePolynomial}(n, z)=\frac{(t\mapsto(t^2-1)^{n})^{(n)}(z)}{2^{n}n!}$$
 
-**Holds when** $n\in\N$ &nbsp;_or_&nbsp; $z\in\C$.
+**Holds when** $n\in\mathbb{N}$ &nbsp;_or_&nbsp; $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`4cfeac` · Fungrim entry ↗](https://fungrim.org/entry/4cfeac)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(2n, 0)=\frac{(-1)^{n}\binom{2n}{n}}{4^{n}}$$
+$$\operatorname{LegendrePolynomial}(2n, 0)=\frac{(-1)^{n}}{4^{n}}\binom{2n}{n}$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`674afa` · Fungrim entry ↗](https://fungrim.org/entry/674afa)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(2n, z)=\frac{(-1)^{n}\binom{2n}{n}\mathrm{Hypergeometric2F1}(-n, n+\frac{1}{2}, \frac{1}{2}, z^2)}{4^{n}}$$
+$$\operatorname{LegendrePolynomial}(2n, z)=\frac{(-1)^{n}}{4^{n}}\binom{2n}{n}\operatorname{Hypergeometric2F1}(-n, n+\frac{1}{2}, \frac{1}{2}, z^2)$$
 
-**Holds when** $n\in\N\land z\in\C$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`6cd4a1` · Fungrim entry ↗](https://fungrim.org/entry/6cd4a1)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(2n+1, z)=\frac{(-1)^{n}(2n+1)\binom{2n}{n}}{4^{n}}z\mathrm{Hypergeometric2F1}(-n, n+\frac{3}{2}, \frac{3}{2}, z^2)$$
+$$\operatorname{LegendrePolynomial}(2n+1, z)=\frac{(-1)^{n}}{4^{n}}(2n+1)\binom{2n}{n}z\operatorname{Hypergeometric2F1}(-n, n+\frac{3}{2}, \frac{3}{2}, z^2)$$
 
-**Holds when** $n\in\N\land z\in\C$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`859445` · Fungrim entry ↗](https://fungrim.org/entry/859445)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(2n+1, 0)=0$$
+$$\operatorname{LegendrePolynomial}(2n+1, 0)=0$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`85eebc` · Fungrim entry ↗](https://fungrim.org/entry/85eebc)
 
 ---
 
-$$((1-z^2)z\mapsto\mathrm{LegendrePolynomial}(n, z)^{\prime}(z)+nz\mathrm{LegendrePolynomial}(n, z))-n\mathrm{LegendrePolynomial}(n-1, z)=0$$
+$$((1-z^2)(z\mapsto\operatorname{LegendrePolynomial}(n, z))^{\prime}(z)+nz\operatorname{LegendrePolynomial}(n, z))-n\operatorname{LegendrePolynomial}(n-1, z)=0$$
 
-**Holds when** $n\in\N^*\land z\in\C$.
+**Holds when** $n\in\mathbb{N}^*\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`925fdf` · Fungrim entry ↗](https://fungrim.org/entry/925fdf)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(n, z)=\mathrm{Hypergeometric2F1}(-n, n+1, 1, \frac{1-z}{2})$$
+$$\operatorname{LegendrePolynomial}(n, z)=\operatorname{Hypergeometric2F1}(-n, n+1, 1, \frac{1-z}{2})$$
 
-**Holds when** $n\in\N\land z\in\C$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`9395fc` · Fungrim entry ↗](https://fungrim.org/entry/9395fc)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(3, z)=\frac{1}{2}(5z^3-3z)$$
+$$\operatorname{LegendrePolynomial}(3, z)=\frac{1}{2}(5z^3-3z)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`9b7f05` · Fungrim entry ↗](https://fungrim.org/entry/9b7f05)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(0, z)=1$$
+$$\operatorname{LegendrePolynomial}(0, z)=1$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`9bdf22` · Fungrim entry ↗](https://fungrim.org/entry/9bdf22)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(4, z)=\frac{1}{8}(35z^4-30z^2+3)$$
+$$\operatorname{LegendrePolynomial}(4, z)=\frac{1}{8}(35z^4-30z^2+3)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`a17386` · Fungrim entry ↗](https://fungrim.org/entry/a17386)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(n, 1)=1$$
+$$\operatorname{LegendrePolynomial}(n, 1)=1$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`a7ac51` · Fungrim entry ↗](https://fungrim.org/entry/a7ac51)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(n, \overline{z})=\overline{\mathrm{LegendrePolynomial}(n, z)}$$
+$$\operatorname{LegendrePolynomial}(n, \overline{z})=\overline{\operatorname{LegendrePolynomial}(n, z)}$$
 
-**Holds when** $n\in\N\land z\in\C$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`b2d723` · Fungrim entry ↗](https://fungrim.org/entry/b2d723)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(2, z)=\frac{1}{2}(3z^2-1)$$
+$$\operatorname{LegendrePolynomial}(2, z)=\frac{1}{2}(3z^2-1)$$
 
-**Holds when** $z\in\C$.
+**Holds when** $z\in\mathbb{C}$.
 Used by the Compute Engine for expansion.
 [`d77f0a` · Fungrim entry ↗](https://fungrim.org/entry/d77f0a)
 
 ---
 
-$$\mathrm{LegendrePolynomial}(n, z)=\binom{2n}{n}\frac{z}{2}^{n}\mathrm{Hypergeometric2F1}(-(\frac{n}{2}), \frac{1-n}{2}, \frac{1}{2}-n, \frac{1}{z^2})$$
+$$\operatorname{LegendrePolynomial}(n, z)=\binom{2n}{n}(\frac{z}{2})^{n}\operatorname{Hypergeometric2F1}(-\frac{n}{2}, \frac{1-n}{2}, \frac{1}{2}-n, \frac{1}{z^2})$$
 
-**Holds when** $n\in\N\land z\in\C\setminus\lbrace0\rbrace$.
+**Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`f55f0a` · Fungrim entry ↗](https://fungrim.org/entry/f55f0a)
 
@@ -111342,7 +113118,7 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-sequences/
 Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **65 identities** for combinatorial and integer sequences.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
@@ -111356,9 +113132,9 @@ This page is generated from the compiled Fungrim artifact by `scripts/fungrim/ge
 
 ## Bell numbers
 
-$$\mathrm{BellNumber}(n)=\frac{2n!\Im(\int_{0}^{\pi}\!\exp(\exp(\exp(\imaginaryI x)))\sin(nx)\, \mathrm{d}x)}{\pi\exponentialE}$$
+$$\operatorname{BellNumber}(n)=\frac{2n!}{\pi\exponentialE}\Im(\int_{0}^{\pi}\!\exponentialE^{\exponentialE^{\exponentialE^{\imaginaryI x}}}\sin(nx)\, \differentialD x)$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 **Reference:** [arxiv.org](https://arxiv.org/abs/0708.3301)
 [`f4e249` · Fungrim entry ↗](https://fungrim.org/entry/f4e249)
@@ -111367,79 +113143,79 @@ Used by the Compute Engine for simplification.
 
 ## Bernoulli numbers and polynomials
 
-$$\mathrm{BernoulliPolynomial}(n, \frac{1}{2})=(2^{1-n}-1)\mathrm{BernoulliB}(n)$$
+$$\operatorname{BernoulliPolynomial}(n, \frac{1}{2})=(2^{1-n}-1)\operatorname{BernoulliB}(n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial.
 Used by the Compute Engine for simplification.
 [`03ee0b` · Fungrim entry ↗](https://fungrim.org/entry/03ee0b)
 
 ---
 
-$$\mathrm{BernoulliB}(2n)=\frac{(-1)^{n+1}\times2(2n)!\Zeta(2n)}{(2\pi)^{2n}}$$
+$$\operatorname{BernoulliB}(2n)=(-1)^{n+1}\times\frac{2(2n)!\zeta(2n)}{(2\pi)^{2n}}$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`14ecc4` · Fungrim entry ↗](https://fungrim.org/entry/14ecc4)
 
 ---
 
-$$\mathrm{BernoulliPolynomial}(n, 1)=(-1)^{n}\mathrm{BernoulliB}(n)$$
+$$\operatorname{BernoulliPolynomial}(n, 1)=(-1)^{n}\operatorname{BernoulliB}(n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial.
 Used by the Compute Engine for simplification.
 [`829185` · Fungrim entry ↗](https://fungrim.org/entry/829185)
 
 ---
 
-$$\mathrm{BernoulliPolynomial}(n, x+1)=\mathrm{BernoulliPolynomial}(n, x)+nx^{n-1}$$
+$$\operatorname{BernoulliPolynomial}(n, x+1)=\operatorname{BernoulliPolynomial}(n, x)+nx^{n-1}$$
 
-**Holds when** $n\in\N\land x\in\C$.
+**Holds when** $n\in\mathbb{N}\land x\in\mathbb{C}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial.
 Used by the Compute Engine for simplification.
 [`8b4f7f` · Fungrim entry ↗](https://fungrim.org/entry/8b4f7f)
 
 ---
 
-$$\mathrm{BernoulliPolynomial}(n, 0)=\mathrm{BernoulliB}(n)$$
+$$\operatorname{BernoulliPolynomial}(n, 0)=\operatorname{BernoulliB}(n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`a1d2d7` · Fungrim entry ↗](https://fungrim.org/entry/a1d2d7)
 
 ---
 
-$$\mathrm{BernoulliB}(2n+3)=0$$
+$$\operatorname{BernoulliB}(2n+3)=0$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`a98234` · Fungrim entry ↗](https://fungrim.org/entry/a98234)
 
 ---
 
-$$\mathrm{BernoulliPolynomial}(n, 1-x)=(-1)^{n}\mathrm{BernoulliPolynomial}(n, x)$$
+$$\operatorname{BernoulliPolynomial}(n, 1-x)=(-1)^{n}\operatorname{BernoulliPolynomial}(n, x)$$
 
-**Holds when** $n\in\N\land x\in\C$.
+**Holds when** $n\in\mathbb{N}\land x\in\mathbb{C}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial.
 Used by the Compute Engine for simplification.
 [`c2dcfa` · Fungrim entry ↗](https://fungrim.org/entry/c2dcfa)
 
 ---
 
-$$x\mapsto\mathrm{BernoulliPolynomial}(n, x)^{\prime}(x)=n\mathrm{BernoulliPolynomial}(n-1, x)$$
+$$(x\mapsto\operatorname{BernoulliPolynomial}(n, x))^{\prime}(x)=n\operatorname{BernoulliPolynomial}(n-1, x)$$
 
-**Holds when** $n\in\N^*\land x\in\C$.
+**Holds when** $n\in\mathbb{N}^*\land x\in\mathbb{C}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial.
 Used by the Compute Engine for simplification.
 [`e89eb5` · Fungrim entry ↗](https://fungrim.org/entry/e89eb5)
 
 ---
 
-$$\mathrm{BernoulliPolynomial}(n, -x)=(-1)^{n}(\mathrm{BernoulliPolynomial}(n, x)+nx^{n-1})$$
+$$\operatorname{BernoulliPolynomial}(n, -x)=(-1)^{n}(\operatorname{BernoulliPolynomial}(n, x)+nx^{n-1})$$
 
-**Holds when** $n\in\N\land x\in\C$.
+**Holds when** $n\in\mathbb{N}\land x\in\mathbb{C}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial.
 Used by the Compute Engine for simplification.
 [`f80439` · Fungrim entry ↗](https://fungrim.org/entry/f80439)
@@ -111448,300 +113224,300 @@ Used by the Compute Engine for simplification.
 
 ## Fibonacci numbers
 
-$$\mathrm{Fibonacci}(n)=\lfloor\frac{\varphi^{n}}{\sqrt{5}}+\frac{1}{2}\rfloor$$
+$$\operatorname{Fibonacci}(n)=\lfloor\frac{\varphi^{n}}{\sqrt{5}}+\frac{1}{2}\rfloor$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
 [`050fdb` · Fungrim entry ↗](https://fungrim.org/entry/050fdb)
 
 ---
 
-$$\mathrm{Fibonacci}(n)^2=\mathrm{Fibonacci}(n+1)\mathrm{Fibonacci}(n-1)-(-1)^{n}$$
+$$\operatorname{Fibonacci}(n)^2=\operatorname{Fibonacci}(n+1)\operatorname{Fibonacci}(n-1)-(-1)^{n}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`073466` · Fungrim entry ↗](https://fungrim.org/entry/073466)
 
 ---
 
-$$\begin{pmatrix}\mathrm{Fibonacci}(n+1)\\ \mathrm{Fibonacci}(n)\end{pmatrix}=\begin{pmatrix}1 & 1\\ 1 & 0\end{pmatrix}\begin{pmatrix}\mathrm{Fibonacci}(n)\\ \mathrm{Fibonacci}(n-1)\end{pmatrix}$$
+$$\begin{pmatrix}\operatorname{Fibonacci}(n+1)\\ \operatorname{Fibonacci}(n)\end{pmatrix}=\begin{pmatrix}1 & 1\\ 1 & 0\end{pmatrix}\begin{pmatrix}\operatorname{Fibonacci}(n)\\ \operatorname{Fibonacci}(n-1)\end{pmatrix}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`0e2425` · Fungrim entry ↗](https://fungrim.org/entry/0e2425)
 
 ---
 
-$$\mathrm{Fibonacci}(n+2)=\mathrm{Fibonacci}(n+1)+\mathrm{Fibonacci}(n)$$
+$$\operatorname{Fibonacci}(n+2)=\operatorname{Fibonacci}(n+1)+\operatorname{Fibonacci}(n)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`10165f` · Fungrim entry ↗](https://fungrim.org/entry/10165f)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=(\exp(n\ln(\varphi))-\cos(\pi n)\exp(-n\ln(\varphi)))/\sqrt{5}$$
+$$\operatorname{Fibonacci}(n)=(\exponentialE^{n\ln(\varphi)}-\cos(\pi n)\exponentialE^{-n\ln(\varphi)})/\sqrt{5}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`12b336` · Fungrim entry ↗](https://fungrim.org/entry/12b336)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=\frac{n\mathrm{Hypergeometric2F1}(\frac{1-n}{2}, \frac{2-n}{2}, \frac{3}{2}, 5)}{2^{n-1}}$$
+$$\operatorname{Fibonacci}(n)=\frac{n}{2^{n-1}}\operatorname{Hypergeometric2F1}(\frac{1-n}{2}, \frac{2-n}{2}, \frac{3}{2}, 5)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 **Reference:** [functions.wolfram.com](http://functions.wolfram.com/IntegerFunctions/Fibonacci/26/01/01/0007/)
 [`1c90fb` · Fungrim entry ↗](https://fungrim.org/entry/1c90fb)
 
 ---
 
-$$\mathrm{Fibonacci}(2n+1)=(2\mathrm{ChebyshevT}(2n+1, \frac{5^{1/2}}{2}))/\sqrt{5}$$
+$$\operatorname{Fibonacci}(2n+1)=\frac{2}{\sqrt{5}}\operatorname{ChebyshevT}(2n+1, \frac{\sqrt{5}}{2})$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
 Used by the Compute Engine for simplification.
 [`223ce1` · Fungrim entry ↗](https://fungrim.org/entry/223ce1)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=\mathrm{Fibonacci}(n-1)+\mathrm{Fibonacci}(n-2)$$
+$$\operatorname{Fibonacci}(n)=\operatorname{Fibonacci}(n-1)+\operatorname{Fibonacci}(n-2)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`22dc6e` · Fungrim entry ↗](https://fungrim.org/entry/22dc6e)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=(\varphi^{n}-(-\varphi)^{-n})/\sqrt{5}$$
+$$\operatorname{Fibonacci}(n)=(\varphi^{n}-(-\varphi)^{-n})/\sqrt{5}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`24107d` · Fungrim entry ↗](https://fungrim.org/entry/24107d)
 
 ---
 
-$$\mathrm{Fibonacci}(2n)=(\mathrm{Fibonacci}(n+1)+\mathrm{Fibonacci}(n-1))\mathrm{Fibonacci}(n)$$
+$$\operatorname{Fibonacci}(2n)=(\operatorname{Fibonacci}(n+1)+\operatorname{Fibonacci}(n-1))\operatorname{Fibonacci}(n)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`2ca869` · Fungrim entry ↗](https://fungrim.org/entry/2ca869)
 
 ---
 
-$$\mathrm{Fibonacci}(m)\mathrm{Fibonacci}(n+1)-\mathrm{Fibonacci}(m+1)\mathrm{Fibonacci}(n)=(-1)^{n}\mathrm{Fibonacci}(m-n)$$
+$$\operatorname{Fibonacci}(m)\operatorname{Fibonacci}(n+1)-\operatorname{Fibonacci}(m+1)\operatorname{Fibonacci}(n)=(-1)^{n}\operatorname{Fibonacci}(m-n)$$
 
-**Holds when** $n\in\Z\land m\in\Z$.
+**Holds when** $n\in\mathbb{Z}\land m\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`301081` · Fungrim entry ↗](https://fungrim.org/entry/301081)
 
 ---
 
-$$\mathrm{Fibonacci}(2n)=\mathrm{Fibonacci}(n+1)^2-\mathrm{Fibonacci}(n-1)^2$$
+$$\operatorname{Fibonacci}(2n)=\operatorname{Fibonacci}(n+1)^2-\operatorname{Fibonacci}(n-1)^2$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`35956b` · Fungrim entry ↗](https://fungrim.org/entry/35956b)
 
 ---
 
-$$\begin{pmatrix}\mathrm{Fibonacci}(n+m)\\ \mathrm{Fibonacci}((n+m)-1)\end{pmatrix}=\begin{pmatrix}1 & 1\\ 1 & 0\end{pmatrix}^{m}\begin{pmatrix}\mathrm{Fibonacci}(n)\\ \mathrm{Fibonacci}(n-1)\end{pmatrix}$$
+$$\begin{pmatrix}\operatorname{Fibonacci}(n+m)\\ \operatorname{Fibonacci}((n+m)-1)\end{pmatrix}=\begin{pmatrix}1 & 1\\ 1 & 0\end{pmatrix}^{m}\begin{pmatrix}\operatorname{Fibonacci}(n)\\ \operatorname{Fibonacci}(n-1)\end{pmatrix}$$
 
-**Holds when** $n\in\Z\land m\in\Z$.
+**Holds when** $n\in\mathbb{Z}\land m\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`3a9c67` · Fungrim entry ↗](https://fungrim.org/entry/3a9c67)
 
 ---
 
-$$\mathrm{Count}(\mathrm{Filter}(\Z, k\mapsto n\mid\mathrm{Fibonacci}(k)))=\mathrm{Count}(\Z)$$
+$$\left|\operatorname{Filter}(\mathbb{Z}, k\mapsto n\mid\operatorname{Fibonacci}(k))\right|=\left|\mathbb{Z}\right|$$
 
-**Holds when** $n\in\Z\setminus\lbrace0\rbrace$.
+**Holds when** $n\in\mathbb{Z}\setminus\lbrace0\rbrace$.
 Used by the Compute Engine for simplification.
 [`4ec333` · Fungrim entry ↗](https://fungrim.org/entry/4ec333)
 
 ---
 
-$$\mathrm{Fibonacci}(2n)=\mathrm{Fibonacci}(n+2)^2-\mathrm{Fibonacci}(n+1)^2-2\mathrm{Fibonacci}(n)^2$$
+$$\operatorname{Fibonacci}(2n)=\operatorname{Fibonacci}(n+2)^2-\operatorname{Fibonacci}(n+1)^2-2\operatorname{Fibonacci}(n)^2$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`5745bd` · Fungrim entry ↗](https://fungrim.org/entry/5745bd)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=\mathrm{Fibonacci}(m+1)\mathrm{Fibonacci}(n-m)+\mathrm{Fibonacci}(m)\mathrm{Fibonacci}(n-m-1)$$
+$$\operatorname{Fibonacci}(n)=\operatorname{Fibonacci}(m+1)\operatorname{Fibonacci}(n-m)+\operatorname{Fibonacci}(m)\operatorname{Fibonacci}(n-m-1)$$
 
-**Holds when** $m\in\Z\land n\in\Z$.
+**Holds when** $m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`5cb57e` · Fungrim entry ↗](https://fungrim.org/entry/5cb57e)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=\mathrm{Fibonacci}(n+2)-\mathrm{Fibonacci}(n+1)$$
+$$\operatorname{Fibonacci}(n)=\operatorname{Fibonacci}(n+2)-\operatorname{Fibonacci}(n+1)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`6d437c` · Fungrim entry ↗](https://fungrim.org/entry/6d437c)
 
 ---
 
-$$\mathrm{Fibonacci}((m+n)-1)=\mathrm{Fibonacci}(m)\mathrm{Fibonacci}(n)+\mathrm{Fibonacci}(m-1)\mathrm{Fibonacci}(n-1)$$
+$$\operatorname{Fibonacci}((m+n)-1)=\operatorname{Fibonacci}(m)\operatorname{Fibonacci}(n)+\operatorname{Fibonacci}(m-1)\operatorname{Fibonacci}(n-1)$$
 
-**Holds when** $m\in\Z\land n\in\Z$.
+**Holds when** $m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`70878b` · Fungrim entry ↗](https://fungrim.org/entry/70878b)
 
 ---
 
-$$\gcd(\mathrm{Fibonacci}(n), \mathrm{Fibonacci}(n+1))=1$$
+$$\gcd(\operatorname{Fibonacci}(n), \operatorname{Fibonacci}(n+1))=1$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`7b0abf` · Fungrim entry ↗](https://fungrim.org/entry/7b0abf)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=2\mathrm{Fibonacci}(n-2)+\mathrm{Fibonacci}(n-3)$$
+$$\operatorname{Fibonacci}(n)=2\operatorname{Fibonacci}(n-2)+\operatorname{Fibonacci}(n-3)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`7ef2c7` · Fungrim entry ↗](https://fungrim.org/entry/7ef2c7)
 
 ---
 
-$$\begin{pmatrix}1 & 1\\ 1 & 0\end{pmatrix}^{n}=\begin{pmatrix}\mathrm{Fibonacci}(n+1) & \mathrm{Fibonacci}(n)\\ \mathrm{Fibonacci}(n) & \mathrm{Fibonacci}(n-1)\end{pmatrix}$$
+$$\begin{pmatrix}1 & 1\\ 1 & 0\end{pmatrix}^{n}=\begin{pmatrix}\operatorname{Fibonacci}(n+1) & \operatorname{Fibonacci}(n)\\ \operatorname{Fibonacci}(n) & \operatorname{Fibonacci}(n-1)\end{pmatrix}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`8a548e` · Fungrim entry ↗](https://fungrim.org/entry/8a548e)
 
 ---
 
-$$\mathrm{Fibonacci}(n+i_{var})\mathrm{Fibonacci}(n+j)-\mathrm{Fibonacci}(n)\mathrm{Fibonacci}(n+i_{var}+j)=(-1)^{n}\mathrm{Fibonacci}(i_{var})\mathrm{Fibonacci}(j)$$
+$$\operatorname{Fibonacci}(n+i_{\mathrm{var}})\operatorname{Fibonacci}(n+j)-\operatorname{Fibonacci}(n)\operatorname{Fibonacci}(n+i_{\mathrm{var}}+j)=(-1)^{n}\operatorname{Fibonacci}(i_{\mathrm{var}})\operatorname{Fibonacci}(j)$$
 
-**Holds when** $n\in\Z\land i_{var}\in\Z\land j\in\Z$.
+**Holds when** $n\in\mathbb{Z}\land i_{\mathrm{var}}\in\mathbb{Z}\land j\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`8db61e` · Fungrim entry ↗](https://fungrim.org/entry/8db61e)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=\mathrm{Hypergeometric2F1}(\frac{1-n}{2}, \frac{2-n}{2}, 1-n, -4)$$
+$$\operatorname{Fibonacci}(n)=\operatorname{Hypergeometric2F1}(\frac{1-n}{2}, \frac{2-n}{2}, 1-n, -4)$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`90c290` · Fungrim entry ↗](https://fungrim.org/entry/90c290)
 
 ---
 
-$$\mathrm{Map}(n\mapsto\mathrm{Fibonacci}(n), \mathrm{Filter}(\N, n\mapsto\mathrm{Fibonacci}(n)^{1/2}\in\Z))=\lbrace\mathrm{Fibonacci}(0), \mathrm{Fibonacci}(1), \mathrm{Fibonacci}(2), \mathrm{Fibonacci}(12)\rbrace=\lbrace0, 1, 144\rbrace$$
+$$\operatorname{Map}(n\mapsto\operatorname{Fibonacci}(n), \operatorname{Filter}(\mathbb{N}, n\mapsto\operatorname{Fibonacci}(n)^{1/2}\in\mathbb{Z}))=\lbrace\operatorname{Fibonacci}(0), \operatorname{Fibonacci}(1), \operatorname{Fibonacci}(2), \operatorname{Fibonacci}(12)\rbrace=\lbrace0, 1, 144\rbrace$$
 
 Used by the Compute Engine for simplification.
 [`9d26d2` · Fungrim entry ↗](https://fungrim.org/entry/9d26d2)
 
 ---
 
-$$\mathrm{Fibonacci}(m+n)=\mathrm{Fibonacci}(m)\mathrm{Fibonacci}(n+1)+\mathrm{Fibonacci}(m-1)\mathrm{Fibonacci}(n)$$
+$$\operatorname{Fibonacci}(m+n)=\operatorname{Fibonacci}(m)\operatorname{Fibonacci}(n+1)+\operatorname{Fibonacci}(m-1)\operatorname{Fibonacci}(n)$$
 
-**Holds when** $m\in\Z\land n\in\Z$.
+**Holds when** $m\in\mathbb{Z}\land n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`a104b0` · Fungrim entry ↗](https://fungrim.org/entry/a104b0)
 
 ---
 
-$$\mathrm{Fibonacci}(n+1)=\mathrm{Fibonacci}(n)+\mathrm{Fibonacci}(n-1)$$
+$$\operatorname{Fibonacci}(n+1)=\operatorname{Fibonacci}(n)+\operatorname{Fibonacci}(n-1)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`a8f2ac` · Fungrim entry ↗](https://fungrim.org/entry/a8f2ac)
 
 ---
 
-$$\gcd(\mathrm{Fibonacci}(n), \mathrm{Fibonacci}(n+2))=1$$
+$$\gcd(\operatorname{Fibonacci}(n), \operatorname{Fibonacci}(n+2))=1$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`aaa244` · Fungrim entry ↗](https://fungrim.org/entry/aaa244)
 
 ---
 
-$$\mathrm{Fibonacci}(2n)=\mathrm{ChebyshevU}(n-1, \frac{3}{2})$$
+$$\operatorname{Fibonacci}(2n)=\operatorname{ChebyshevU}(n-1, \frac{3}{2})$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`aadf90` · Fungrim entry ↗](https://fungrim.org/entry/aadf90)
 
 ---
 
-$$\mathrm{Fibonacci}(n)^2=\mathrm{Fibonacci}(n+m)\mathrm{Fibonacci}(n-m)+(-1)^{n+m}\mathrm{Fibonacci}(m)^2$$
+$$\operatorname{Fibonacci}(n)^2=\operatorname{Fibonacci}(n+m)\operatorname{Fibonacci}(n-m)+(-1)^{n+m}\operatorname{Fibonacci}(m)^2$$
 
-**Holds when** $n\in\Z\land m\in\Z$.
+**Holds when** $n\in\mathbb{Z}\land m\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`ab563e` · Fungrim entry ↗](https://fungrim.org/entry/ab563e)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=(\varphi^{n}-\frac{\cos(\pi n)}{\varphi^{n}})/\sqrt{5}$$
+$$\operatorname{Fibonacci}(n)=(\varphi^{n}-\frac{\cos(\pi n)}{\varphi^{n}})/\sqrt{5}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`ad0d7a` · Fungrim entry ↗](https://fungrim.org/entry/ad0d7a)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=\imaginaryI^{n-1}\mathrm{ChebyshevU}(n-1, -(\frac{\imaginaryI}{2}))$$
+$$\operatorname{Fibonacci}(n)=\imaginaryI^{n-1}\operatorname{ChebyshevU}(n-1, -\frac{\imaginaryI}{2})$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
 Used by the Compute Engine for simplification.
 [`ae76a3` · Fungrim entry ↗](https://fungrim.org/entry/ae76a3)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=((1+\cos(\pi n))\sinh(n\ln(\varphi))+(1-\cos(\pi n))\cosh(n\ln(\varphi)))/\sqrt{5}$$
+$$\operatorname{Fibonacci}(n)=((1+\cos(\pi n))\sinh(n\ln(\varphi))+(1-\cos(\pi n))\cosh(n\ln(\varphi)))/\sqrt{5}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`bceed4` · Fungrim entry ↗](https://fungrim.org/entry/bceed4)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=(2(-\imaginaryI)^{n}\sinh(n\times(\ln(\varphi)+\frac{\pi\imaginaryI}{2})))/\sqrt{5}$$
+$$\operatorname{Fibonacci}(n)=\frac{2}{\sqrt{5}}(-\imaginaryI)^{n}\sinh(n\times(\ln(\varphi)+\frac{\pi}{2}\imaginaryI))$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`c4d78a` · Fungrim entry ↗](https://fungrim.org/entry/c4d78a)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=3\mathrm{Fibonacci}(n-3)+2\mathrm{Fibonacci}(n-4)$$
+$$\operatorname{Fibonacci}(n)=3\operatorname{Fibonacci}(n-3)+2\operatorname{Fibonacci}(n-4)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`cbfe21` · Fungrim entry ↗](https://fungrim.org/entry/cbfe21)
 
 ---
 
-$$\mathrm{Fibonacci}(-n)=(-1)^{n+1}\mathrm{Fibonacci}(n)$$
+$$\operatorname{Fibonacci}(-n)=(-1)^{n+1}\operatorname{Fibonacci}(n)$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`ce6dd0` · Fungrim entry ↗](https://fungrim.org/entry/ce6dd0)
 
 ---
 
-$$\mathrm{Fibonacci}(2n+1)=\mathrm{Fibonacci}(n+1)^2+\mathrm{Fibonacci}(n)^2$$
+$$\operatorname{Fibonacci}(2n+1)=\operatorname{Fibonacci}(n+1)^2+\operatorname{Fibonacci}(n)^2$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`fc4fd1` · Fungrim entry ↗](https://fungrim.org/entry/fc4fd1)
 
 ---
 
-$$\mathrm{Fibonacci}(n)=(2\begin{cases}\sinh(n\ln(\varphi))&\mathrm{IsEven}(n)\\\cosh(n\ln(\varphi))&\mathrm{IsOdd}(n)\end{cases})/\sqrt{5}$$
+$$\operatorname{Fibonacci}(n)=\frac{2}{\sqrt{5}}\begin{cases}\sinh(n\ln(\varphi))&\operatorname{IsEven}(n)\\\cosh(n\ln(\varphi))&\operatorname{IsOdd}(n)\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 Used by the Compute Engine for simplification.
 [`fd732d` · Fungrim entry ↗](https://fungrim.org/entry/fd732d)
 
@@ -111749,72 +113525,72 @@ Used by the Compute Engine for simplification.
 
 ## Integer sequences
 
-$$\mathrm{Fibonacci}(n)=\mathrm{SloaneA}(\text{A000045}, n)$$
+$$\operatorname{Fibonacci}(n)=\operatorname{SloaneA}(\text{A000045}, n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for simplification.
 [`373aa1` · Fungrim entry ↗](https://fungrim.org/entry/373aa1)
 
 ---
 
-$$\mathrm{PrimePi}(n)=\mathrm{SloaneA}(\text{A000720}, n)$$
+$$\operatorname{PrimePi}(n)=\operatorname{SloaneA}(\text{A000720}, n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for simplification.
 [`4fa169` · Fungrim entry ↗](https://fungrim.org/entry/4fa169)
 
 ---
 
-$$\mathrm{BellNumber}(n)=\mathrm{SloaneA}(\text{A000110}, n)$$
+$$\operatorname{BellNumber}(n)=\operatorname{SloaneA}(\text{A000110}, n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for simplification.
 [`60dc3e` · Fungrim entry ↗](https://fungrim.org/entry/60dc3e)
 
 ---
 
-$$\mathrm{LandauG}(n)=\mathrm{SloaneA}(\text{A000793}, n)$$
+$$\operatorname{LandauG}(n)=\operatorname{SloaneA}(\text{A000793}, n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **LandauG** — Landau's function; **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for simplification.
 [`6af603` · Fungrim entry ↗](https://fungrim.org/entry/6af603)
 
 ---
 
-$$\mathrm{NPartition}(n)=\mathrm{SloaneA}(\text{A000041}, n)$$
+$$\operatorname{NPartition}(n)=\operatorname{SloaneA}(\text{A000041}, n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for simplification.
 [`8eed2c` · Fungrim entry ↗](https://fungrim.org/entry/8eed2c)
 
 ---
 
-$$\mathrm{PrimeNumber}(n)=\mathrm{SloaneA}(\text{A000040}, n)$$
+$$\operatorname{PrimeNumber}(n)=\operatorname{SloaneA}(\text{A000040}, n)$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for simplification.
 [`9d0839` · Fungrim entry ↗](https://fungrim.org/entry/9d0839)
 
 ---
 
-$$\mathrm{BernoulliB}(n)=\frac{\mathrm{SloaneA}(\text{A027641}, n)}{\mathrm{SloaneA}(\text{A027642}, n)}$$
+$$\operatorname{BernoulliB}(n)=\frac{\operatorname{SloaneA}(\text{A027641}, n)}{\operatorname{SloaneA}(\text{A027642}, n)}$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for simplification.
 [`b6111c` · Fungrim entry ↗](https://fungrim.org/entry/b6111c)
 
 ---
 
-$$n!=\mathrm{SloaneA}(\text{A000142}, n)$$
+$$n! =\operatorname{SloaneA}(\text{A000142}, n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
 Used by the Compute Engine for simplification.
 [`d12aa0` · Fungrim entry ↗](https://fungrim.org/entry/d12aa0)
@@ -111823,43 +113599,43 @@ Used by the Compute Engine for simplification.
 
 ## Partition function
 
-$$\mathrm{NPartition}(4)=\mathrm{Count}(\lbrace\bigl\lbrack4\bigr\rbrack, \bigl\lbrack3, 1\bigr\rbrack, \bigl\lbrack2, 2\bigr\rbrack, \bigl\lbrack2, 1, 1\bigr\rbrack, \bigl\lbrack1, 1, 1, 1\bigr\rbrack\rbrace)=5$$
+$$\operatorname{NPartition}(4)=\left|\lbrace\bigl\lbrack4\bigr\rbrack, \bigl\lbrack3, 1\bigr\rbrack, \bigl\lbrack2, 2\bigr\rbrack, \bigl\lbrack2, 1, 1\bigr\rbrack, \bigl\lbrack1, 1, 1, 1\bigr\rbrack\rbrace\right|=5$$
 
 Used by the Compute Engine for simplification.
 [`6018a4` · Fungrim entry ↗](https://fungrim.org/entry/6018a4)
 
 ---
 
-$$\mathrm{NPartition}(3)=\mathrm{Count}(\lbrace\bigl\lbrack3\bigr\rbrack, \bigl\lbrack2, 1\bigr\rbrack, \bigl\lbrack1, 1, 1\bigr\rbrack\rbrace)=3$$
+$$\operatorname{NPartition}(3)=\left|\lbrace\bigl\lbrack3\bigr\rbrack, \bigl\lbrack2, 1\bigr\rbrack, \bigl\lbrack1, 1, 1\bigr\rbrack\rbrace\right|=3$$
 
 Used by the Compute Engine for simplification.
 [`7ef291` · Fungrim entry ↗](https://fungrim.org/entry/7ef291)
 
 ---
 
-$$\mathrm{NPartition}(2)=\mathrm{Count}(\lbrace\bigl\lbrack2\bigr\rbrack, \bigl\lbrack1, 1\bigr\rbrack\rbrace)=2$$
+$$\operatorname{NPartition}(2)=\left|\lbrace\bigl\lbrack2\bigr\rbrack, \bigl\lbrack1, 1\bigr\rbrack\rbrace\right|=2$$
 
 Used by the Compute Engine for simplification.
 [`b2583f` · Fungrim entry ↗](https://fungrim.org/entry/b2583f)
 
 ---
 
-$$\mathrm{NPartition}(-n)=0$$
+$$\operatorname{NPartition}(-n)=0$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`cd3013` · Fungrim entry ↗](https://fungrim.org/entry/cd3013)
 
 ---
 
-$$\mathrm{NPartition}(0)=\mathrm{Count}(\lbrace\bigl\lbrack \bigr\rbrack\rbrace)=1$$
+$$\operatorname{NPartition}(0)=\left|\lbrace\bigl\lbrack\bigr\rbrack\rbrace\right|=1$$
 
 Used by the Compute Engine for simplification.
 [`cebe1b` · Fungrim entry ↗](https://fungrim.org/entry/cebe1b)
 
 ---
 
-$$\mathrm{NPartition}(1)=\mathrm{Count}(\lbrace\bigl\lbrack1\bigr\rbrack\rbrace)=1$$
+$$\operatorname{NPartition}(1)=\left|\lbrace\bigl\lbrack1\bigr\rbrack\rbrace\right|=1$$
 
 Used by the Compute Engine for simplification.
 [`e84642` · Fungrim entry ↗](https://fungrim.org/entry/e84642)
@@ -111868,35 +113644,35 @@ Used by the Compute Engine for simplification.
 
 ## Stirling numbers
 
-$$\mathrm{StirlingS1}(n, k)=(-1)^{n+k}\mathrm{StirlingCycle}(n, k)$$
+$$\operatorname{StirlingS1}(n, k)=(-1)^{n+k}\operatorname{StirlingCycle}(n, k)$$
 
-**Holds when** $n\in\N\land k\in\N$.
+**Holds when** $n\in\mathbb{N}\land k\in\mathbb{N}$.
 **Symbols:** **StirlingCycle** — Unsigned Stirling number of the first kind; **StirlingS1** — Signed Stirling number of the first kind.
 Used by the Compute Engine for simplification.
 [`071a94` · Fungrim entry ↗](https://fungrim.org/entry/071a94)
 
 ---
 
-$$\mathrm{StirlingS1}(n+1, k)=\mathrm{StirlingS1}(n, k-1)-n\mathrm{StirlingS1}(n, k)$$
+$$\operatorname{StirlingS1}(n+1, k)=\operatorname{StirlingS1}(n, k-1)-n\operatorname{StirlingS1}(n, k)$$
 
-**Holds when** $n\in\N\land k\in\N^*$.
+**Holds when** $n\in\mathbb{N}\land k\in\mathbb{N}^*$.
 **Symbols:** **StirlingS1** — Signed Stirling number of the first kind.
 Used by the Compute Engine for simplification.
 [`18ec99` · Fungrim entry ↗](https://fungrim.org/entry/18ec99)
 
 ---
 
-$$\mathrm{Stirling}(n+1, k)=k\mathrm{Stirling}(n, k)+\mathrm{Stirling}(n, k-1)$$
+$$\operatorname{Stirling}(n+1, k)=k\operatorname{Stirling}(n, k)+\operatorname{Stirling}(n, k-1)$$
 
-**Holds when** $n\in\N\land k\in\N^*$.
+**Holds when** $n\in\mathbb{N}\land k\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 [`9fbe4f` · Fungrim entry ↗](https://fungrim.org/entry/9fbe4f)
 
 ---
 
-$$\mathrm{StirlingCycle}(n+1, k)=n\mathrm{StirlingCycle}(n, k)+\mathrm{StirlingCycle}(n, k-1)$$
+$$\operatorname{StirlingCycle}(n+1, k)=n\operatorname{StirlingCycle}(n, k)+\operatorname{StirlingCycle}(n, k-1)$$
 
-**Holds when** $n\in\N\land k\in\N^*$.
+**Holds when** $n\in\mathbb{N}\land k\in\mathbb{N}^*$.
 **Symbols:** **StirlingCycle** — Unsigned Stirling number of the first kind.
 Used by the Compute Engine for simplification.
 [`f0d72c` · Fungrim entry ↗](https://fungrim.org/entry/f0d72c)
@@ -111911,48 +113687,31 @@ Source: https://epsil.dev/compute-engine/reference/fungrim-zeta/
 
 # Zeta and L-functions
 
-Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **80 identities** for zeta and l-functions.
+Part of the [Fungrim Identities](/compute-engine/reference/fungrim/) reference — **77 identities** for zeta and l-functions.
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Contents
 
-- [Dirichlet characters](#dirichlet-characters) (15)
-- [Hurwitz zeta function](#hurwitz-zeta-function) (41)
+- [Dirichlet characters](#dirichlet-characters) (8)
+- [Hurwitz zeta function](#hurwitz-zeta-function) (45)
 - [Multiple zeta values](#multiple-zeta-values) (7)
 - [Riemann zeta function](#riemann-zeta-function) (17)
 
 ## Dirichlet characters
 
-$$\mathrm{DirichletL}(1, \mathrm{DirichletCharacter}(4, 3))=\frac{\pi}{4}$$
+$$\operatorname{DirichletCharacter}(p^{e_{\mathrm{var}}}, \ell, n)=\exponentialE^{\frac{2\pi\imaginaryI\operatorname{DiscreteLog}(\ell, \operatorname{ConreyGenerator}(p), p^{e_{\mathrm{var}}})\operatorname{DiscreteLog}(n, \operatorname{ConreyGenerator}(p), p^{e_{\mathrm{var}}})}{\operatorname{Totient}(p^{e_{\mathrm{var}}})}}$$
 
-**Symbols:** **DirichletCharacter** — Dirichlet character; **DirichletL** — Dirichlet L-function.
-Used by the Compute Engine for simplification.
-[`3b8c97` · Fungrim entry ↗](https://fungrim.org/entry/3b8c97)
-
----
-
-$$\mathrm{DirichletGroup}(q)=\mathrm{Map}(\ell\mapsto\mathrm{DirichletCharacter}(q, \ell), \mathrm{Filter}(1..(\max(q, 2)-1), \ell\mapsto\gcd(\ell, q)=1))$$
-
-**Holds when** $q\in\N^*$.
-**Symbols:** **DirichletCharacter** — Dirichlet character; **DirichletGroup** — Dirichlet characters with given modulus.
-Used by the Compute Engine for simplification.
-[`47d430` · Fungrim entry ↗](https://fungrim.org/entry/47d430)
-
----
-
-$$\mathrm{DirichletCharacter}(p^{e_{var}}, \ell, n)=\exp(\frac{2\pi\imaginaryI\mathrm{DiscreteLog}(\ell, \mathrm{ConreyGenerator}(p), p^{e_{var}})\mathrm{DiscreteLog}(n, \mathrm{ConreyGenerator}(p), p^{e_{var}})}{\mathrm{Totient}(p^{e_{var}})})$$
-
-**Holds when** $p\in\mathbb{P}\land p\ge3\land e_{var}\in\N^*\land\ell\in1..(p^{e_{var}}-1)\land n\in\Z\land\gcd(\ell, p^{e_{var}})=\gcd(n, p^{e_{var}})=1$.
+**Holds when** $p\in\mathbb{P}\land p\ge3\land e_{\mathrm{var}}\in\mathbb{N}^*\land\ell\in1..(p^{e_{\mathrm{var}}}-1)\land n\in\mathbb{Z}\land\gcd(\ell, p^{e_{\mathrm{var}}})=\gcd(n, p^{e_{\mathrm{var}}})=1$.
 **Symbols:** **ConreyGenerator** — Conrey generator; **DirichletCharacter** — Dirichlet character; **DiscreteLog** — Discrete logarithm.
 Used by the Compute Engine for simplification.
 [`4cf4e4` · Fungrim entry ↗](https://fungrim.org/entry/4cf4e4)
 
 ---
 
-$$\mathrm{ConreyGenerator}(p)=\begin{cases}10&p=40\,487\\7&p=6\,692\,367\,337\\\min(\mathrm{Filter}(\N^*, a\mapsto\mathrm{Count}(\mathrm{Map}(k\mapsto a^{k}\bmod p, \N))=p-1))&\top\end{cases}$$
+$$\operatorname{ConreyGenerator}(p)=\begin{cases}10&p=40\,487\\7&p=6\,692\,367\,337\\\min(\operatorname{Filter}(\mathbb{N}^*, a\mapsto\left|\operatorname{Map}(k\mapsto a^{k}\bmod p, \mathbb{N})\right|=p-1))&\top\end{cases}$$
 
 **Holds when** $p\in\mathbb{P}\land p\ge3\land p\lt10^{12}$.
 **Symbols:** **ConreyGenerator** — Conrey generator.
@@ -111961,16 +113720,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{Count}(\mathrm{DirichletGroup}(q))=\mathrm{Totient}(q)$$
+$$\left|\operatorname{DirichletGroup}(q)\right|=\operatorname{Totient}(q)$$
 
-**Holds when** $q\in\N^*$.
+**Holds when** $q\in\mathbb{N}^*$.
 **Symbols:** **DirichletGroup** — Dirichlet characters with given modulus.
 Used by the Compute Engine for simplification.
 [`62f7d5` · Fungrim entry ↗](https://fungrim.org/entry/62f7d5)
 
 ---
 
-$$\mathrm{ConreyGenerator}(p)=\min(\mathrm{Filter}(\N^*, a\mapsto\mathrm{Count}(\mathrm{Map}(k\mapsto a^{k}\bmod p, \N))=p-1\land\mathrm{Count}(\mathrm{Map}(k\mapsto a^{k}\bmod p^2, \N))=p\times(p-1)))$$
+$$\operatorname{ConreyGenerator}(p)=\min(\operatorname{Filter}(\mathbb{N}^*, a\mapsto\left|\operatorname{Map}(k\mapsto a^{k}\bmod p, \mathbb{N})\right|=p-1\land\left|\operatorname{Map}(k\mapsto a^{k}\bmod p^2, \mathbb{N})\right|=p\times(p-1)))$$
 
 **Holds when** $p\in\mathbb{P}\land p\ge3$.
 **Symbols:** **ConreyGenerator** — Conrey generator.
@@ -111979,61 +113738,27 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DirichletL}(0, \mathrm{DirichletCharacter}(q, 1))=\begin{cases}-(\frac{1}{2})&q=1\\0&\top\end{cases}$$
+$$\left|\operatorname{GaussSum}(q, \chi)\right|=\sqrt{q}$$
 
-**Holds when** $q\in\N^*$.
-**Symbols:** **DirichletCharacter** — Dirichlet character; **DirichletL** — Dirichlet L-function.
+**Holds when** $q\in\mathbb{N}^*\land\chi\in\operatorname{PrimitiveDirichletCharacters}(q)$.
+**Symbols:** **GaussSum** — Gauss sum.
 Used by the Compute Engine for simplification.
-[`a07d28` · Fungrim entry ↗](https://fungrim.org/entry/a07d28)
+[`b78a50` · Fungrim entry ↗](https://fungrim.org/entry/b78a50)
 
 ---
 
-$$\mathrm{DirichletL}(s, \mathrm{DirichletCharacter}(1, 1))=\Zeta(s)$$
+$$\operatorname{DirichletCharacter}(q, 1, n)=\begin{cases}1&\gcd(n, q)=1\\0&\top\end{cases}$$
 
-**Holds when** $s\in\C$.
-**Symbols:** **DirichletCharacter** — Dirichlet character; **DirichletL** — Dirichlet L-function.
-Used by the Compute Engine for simplification.
-[`a9337b` · Fungrim entry ↗](https://fungrim.org/entry/a9337b)
-
----
-
-$$\mathrm{DirichletL}(1, \mathrm{DirichletCharacter}(5, 4))=\frac{2\ln(\varphi)}{\sqrt{5}}$$
-
-**Symbols:** **DirichletCharacter** — Dirichlet character; **DirichletL** — Dirichlet L-function.
-Used by the Compute Engine for simplification.
-[`c9d117` · Fungrim entry ↗](https://fungrim.org/entry/c9d117)
-
----
-
-$$\mathrm{DirichletL}(1, \mathrm{DirichletCharacter}(3, 2))=\frac{\pi}{\sqrt{27}}$$
-
-**Symbols:** **DirichletCharacter** — Dirichlet character; **DirichletL** — Dirichlet L-function.
-Used by the Compute Engine for simplification.
-[`d83109` · Fungrim entry ↗](https://fungrim.org/entry/d83109)
-
----
-
-$$\mathrm{DirichletCharacter}(q, 1, n)=\begin{cases}1&\gcd(n, q)=1\\0&\top\end{cases}$$
-
-**Holds when** $q\in\N^*\land n\in\Z$.
+**Holds when** $q\in\mathbb{N}^*\land n\in\mathbb{Z}$.
 **Symbols:** **DirichletCharacter** — Dirichlet character.
 Used by the Compute Engine for simplification.
 [`d8c6d1` · Fungrim entry ↗](https://fungrim.org/entry/d8c6d1)
 
 ---
 
-$$\mathrm{DirichletCharacter}(q, \ell)\lhd n=\mathrm{DirichletCharacter}(q, \ell, n)$$
+$$\operatorname{PrimitiveDirichletCharacters}(q)=\operatorname{Filter}(\operatorname{DirichletGroup}(q), \chi\mapsto\forall d\in1..(q-1), ((d\mid q)\implies(\exists a\in0..(q-1), (\operatorname{CongruentMod}(a, 1, d)\land\gcd(a, q)=1\land\chi(a)\ne1))))$$
 
-**Holds when** $q\in\N^*\land\ell\in1..(\max(q, 2)-1)\land\gcd(\ell, q)=1\land n\in\Z$.
-**Symbols:** **DirichletCharacter** — Dirichlet character.
-Used by the Compute Engine for simplification.
-[`d9a187` · Fungrim entry ↗](https://fungrim.org/entry/d9a187)
-
----
-
-$$\mathrm{PrimitiveDirichletCharacters}(q)=\mathrm{Filter}(\mathrm{DirichletGroup}(q), \chi\mapsto\forall d\in1..(q-1), ((d\mid q)\implies(\exists a\in0..(q-1), (\mathrm{CongruentMod}(a, 1, d)\land\gcd(a, q)=1\land\chi(a)\ne1))))$$
-
-**Holds when** $q\in\N^*$.
+**Holds when** $q\in\mathbb{N}^*$.
 **Symbols:** **DirichletGroup** — Dirichlet characters with given modulus; **PrimitiveDirichletCharacters** — Primitive Dirichlet characters with given modulus.
 Used by the Compute Engine for simplification.
 **Reference:** T. Apostol (1976), Introduction to Analytic Number Theory, Springer. Chapter 8.7.
@@ -112041,27 +113766,18 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{DirichletCharacter}(4, 3, n)=\begin{cases}1&\mathrm{CongruentMod}(n, 1, 4)\\-1&\mathrm{CongruentMod}(n, 3, 4)\\0&\top\end{cases}$$
+$$\operatorname{DirichletCharacter}(4, 3, n)=\begin{cases}1&\operatorname{CongruentMod}(n, 1, 4)\\-1&\operatorname{CongruentMod}(n, 3, 4)\\0&\top\end{cases}$$
 
-**Holds when** $n\in\Z$.
+**Holds when** $n\in\mathbb{Z}$.
 **Symbols:** **DirichletCharacter** — Dirichlet character.
 Used by the Compute Engine for simplification.
 [`fc4f6a` · Fungrim entry ↗](https://fungrim.org/entry/fc4f6a)
 
 ---
 
-$$\mathrm{DirichletL}(s, \mathrm{DirichletCharacter}(2^{n}, 1))=(1-2^{-s})\Zeta(s)$$
-
-**Holds when** $n\in\N^*\land s\in\C$.
-**Symbols:** **DirichletCharacter** — Dirichlet character; **DirichletL** — Dirichlet L-function.
-Used by the Compute Engine for expansion.
-[`ff8254` · Fungrim entry ↗](https://fungrim.org/entry/ff8254)
-
----
-
 ## Hurwitz zeta function
 
-$$\mathrm{HurwitzZeta}(0, 0)=\frac{1}{2}$$
+$$\operatorname{HurwitzZeta}(0, 0)=\frac{1}{2}$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112069,7 +113785,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(4, 1)=\frac{\pi^4}{90}$$
+$$\operatorname{HurwitzZeta}(4, 1)=\frac{\pi^4}{90}$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112077,7 +113793,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(3, \frac{1}{6})=91\Zeta(3)+2\sqrt{3}\pi^3$$
+$$\operatorname{HurwitzZeta}(3, \frac{1}{6})=91\zeta(3)+2\sqrt{3}\pi^3$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112085,7 +113801,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(4, 2)=\frac{\pi^4}{90}-1$$
+$$\operatorname{HurwitzZeta}(4, 2)=\frac{\pi^4}{90}-1$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112093,16 +113809,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$s\mapsto\mathrm{HurwitzZeta}(s, a)^{\prime}(s)=\mathrm{HurwitzZeta}(s, a, 1)$$
+$$(s\mapsto\operatorname{HurwitzZeta}(s, a))^{\prime}(s)=\operatorname{HurwitzZeta}(s, a, 1)$$
 
-**Holds when** $s\in\C\land s\ne1\land a\in\C\land\Re(a)\gt0$.
+**Holds when** $s\in\mathbb{C}\land s\ne1\land a\in\mathbb{C}\land\Re(a)\gt0$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`3ba544` · Fungrim entry ↗](https://fungrim.org/entry/3ba544)
 
 ---
 
-$$\mathrm{HurwitzZeta}(0, \frac{1}{2})=0$$
+$$\operatorname{HurwitzZeta}(0, \frac{1}{2})=0$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112110,7 +113826,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(2, \frac{1}{4})=\pi^2+8\operatorname{G}$$
+$$\operatorname{HurwitzZeta}(2, \frac{1}{4})=\pi^2+8\operatorname{G}$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112118,7 +113834,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(4, \frac{1}{2})=\frac{\pi^4}{6}$$
+$$\operatorname{HurwitzZeta}(4, \frac{1}{2})=\frac{\pi^4}{6}$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112126,34 +113842,34 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$a\mapsto\mathrm{HurwitzZeta}(s, a)^{\prime}(a)=\mathrm{RisingFactorial}(1-s-r, r)\mathrm{HurwitzZeta}(s+r, a)$$
+$$(a\mapsto\operatorname{HurwitzZeta}(s, a))^{(r)}(a)=\operatorname{RisingFactorial}(1-s-r, r)\operatorname{HurwitzZeta}(s+r, a)$$
 
-**Holds when** $s\in\C\land s\ne1\land s+r\ne1\land a\in\C\land\Re(a)\gt0\land r\in\N$.
+**Holds when** $s\in\mathbb{C}\land s\ne1\land s+r\ne1\land a\in\mathbb{C}\land\Re(a)\gt0\land r\in\mathbb{N}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function; **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 [`40c3e2` · Fungrim entry ↗](https://fungrim.org/entry/40c3e2)
 
 ---
 
-$$\mathrm{BernoulliPolynomial}(n, z)=-(n\mathrm{HurwitzZeta}(1-n, z))$$
+$$\operatorname{BernoulliPolynomial}(n, z)=-(n\operatorname{HurwitzZeta}(1-n, z))$$
 
-**Holds when** $n\in\N^*\land z\in\C$.
+**Holds when** $n\in\mathbb{N}^*\land z\in\mathbb{C}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial; **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`4228cd` · Fungrim entry ↗](https://fungrim.org/entry/4228cd)
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, \frac{1}{6})+\mathrm{HurwitzZeta}(s, \frac{5}{6})=(2^{s}-1)(3^{s}-1)\Zeta(s)$$
+$$\operatorname{HurwitzZeta}(s, \frac{1}{6})+\operatorname{HurwitzZeta}(s, \frac{5}{6})=(2^{s}-1)(3^{s}-1)\zeta(s)$$
 
-**Holds when** $s\in\C\land s\ne1$.
+**Holds when** $s\in\mathbb{C}\land s\ne1$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for expansion.
 [`4d1f6b` · Fungrim entry ↗](https://fungrim.org/entry/4d1f6b)
 
 ---
 
-$$\mathrm{HurwitzZeta}(3, 2)=\Zeta(3)-1$$
+$$\operatorname{HurwitzZeta}(3, 2)=\zeta(3)-1$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112161,34 +113877,34 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{Li}_{s}(z)=\frac{\Gamma(1-s)(\imaginaryI^{1-s}\mathrm{HurwitzZeta}(1-s, \frac{1}{2}+\frac{\ln(-z)}{2\pi\imaginaryI})+\imaginaryI^{s-1}\mathrm{HurwitzZeta}(1-s, 1/2-\ln(-z)/(2\pi\imaginaryI)))}{(2\pi)^{1-s}}$$
+$$\operatorname{Li}_{s}(z)=\frac{\Gamma(1-s)}{(2\pi)^{1-s}}(\imaginaryI^{1-s}\operatorname{HurwitzZeta}(1-s, \frac{1}{2}+\frac{\ln(-z)}{2\pi\imaginaryI})+\imaginaryI^{s-1}\operatorname{HurwitzZeta}(1-s, \frac{1}{2}-\frac{\ln(-z)}{2\pi\imaginaryI}))$$
 
-**Holds when** $s\in\C\land z\in\C\land z\notin\lbrace0, 1\rbrace\land s\notin\N$.
+**Holds when** $s\in\mathbb{C}\land z\in\mathbb{C}\land z\notin\lbrace0, 1\rbrace\land s\notin\mathbb{N}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`52ea5f` · Fungrim entry ↗](https://fungrim.org/entry/52ea5f)
 
 ---
 
-$$\Gamma(z)=\sqrt{2\pi}\exp(\mathrm{HurwitzZeta}(0, z, 1))$$
+$$\Gamma(z)=\sqrt{2\pi}\exponentialE^{\operatorname{HurwitzZeta}(0, z, 1)}$$
 
-**Holds when** $z\in\C\setminus\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`53026a` · Fungrim entry ↗](https://fungrim.org/entry/53026a)
 
 ---
 
-$$\mathrm{HurwitzZeta}(1, a)=\tilde\infty$$
+$$\operatorname{HurwitzZeta}(1, a)=\tilde\infty$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`532f31` · Fungrim entry ↗](https://fungrim.org/entry/532f31)
 
 ---
 
-$$\mathrm{HurwitzZeta}(2, 1)=\frac{\pi^2}{6}$$
+$$\operatorname{HurwitzZeta}(2, 1)=\frac{\pi^2}{6}$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112196,70 +113912,70 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(-n, a)=-(\frac{\mathrm{BernoulliPolynomial}(n+1, a)}{n+1})$$
+$$\operatorname{HurwitzZeta}(-n, a)=-\frac{\operatorname{BernoulliPolynomial}(n+1, a)}{n+1}$$
 
-**Holds when** $n\in\N\land a\in\C$.
+**Holds when** $n\in\mathbb{N}\land a\in\mathbb{C}$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial; **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`5bdba2` · Fungrim entry ↗](https://fungrim.org/entry/5bdba2)
 
 ---
 
-$$\mathrm{HurwitzZeta}(2, a)=\mathrm{Hypergeometric3F2}(1, a, a, a+1, a+1, 1)/a^2$$
+$$\operatorname{HurwitzZeta}(2, a)=\operatorname{Hypergeometric3F2}(1, a, a, a+1, a+1, 1)/a^2$$
 
-**Holds when** $a\in\C\setminus\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`6419ac` · Fungrim entry ↗](https://fungrim.org/entry/6419ac)
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, \frac{1}{2}+n)=(2^{s}-1)\Zeta(s)-2^{s}(\sum_{k=0}^{n-1}((2k+1)^{s})^{-1})$$
+$$\operatorname{HurwitzZeta}(s, \frac{1}{2}+n)=(2^{s}-1)\zeta(s)-2^{s}(\sum_{k=0}^{n-1}\frac{1}{(2k+1)^{s}})$$
 
-**Holds when** $s\in\C\land n\in\N$.
+**Holds when** $s\in\mathbb{C}\land n\in\mathbb{N}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`6c3523` · Fungrim entry ↗](https://fungrim.org/entry/6c3523)
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, n)=\Zeta(s)-(\sum_{k=1}^{n-1}\frac{1}{k^{s}})$$
+$$\operatorname{HurwitzZeta}(s, n)=\zeta(s)-(\sum_{k=1}^{n-1}\frac{1}{k^{s}})$$
 
-**Holds when** $s\in\C\land n\in\N^*$.
+**Holds when** $s\in\mathbb{C}\land n\in\mathbb{N}^*$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`6e69fc` · Fungrim entry ↗](https://fungrim.org/entry/6e69fc)
 
 ---
 
-$$\mathrm{HurwitzZeta}(-n, 0)=-(\frac{\mathrm{BernoulliB}(n+1)}{n+1})$$
+$$\operatorname{HurwitzZeta}(-n, 0)=-\frac{\operatorname{BernoulliB}(n+1)}{n+1}$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`7dab87` · Fungrim entry ↗](https://fungrim.org/entry/7dab87)
 
 ---
 
-$$a\mapsto\mathrm{HurwitzZeta}(s, a)^{\prime}(a)=-(s\mathrm{HurwitzZeta}(s+1, a))$$
+$$(a\mapsto\operatorname{HurwitzZeta}(s, a))^{\prime}(a)=-(s\operatorname{HurwitzZeta}(s+1, a))$$
 
-**Holds when** $s\in\C\land s\notin\lbrace0, 1\rbrace\land a\in\C\land\Re(a)\gt0$.
+**Holds when** $s\in\mathbb{C}\land s\notin\lbrace0, 1\rbrace\land a\in\mathbb{C}\land\Re(a)\gt0$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`83065e` · Fungrim entry ↗](https://fungrim.org/entry/83065e)
 
 ---
 
-$$\mathrm{HurwitzZeta}(n, a)=\frac{(-1)^{n}\mathrm{PolyGamma}(n-1, a)}{(n-1)!}$$
+$$\operatorname{HurwitzZeta}(n, a)=\frac{(-1)^{n}}{(n-1)!}\operatorname{PolyGamma}(n-1, a)$$
 
-**Holds when** $n\in2..\infty\land a\in\C$.
+**Holds when** $n\in2..\infty\land a\in\mathbb{C}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`84196a` · Fungrim entry ↗](https://fungrim.org/entry/84196a)
 
 ---
 
-$$\mathrm{HurwitzZeta}(2, \frac{1}{2})=\frac{\pi^2}{2}$$
+$$\operatorname{HurwitzZeta}(2, \frac{1}{2})=\frac{\pi^2}{2}$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112267,16 +113983,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, \frac{1}{4})+\mathrm{HurwitzZeta}(s, \frac{3}{4})=2^{s}(2^{s}-1)\Zeta(s)$$
+$$\operatorname{HurwitzZeta}(s, \frac{1}{4})+\operatorname{HurwitzZeta}(s, \frac{3}{4})=2^{s}(2^{s}-1)\zeta(s)$$
 
-**Holds when** $s\in\C\land s\ne1$.
+**Holds when** $s\in\mathbb{C}\land s\ne1$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`8bbb6f` · Fungrim entry ↗](https://fungrim.org/entry/8bbb6f)
 
 ---
 
-$$\mathrm{HurwitzZeta}(3, \frac{1}{2})=7\Zeta(3)$$
+$$\operatorname{HurwitzZeta}(3, \frac{1}{2})=7\zeta(3)$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112284,7 +114000,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(2, \frac{3}{4})=\pi^2-8\operatorname{G}$$
+$$\operatorname{HurwitzZeta}(2, \frac{3}{4})=\pi^2-8\operatorname{G}$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112292,7 +114008,16 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(2, 2)=\frac{\pi^2}{6}-1$$
+$$\operatorname{HurwitzZeta}(s, a+N_{\mathrm{var}}, r)=\operatorname{HurwitzZeta}(s, a, r)+(-1)^{r+1}(\sum_{k=0}^{N_{\mathrm{var}}-1}\frac{\ln(a+k)^{r}}{(a+k)^{s}})$$
+
+**Holds when** $s\in\mathbb{C}\land a\in\mathbb{C}\land s\ne1\land(a\notin\mathbb{Z}_{\le0}\lor\Re(s)\lt0)\land N_{\mathrm{var}}\in\mathbb{N}^*\land r\in\mathbb{N}$.
+**Symbols:** **HurwitzZeta** — Hurwitz zeta function.
+Used by the Compute Engine for simplification.
+[`95e270` · Fungrim entry ↗](https://fungrim.org/entry/95e270)
+
+---
+
+$$\operatorname{HurwitzZeta}(2, 2)=\frac{\pi^2}{6}-1$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112300,25 +114025,25 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, 1)=\Zeta(s)$$
+$$\operatorname{HurwitzZeta}(s, 1)=\zeta(s)$$
 
-**Holds when** $s\in\C$.
+**Holds when** $s\in\mathbb{C}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`af23f7` · Fungrim entry ↗](https://fungrim.org/entry/af23f7)
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, \frac{1}{2})=(2^{s}-1)\Zeta(s)$$
+$$\operatorname{HurwitzZeta}(s, \frac{1}{2})=(2^{s}-1)\zeta(s)$$
 
-**Holds when** $s\in\C$.
+**Holds when** $s\in\mathbb{C}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`af7d3d` · Fungrim entry ↗](https://fungrim.org/entry/af7d3d)
 
 ---
 
-$$\mathrm{HurwitzZeta}(3, \frac{3}{4})=28\Zeta(3)-\pi^3$$
+$$\operatorname{HurwitzZeta}(3, \frac{3}{4})=28\zeta(3)-\pi^3$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112326,7 +114051,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(3, 1)=\Zeta(3)$$
+$$\operatorname{HurwitzZeta}(3, 1)=\zeta(3)$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112334,52 +114059,80 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, 2)=\Zeta(s)-1$$
+$$\operatorname{HurwitzZeta}(s, 2)=\zeta(s)-1$$
 
-**Holds when** $s\in\C$.
+**Holds when** $s\in\mathbb{C}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`b721b4` · Fungrim entry ↗](https://fungrim.org/entry/b721b4)
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, \frac{3}{2})=(2^{s}-1)\Zeta(s)-2^{s}$$
+$$\operatorname{HurwitzZeta}(s, a+N_{\mathrm{var}})=\operatorname{HurwitzZeta}(s, a)-(\sum_{n=0}^{N_{\mathrm{var}}-1}\frac{1}{(n+a)^{s}})$$
 
-**Holds when** $s\in\C$.
+**Holds when** $s\in\mathbb{C}\land a\in\mathbb{C}\land s\ne1\land(a\notin\mathbb{Z}_{\le0}\lor\Re(s)\lt0\lor s=0)\land N_{\mathrm{var}}\in\mathbb{N}^*$.
+**Symbols:** **HurwitzZeta** — Hurwitz zeta function.
+Used by the Compute Engine for simplification.
+[`bed7ee` · Fungrim entry ↗](https://fungrim.org/entry/bed7ee)
+
+---
+
+$$\operatorname{HurwitzZeta}(s, \frac{3}{2})=(2^{s}-1)\zeta(s)-2^{s}$$
+
+**Holds when** $s\in\mathbb{C}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`c6d6e2` · Fungrim entry ↗](https://fungrim.org/entry/c6d6e2)
 
 ---
 
-$$s\mapsto\mathrm{HurwitzZeta}(s, a)^{\prime}(s)=\mathrm{HurwitzZeta}(s, a, r)$$
+$$(s\mapsto\operatorname{HurwitzZeta}(s, a))^{(r)}(s)=\operatorname{HurwitzZeta}(s, a, r)$$
 
-**Holds when** $s\in\C\land s\ne1\land a\in\C\land\Re(a)\gt0\land r\in\N$.
+**Holds when** $s\in\mathbb{C}\land s\ne1\land a\in\mathbb{C}\land\Re(a)\gt0\land r\in\mathbb{N}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`d0d03b` · Fungrim entry ↗](https://fungrim.org/entry/d0d03b)
 
 ---
 
-$$\mathrm{HurwitzZeta}(0, a)=\frac{1}{2}-a$$
+$$\operatorname{HurwitzZeta}(s, a)=(\sum_{k=0}^{N_{\mathrm{var}}-1}\frac{1}{(a+k)^{s}}+\frac{(a+N_{\mathrm{var}})^{1-s}}{s-1}+\frac{\frac{1}{2}+\sum_{k=1}^{M}(\operatorname{BernoulliB}(2k)/(2k)!)(\operatorname{RisingFactorial}(s, 2k-1)/(a+N_{\mathrm{var}})^{2k-1})}{(a+N_{\mathrm{var}})^{s}})-\int_{N_{\mathrm{var}}}^{\infty}\!\frac{\operatorname{BernoulliPolynomial}(2M, t-\lfloor t\rfloor)}{(2M)!}\frac{\operatorname{RisingFactorial}(s, 2M)}{(a+t)^{s+2M}}\, \differentialD t$$
 
-**Holds when** $a\in\C$.
+**Holds when** $s\in\mathbb{C}\land s\ne1\land a\in\mathbb{C}\land N_{\mathrm{var}}\in\mathbb{N}^*\land M\in\mathbb{N}^*\land\Re(a+N_{\mathrm{var}})\gt0\land\Re((s+2M)-1)\gt0\land(a\notin\mathbb{Z}_{\le0}\lor\Re(s)\lt0\lor s=0)$.
+**Symbols:** **BernoulliPolynomial** — Bernoulli polynomial; **HurwitzZeta** — Hurwitz zeta function; **RisingFactorial** — Rising factorial.
+Used by the Compute Engine for simplification.
+**Reference:** [dx.doi.org](http://dx.doi.org/10.1007/s11075-014-9893-1)
+[`d25d10` · Fungrim entry ↗](https://fungrim.org/entry/d25d10)
+
+---
+
+$$\operatorname{HurwitzZeta}(0, a)=\frac{1}{2}-a$$
+
+**Holds when** $a\in\mathbb{C}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`d99808` · Fungrim entry ↗](https://fungrim.org/entry/d99808)
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, a)=\frac{\mathrm{HurwitzZeta}(s, \frac{a}{2})+\mathrm{HurwitzZeta}(s, \frac{a+1}{2})}{2^{s}}$$
+$$\operatorname{HurwitzZeta}(s, a)=\frac{\operatorname{HurwitzZeta}(s, \frac{a}{2})+\operatorname{HurwitzZeta}(s, \frac{a+1}{2})}{2^{s}}$$
 
-**Holds when** $s\in\C\land a\in\C\land s\ne1\land\Re(a)\gt0$.
+**Holds when** $s\in\mathbb{C}\land a\in\mathbb{C}\land s\ne1\land\Re(a)\gt0$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`ebc49c` · Fungrim entry ↗](https://fungrim.org/entry/ebc49c)
 
 ---
 
-$$\mathrm{HurwitzZeta}(3, \frac{1}{4})=28\Zeta(3)+\pi^3$$
+$$\operatorname{HurwitzZeta}(s, a+1)=\operatorname{HurwitzZeta}(s, a)-\frac{1}{a^{s}}$$
+
+**Holds when** $s\in\mathbb{C}\land a\in\mathbb{C}\land s\ne1\land(a\notin\mathbb{Z}_{\le0}\lor\Re(s)\lt0\lor s=0)$.
+**Symbols:** **HurwitzZeta** — Hurwitz zeta function.
+Used by the Compute Engine for simplification.
+[`ed4f6f` · Fungrim entry ↗](https://fungrim.org/entry/ed4f6f)
+
+---
+
+$$\operatorname{HurwitzZeta}(3, \frac{1}{4})=28\zeta(3)+\pi^3$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112387,7 +114140,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{HurwitzZeta}(3, \frac{5}{6})=91\Zeta(3)-2\sqrt{3}\pi^3$$
+$$\operatorname{HurwitzZeta}(3, \frac{5}{6})=91\zeta(3)-2\sqrt{3}\pi^3$$
 
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
@@ -112395,18 +114148,18 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{GammaLn}(z)=\mathrm{HurwitzZeta}(0, z, 1)+\frac{\ln(2\pi)}{2}$$
+$$\operatorname{GammaLn}(z)=\operatorname{HurwitzZeta}(0, z, 1)+\frac{\ln(2\pi)}{2}$$
 
-**Holds when** $z\in\C\setminus\Z_{\le0}$.
+**Holds when** $z\in\mathbb{C}\setminus\mathbb{Z}_{\le0}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`f3b870` · Fungrim entry ↗](https://fungrim.org/entry/f3b870)
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, 3)=\Zeta(s)-1-\frac{1}{2^{s}}$$
+$$\operatorname{HurwitzZeta}(s, 3)=\zeta(s)-1-\frac{1}{2^{s}}$$
 
-**Holds when** $s\in\C$.
+**Holds when** $s\in\mathbb{C}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
 Used by the Compute Engine for simplification.
 [`fc6fe0` · Fungrim entry ↗](https://fungrim.org/entry/fc6fe0)
@@ -112415,7 +114168,7 @@ Used by the Compute Engine for simplification.
 
 ## Multiple zeta values
 
-$$\mathrm{MultiZetaValue}(3, 3)=\frac{1}{2}(\Zeta(3)^2-\Zeta(6))$$
+$$\operatorname{MultiZetaValue}(3, 3)=\frac{1}{2}(\zeta(3)^2-\zeta(6))$$
 
 **Symbols:** **MultiZetaValue** — Multiple zeta value (MZV).
 Used by the Compute Engine for simplification.
@@ -112423,7 +114176,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{MultiZetaValue}(2, 2)=\frac{3\Zeta(4)}{4}$$
+$$\operatorname{MultiZetaValue}(2, 2)=\frac{3}{4}\zeta(4)$$
 
 **Symbols:** **MultiZetaValue** — Multiple zeta value (MZV).
 Used by the Compute Engine for simplification.
@@ -112431,7 +114184,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{MultiZetaValue}(2, 3)=\frac{9\Zeta(5)}{2}-2\Zeta(2)\Zeta(3)$$
+$$\operatorname{MultiZetaValue}(2, 3)=\frac{9}{2}\zeta(5)-2\zeta(2)\zeta(3)$$
 
 **Symbols:** **MultiZetaValue** — Multiple zeta value (MZV).
 Used by the Compute Engine for simplification.
@@ -112439,7 +114192,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{MultiZetaValue}(3, 2)=3\Zeta(2)\Zeta(3)-\frac{11\Zeta(5)}{2}$$
+$$\operatorname{MultiZetaValue}(3, 2)=3\zeta(2)\zeta(3)-\frac{11}{2}\zeta(5)$$
 
 **Symbols:** **MultiZetaValue** — Multiple zeta value (MZV).
 Used by the Compute Engine for simplification.
@@ -112447,7 +114200,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{MultiZetaValue}(a, b)+\mathrm{MultiZetaValue}(b, a)=\Zeta(a)\Zeta(b)-\Zeta(a+b)$$
+$$\operatorname{MultiZetaValue}(a, b)+\operatorname{MultiZetaValue}(b, a)=\zeta(a)\zeta(b)-\zeta(a+b)$$
 
 **Holds when** $a\in2..\infty\land b\in2..\infty$.
 **Symbols:** **MultiZetaValue** — Multiple zeta value (MZV).
@@ -112456,7 +114209,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{MultiZetaValue}(4, 2)=\Zeta(3)^2-\frac{4\Zeta(6)}{3}$$
+$$\operatorname{MultiZetaValue}(4, 2)=\zeta(3)^2-\frac{4}{3}\zeta(6)$$
 
 **Symbols:** **MultiZetaValue** — Multiple zeta value (MZV).
 Used by the Compute Engine for simplification.
@@ -112464,7 +114217,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{MultiZetaValue}(s, s)=\frac{1}{2}(\Zeta(s)^2-\Zeta(2s))$$
+$$\operatorname{MultiZetaValue}(s, s)=\frac{1}{2}(\zeta(s)^2-\zeta(2s))$$
 
 **Holds when** $s\in2..\infty$.
 **Symbols:** **MultiZetaValue** — Multiple zeta value (MZV).
@@ -112475,7 +114228,7 @@ Used by the Compute Engine for simplification.
 
 ## Riemann zeta function
 
-$$\mathrm{KeiperLiLambda}(0)=0$$
+$$\operatorname{KeiperLiLambda}(0)=0$$
 
 **Symbols:** **KeiperLiLambda** — Keiper-Li coefficient.
 Used by the Compute Engine for simplification.
@@ -112483,59 +114236,59 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{StieltjesGamma}(n, 1)=\mathrm{StieltjesGamma}(n)$$
+$$\operatorname{StieltjesGamma}(n, 1)=\operatorname{StieltjesGamma}(n)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **StieltjesGamma** — Stieltjes constant.
-Used by the Compute Engine for expansion.
+Used by the Compute Engine for simplification.
 [`51206a` · Fungrim entry ↗](https://fungrim.org/entry/51206a)
 
 ---
 
-$$\Zeta(-n)=\frac{(-1)^{n}\mathrm{BernoulliB}(n+1)}{n+1}$$
+$$\zeta(-n)=\frac{(-1)^{n}\operatorname{BernoulliB}(n+1)}{n+1}$$
 
-**Holds when** $n\in\Z\land n\ge0$.
+**Holds when** $n\in\mathbb{Z}\land n\ge0$.
 Used by the Compute Engine for simplification.
 [`51fd98` · Fungrim entry ↗](https://fungrim.org/entry/51fd98)
 
 ---
 
-$$\mathrm{RiemannZetaZero}(-n)=\overline{\mathrm{RiemannZetaZero}(n)}$$
+$$\operatorname{RiemannZetaZero}(-n)=\overline{\operatorname{RiemannZetaZero}(n)}$$
 
-**Holds when** $n\in\Z\land n\ne0$.
+**Holds when** $n\in\mathbb{Z}\land n\ne0$.
 **Symbols:** **RiemannZetaZero** — Nontrivial zero of the Riemann zeta function.
 Used by the Compute Engine for simplification.
 [`60c2ec` · Fungrim entry ↗](https://fungrim.org/entry/60c2ec)
 
 ---
 
-$$\mathrm{HurwitzZeta}(s, a)=\frac{1}{s-1}+\sum_{n=0}^{\infty}\frac{1}{n!}((-1)^{n}\mathrm{StieltjesGamma}(n, a)(s-1)^{n})$$
+$$\operatorname{HurwitzZeta}(s, a)=\frac{1}{s-1}+\sum_{n=0}^{\infty}\frac{(-1)^{n}}{n!}\operatorname{StieltjesGamma}(n, a)(s-1)^{n}$$
 
-**Holds when** $s\in\C\land a\in\C\land a\notin\Z_{\le0}$.
+**Holds when** $s\in\mathbb{C}\land a\in\mathbb{C}\land a\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function; **StieltjesGamma** — Stieltjes constant.
 Used by the Compute Engine for simplification.
 [`60c6da` · Fungrim entry ↗](https://fungrim.org/entry/60c6da)
 
 ---
 
-$$\mathrm{StieltjesGamma}(n, a+1)=\mathrm{StieltjesGamma}(n, a)-\frac{\ln(a)^{n}}{a}$$
+$$\operatorname{StieltjesGamma}(n, a+1)=\operatorname{StieltjesGamma}(n, a)-\frac{\ln(a)^{n}}{a}$$
 
-**Holds when** $n\in\N\land a\in\C\land a\notin\Z_{\le0}$.
+**Holds when** $n\in\mathbb{N}\land a\in\mathbb{C}\land a\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **StieltjesGamma** — Stieltjes constant.
 Used by the Compute Engine for simplification.
 [`687b4d` · Fungrim entry ↗](https://fungrim.org/entry/687b4d)
 
 ---
 
-$$\Zeta(\overline{s})=\overline{\Zeta(s)}$$
+$$\zeta(\overline{s})=\overline{\zeta(s)}$$
 
-**Holds when** $s\in\C\land s\ne1$.
+**Holds when** $s\in\mathbb{C}\land s\ne1$.
 Used by the Compute Engine for expansion.
 [`69348a` · Fungrim entry ↗](https://fungrim.org/entry/69348a)
 
 ---
 
-$$\mathrm{StieltjesGamma}(1, \frac{1}{2})=\mathrm{StieltjesGamma}(1)-2\operatorname{EulerGamma}\ln(2)-\ln(2)^2$$
+$$\operatorname{StieltjesGamma}(1, \frac{1}{2})=\operatorname{StieltjesGamma}(1)-2\operatorname{EulerGamma}\ln(2)-\ln(2)^2$$
 
 **Symbols:** **StieltjesGamma** — Stieltjes constant.
 Used by the Compute Engine for simplification.
@@ -112543,17 +114296,17 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\Zeta(2n)=\frac{(-1)^{n+1}\mathrm{BernoulliB}(2n)(2\pi)^{2n}}{2(2n)!}$$
+$$\zeta(2n)=\frac{(-1)^{n+1}\operatorname{BernoulliB}(2n)(2\pi)^{2n}}{2(2n)!}$$
 
-**Holds when** $n\in\Z\land n\ge1$.
+**Holds when** $n\in\mathbb{Z}\land n\ge1$.
 Used by the Compute Engine for simplification.
 [`72ccda` · Fungrim entry ↗](https://fungrim.org/entry/72ccda)
 
 ---
 
-$$\Zeta(s)=(\sum_{k=1}^{N_{var}-1}\frac{1}{k^{s}}+\frac{N_{var}^{1-s}}{s-1}+\frac{\frac{1}{2}+\sum_{k=1}^{M}(\mathrm{BernoulliB}(2k)\mathrm{RisingFactorial}(s, 2k-1))/((2k)!N_{var}^{2k-1})}{N_{var}^{s}})-\int_{N_{var}}^{\infty}\!\frac{\mathrm{BernoulliPolynomial}(2M, t-\lfloor t\rfloor)\mathrm{RisingFactorial}(s, 2M)}{(2M)!t^{s+2M}}\, \mathrm{d}t$$
+$$\zeta(s)=(\sum_{k=1}^{N_{\mathrm{var}}-1}\frac{1}{k^{s}}+\frac{N_{\mathrm{var}}^{1-s}}{s-1}+\frac{\frac{1}{2}+\sum_{k=1}^{M}(\operatorname{BernoulliB}(2k)/(2k)!)(\operatorname{RisingFactorial}(s, 2k-1)/N_{\mathrm{var}}^{2k-1})}{N_{\mathrm{var}}^{s}})-\int_{N_{\mathrm{var}}}^{\infty}\!\frac{\operatorname{BernoulliPolynomial}(2M, t-\lfloor t\rfloor)}{(2M)!}\frac{\operatorname{RisingFactorial}(s, 2M)}{t^{s+2M}}\, \differentialD t$$
 
-**Holds when** $s\in\C\land s\ne1\land N_{var}\in\Z\land M\in\Z\land\Re((s+2M)-1)\gt0\land N_{var}\ge1\land M\ge1$.
+**Holds when** $s\in\mathbb{C}\land s\ne1\land N_{\mathrm{var}}\in\mathbb{Z}\land M\in\mathbb{Z}\land\Re((s+2M)-1)\gt0\land N_{\mathrm{var}}\ge1\land M\ge1$.
 **Symbols:** **BernoulliPolynomial** — Bernoulli polynomial; **RisingFactorial** — Rising factorial.
 Used by the Compute Engine for simplification.
 **References:**
@@ -112563,7 +114316,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{StieltjesGamma}(0, 1)=\mathrm{StieltjesGamma}(0)=\operatorname{EulerGamma}$$
+$$\operatorname{StieltjesGamma}(0, 1)=\operatorname{StieltjesGamma}(0)=\operatorname{EulerGamma}$$
 
 **Symbols:** **StieltjesGamma** — Stieltjes constant.
 Used by the Compute Engine for simplification.
@@ -112571,32 +114324,32 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\Zeta(2)=\frac{\pi^2}{6}$$
+$$\zeta(2)=\frac{\pi^2}{6}$$
 
 Used by the Compute Engine for simplification.
 [`a01b6e` · Fungrim entry ↗](https://fungrim.org/entry/a01b6e)
 
 ---
 
-$$\Zeta(s)=\frac{1}{s-1}+\sum_{n=0}^{\infty}\frac{1}{n!}((-1)^{n}\mathrm{StieltjesGamma}(n)(s-1)^{n})$$
+$$\zeta(s)=\frac{1}{s-1}+\sum_{n=0}^{\infty}\frac{(-1)^{n}}{n!}\operatorname{StieltjesGamma}(n)(s-1)^{n}$$
 
-**Holds when** $s\in\C$.
+**Holds when** $s\in\mathbb{C}$.
 **Symbols:** **StieltjesGamma** — Stieltjes constant.
 Used by the Compute Engine for simplification.
 [`b1a2e1` · Fungrim entry ↗](https://fungrim.org/entry/b1a2e1)
 
 ---
 
-$$\mathrm{StieltjesGamma}(0, a)=-\mathrm{Digamma}(a)$$
+$$\operatorname{StieltjesGamma}(0, a)=-\operatorname{Digamma}(a)$$
 
-**Holds when** $a\in\C\land a\notin\Z_{\le0}$.
+**Holds when** $a\in\mathbb{C}\land a\notin\mathbb{Z}_{\le0}$.
 **Symbols:** **StieltjesGamma** — Stieltjes constant.
 Used by the Compute Engine for expansion.
 [`b6808d` · Fungrim entry ↗](https://fungrim.org/entry/b6808d)
 
 ---
 
-$$\mathrm{KeiperLiLambda}(1)=(\frac{\operatorname{EulerGamma}}{2}+1)-\frac{\ln(4\pi)}{2}$$
+$$\operatorname{KeiperLiLambda}(1)=(\frac{\operatorname{EulerGamma}}{2}+1)-\frac{\ln(4\pi)}{2}$$
 
 **Symbols:** **KeiperLiLambda** — Keiper-Li coefficient.
 Used by the Compute Engine for simplification.
@@ -112604,18 +114357,18 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\mathrm{KeiperLiLambda}(n)=\frac{1}{n!}(s\mapsto\ln(2\mathrm{RiemannXi}(s/(s-1)))^{\prime}(0))$$
+$$\operatorname{KeiperLiLambda}(n)=\frac{1}{n!}(s\mapsto\ln(2\operatorname{RiemannXi}(s/(s-1))))^{(n)}(0)$$
 
-**Holds when** $n\in\N$.
+**Holds when** $n\in\mathbb{N}$.
 **Symbols:** **KeiperLiLambda** — Keiper-Li coefficient.
 Used by the Compute Engine for simplification.
 [`fcab61` · Fungrim entry ↗](https://fungrim.org/entry/fcab61)
 
 ---
 
-$$\Zeta(-2n)=0$$
+$$\zeta(-2n)=0$$
 
-**Holds when** $n\in\N^*$.
+**Holds when** $n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
 `zeta-trivial-zeros` · _curated identity (not in the upstream Fungrim corpus)_
 
@@ -112631,49 +114384,49 @@ Source: https://epsil.dev/compute-engine/reference/fungrim/
 
 The Compute Engine ships a library of **special-function identities** derived from the [Fungrim](https://fungrim.org/) "Mathematical Functions Grimoire". These identities drive symbolic simplification, expansion, and equation solving for functions such as the elliptic integrals, Jacobi theta functions, Bessel functions, the Riemann zeta function, and many more.
 
-This reference catalogues the **1434 identities** behind the engine's **1444 Fungrim rules** (a few identities back both a simplification and a solving rule), organized into the areas below. Each identity shows the formula, the conditions under which it holds, the symbols it involves, how the engine uses it, and a link to the authoritative upstream Fungrim entry (whose page carries the full prose description, proof sketch, and references).
+This reference catalogues the **1490 identities** behind the engine's **1500 Fungrim rules** (a few identities back both a simplification and a solving rule), organized into the areas below. Each identity shows the formula, the conditions under which it holds, the symbols it involves, how the engine uses it, and a link to the authoritative upstream Fungrim entry (whose page carries the full prose description, proof sketch, and references).
 
 :::info[Generated reference]
-This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `9ac399f742e3`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
+This page is generated from the compiled Fungrim artifact by `scripts/fungrim/gen-reference-doc.ts` (upstream snapshot `6d46503fddb5`, translator `grim2mathjson 0.1.0`). Do not edit it by hand. The corpus is MIT-licensed; see `data/fungrim/LICENSE`.
 :::
 
 ## Areas
 
-### [Elementary functions](/compute-engine/reference/fungrim-elementary/) (210)
+### [Elementary functions](/compute-engine/reference/fungrim-elementary/) (231)
 
-Exponential function (16) · Golden ratio (5) · Inverse tangent (44) · Lambert W-function (15) · Natural logarithm (11) · Pi (4) · Powers (7) · Sinc function (24) · Sine (59) · Square roots (25)
+Exponential function (16) · Golden ratio (5) · Inverse tangent (54) · Lambert W-function (20) · Natural logarithm (11) · Pi (4) · Powers (7) · Sinc function (25) · Sine (61) · Square roots (28)
 
 ### [Complex numbers](/compute-engine/reference/fungrim-complex/) (36)
 
 Complex parts (21) · Complex plane (3) · Imaginary unit (12)
 
-### [Gamma and related functions](/compute-engine/reference/fungrim-gamma/) (162)
+### [Gamma and related functions](/compute-engine/reference/fungrim-gamma/) (163)
 
-Barnes G-function (27) · Beta function (13) · Digamma function (66) · Factorials and binomial coefficients (32) · Gamma function (24)
+Barnes G-function (27) · Beta function (14) · Digamma function (66) · Factorials and binomial coefficients (32) · Gamma function (24)
 
-### [Orthogonal polynomials](/compute-engine/reference/fungrim-orthogonal-polynomials/) (74)
+### [Orthogonal polynomials](/compute-engine/reference/fungrim-orthogonal-polynomials/) (78)
 
-Chebyshev polynomials (51) · Gaussian quadrature (1) · Legendre polynomials (22)
+Chebyshev polynomials (55) · Gaussian quadrature (1) · Legendre polynomials (22)
 
-### [Bessel and hypergeometric functions](/compute-engine/reference/fungrim-bessel-hypergeometric/) (115)
+### [Bessel and hypergeometric functions](/compute-engine/reference/fungrim-bessel-hypergeometric/) (128)
 
-Airy functions (9) · Bessel functions (57) · Confluent hypergeometric functions (11) · Coulomb wave functions (10) · Error functions (12) · Gauss hypergeometric function (16)
+Airy functions (9) · Bessel functions (58) · Confluent hypergeometric functions (13) · Coulomb wave functions (20) · Error functions (12) · Gauss hypergeometric function (16)
 
-### [Elliptic integrals](/compute-engine/reference/fungrim-elliptic-integrals/) (304)
+### [Elliptic integrals](/compute-engine/reference/fungrim-elliptic-integrals/) (322)
 
-Arithmetic-geometric mean (28) · Carlson symmetric elliptic integrals (183) · Legendre elliptic integrals (80) · Weierstrass elliptic functions (13)
+Arithmetic-geometric mean (32) · Carlson symmetric elliptic integrals (195) · Legendre elliptic integrals (82) · Weierstrass elliptic functions (13)
 
 ### [Modular forms and theta functions](/compute-engine/reference/fungrim-modular-theta/) (318)
 
 Dedekind eta function (23) · Illustrations of Eisenstein series (41) · Jacobi theta functions (206) · Modular j-invariant (21) · Modular lambda function (27)
 
-### [Zeta and L-functions](/compute-engine/reference/fungrim-zeta/) (80)
+### [Zeta and L-functions](/compute-engine/reference/fungrim-zeta/) (77)
 
-Dirichlet characters (15) · Hurwitz zeta function (41) · Multiple zeta values (7) · Riemann zeta function (17)
+Dirichlet characters (8) · Hurwitz zeta function (45) · Multiple zeta values (7) · Riemann zeta function (17)
 
-### [Number theory](/compute-engine/reference/fungrim-number-theory/) (70)
+### [Number theory](/compute-engine/reference/fungrim-number-theory/) (72)
 
-Greatest common divisor (56) · Prime numbers (1) · Totient function (13)
+Greatest common divisor (58) · Prime numbers (1) · Totient function (13)
 
 ### [Combinatorial and integer sequences](/compute-engine/reference/fungrim-sequences/) (65)
 
