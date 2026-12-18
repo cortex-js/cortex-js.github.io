@@ -1095,6 +1095,11 @@ Joining that call with `[3]` using `ListJoin` gives a promised length of
 `3`. When a bound depends on an unavailable value, the length can remain
 unknown.
 
+The same calculation works for a named helper when the engine can read
+its function definition. With `f(lo, hi) = T[lo..hi]` and `T: list<real>`,
+`ListJoin(f(2, 3), f(1, 3))` has `staticShape.count` equal to `5` even
+when the host has yet to supply `T`.
+
 A call of a function that returns a list has no value before it is evaluated,
 but its type gives its shape:
 
@@ -1533,6 +1538,14 @@ console.log(ce.parse('\\ln(\\text{a}) + 2').evaluate().json);
 A **collection** is the exception: an error among its elements stays in place,
 because a collection containing an error is still a well-formed collection.
 
+When a scalar condition is undecided, `If` and `Which` can keep a pure
+selection symbolic. If a branch or a later guard that would have to wait
+has a known impure effect, evaluation returns an `incompatible-type` error
+at the condition (expected `boolean`). Neither branch runs. A branch may
+update a temporary it declares. A write to an enclosing variable, output
+or a random draw requires a decision. To delay such work, put it in a
+function and call it once the condition can be decided.
+
 An operand that is never evaluated cannot propagate anything. In a selection —
 `["If"]`, `["Which"]` — or behind a short-circuit operator — `["And"]`,
 `["Or"]` — the branch that is not taken is **dead code**, and an error inside it
@@ -1668,6 +1681,36 @@ Name binding is done during canonicalization. If name binding failed, the
 <ReadMore path="/compute-engine/guides/expressions/#errors" > Read more about the
 <strong>errors</strong> <Icon name="chevron-right-bold" /></ReadMore>
 
+### Rechecking a boxed error
+
+A valid reference to a variable reads its current value when you evaluate
+the expression. But if boxing replaced an argument with an error, changing
+the variable leaves that error in place. Keep the original input so you can
+parse it again.
+
+```js
+ce.declare("n", "string | number");
+ce.assign("n", ce.string("abc"));
+const source = "n-1";
+const expr = ce.parse(source);
+
+ce.assign("n", 4);
+expr.isValid;                           // false
+expr.evaluate().operator;               // "Error"
+ce.parse(source).evaluate().toString(); // "3"
+```
+
+For MathJSON, call `ce.expr(originalMathJSON)` again. The boxed expression's
+`.json` already contains the error. Boxing can also choose an operator based
+on the types available at the time. For example, absolute value bars around
+a string become a character count. Rebox the original input to choose the
+operator again after a [change of type](/compute-engine/guides/symbols/#migrating-existing-assignments).
+
+Replacing a function can change which arguments it accepts. If a boxed
+call failed because `m` held `1.5` at an integer parameter, replacing the
+function body while keeping that integer parameter preserves the error.
+A replacement that accepts real numbers can make the call valid again.
+
 ### Bound Variables and Assigned Values
 
 Some operators **bind** a variable of their own: `D`, `Integrate`, `Limit`,
@@ -1685,9 +1728,42 @@ ce.parse('\\int x^2 \\,dx').evaluate().print();
 // ➔ x^3/3     (not 125/3)
 ```
 
-Every **other** symbol in the expression is **free**: its value always applies
-under evaluation. So with `a := 3` as well, `\frac{d}{dx}(a\,x^2)` is `6x` —
-the free `a` resolves, the bound `x` does not.
+Symbolic `D` and `Integrate` keep free names literal too. With `a := 3`,
+the derivative of `a·x²` with respect to `x` is `2a·x`. Write `Evaluate(a)`
+in the formula to use the value of `a` and get `6x`.
+
+The variable position in `D`, `Integrate`, `Series` and the explicit
+variable form of `Limit` accepts a computed symbol. In a fresh engine,
+after `ce.assign('v', 'x')`, the derivative
+`['D', ['Power', 'x', 3], 'v']` is zero. Write
+`['D', ['Power', 'x', 3], ['Evaluate', 'v']]` to differentiate with
+respect to `x` and get `3x^2`. The engine reads `v` before it binds `x`.
+
+In `Solve`, `NSolve` and `JacobianMatrix`, use `Evaluate` to read a list
+of variables. After `ce.assign('vs', ce.box(['List', 'y', 'x']))`,
+`['JacobianMatrix', ['Multiply', 'x', 'y'], 'vs']` gives `[0]` because
+the variable is `vs`. Passing `['Evaluate', 'vs']` as the second operand
+gives `[x, y]`, the derivatives in the order `y`, `x`. A literal list
+can contain a request for one name, as in `['List', 'x', ['Evaluate', 'v']]`.
+
+The target of `ReplaceAll` also accepts an explicit request. With
+`x` assigned 3, `['ReplaceAll', ['Power', 'x', 2], ['Rule', 'x', 5]]`
+gives 25. Wrapping the target in `['Evaluate', ['Power', 'x', 2]]`
+gives 9 because the rule sees the value of the power.
+
+Escapes work inside the target and the pattern, before canonicalization.
+`Evaluate` inserts a value. `ReleaseHold` splices one layer of syntax.
+For example, with `x` still assigned 3, a target of
+`['ReleaseHold', ['Hold', ['Power', 'x', 2]]]` lets the rule replace
+`x` and gives 25. A stored `Rule` prepares its pattern once.
+
+Function parameters follow the same rule. To match the argument bound to
+`e`, use `['Evaluate', 'e']` as the target. A parameter on the left of
+a rule also needs `Evaluate` to supply its value as the pattern.
+
+To keep the result unevaluated, put `Hold` around the target. For example,
+`['ReplaceAll', ['Hold', ['Power', 'x', 2]], ['Rule', 'x', 3]]` gives
+`['Hold', ['Power', 3, 2]]`. Use `ReleaseHold` when ready to evaluate it.
 
 An integral with no limits and no written variable is the exception. Its
 variables are the symbols of the integrand that have **no** value, so a symbol
@@ -1703,84 +1779,42 @@ ce.box(['Integrate', ['Power', 'x', 2], 'x']).evaluate().print();
 // ➔ 1/3 * x^3
 ```
 
-`D`, `Integrate`, `Limit` and `Series` work on a formula, and their variable is
-a variable of that formula. When a free symbol holds a formula in that
-variable, they work on its value, and the variable's name in the value denotes
-their variable. `ND`, `NIntegrate` and `NLimit` read the body of their function
-argument in the same way. `Sum`, `Product` and the other operators that iterate
-over an index do not: their index does not reach into the value of another
-symbol, also when the sum is the operand of `D` or `Integrate`.
+### Using a stored formula
+
+A name in a symbolic derivative or integral denotes the written symbol.
+Use `Evaluate` to insert the value of a variable or a function parameter.
+These examples start with a fresh engine.
 
 ```js
 ce.assign('G', ce.parse('\\sin(x)'));
-ce.parse('\\frac{d}{dx} G').evaluate().print();
+ce.box(['D', 'G', 'x']).evaluate().print();
+// ➔ 0
+ce.box(['D', ['Evaluate', 'G'], 'x']).evaluate().print();
 // ➔ cos(x)
-
-ce.parse('\\int G \\,dx').evaluate().print();
+ce.box(['Integrate', 'G', 'x']).evaluate().print();
+// ➔ G * x
+ce.box(['Integrate', ['Evaluate', 'G'], 'x']).evaluate().print();
 // ➔ -cos(x)
-
-ce.parse('\\lim_{x \\to 0} G').evaluate().print();
-// ➔ 0
-
-ce.box(['ND', ['Function', 'G', 'x'], 1]).N().print();
-// ➔ 0.5403023058595877
-
-ce.box(['NIntegrate', ['Function', 'G', 'x'], 0, 1]).N().print();
-// ➔ 0.45969769413186035
-
-ce.parse('\\sum_{x=1}^{3} G').evaluate().print();
-// ➔ 3sin(x)
-
-ce.parse('\\int_0^1 \\left(\\sum_{x=1}^{3} G\\right) dx').evaluate().print();
-// ➔ 3 - 3cos(1)
 ```
 
-A symbol that holds a formula can also be the whole operand, with no variable
-written. The operand is then read as the formula, and the variable is chosen
-from the symbols of the formula, as for a formula written in place. A symbol
-that names a function (`Sin`, or `g` after `g(t) := t^2`) keeps its meaning:
-its parameter is the variable.
+When you omit the differentiation variable, the engine looks at the
+prepared formula. `D(G)` differentiates `G` with respect to itself
+and gives `1`.
+
+`Evaluate` reads the value before the calculus operator binds its
+variable. To preserve a formula even when its variables have values,
+store it with `Hold` and splice it with `ReleaseHold`.
 
 ```js
-ce.parse('\\int_0^1 G').N().print();
-// ➔ 0.45969769413186035 ± 0.00000000000000041
-
-ce.parse('\\int G').evaluate().print();
-// ➔ -cos(x)
-
-ce.box(['Limit', 'G', 0]).evaluate().print();
-// ➔ 0
-
-ce.box(['ND', 'G', 1]).N().print();
-// ➔ 0.5403023058595877
-
-ce.box(['NIntegrate', 'G', 0, 1]).N().print();
-// ➔ 0.45969769413186035
+ce.assign('x', 5);
+ce.assign('p', ce.box(['Hold', ['Power', 'x', 2]]));
+ce.box(['D', ['ReleaseHold', 'p'], 'x']).evaluate().print();
+// ➔ 2x
 ```
 
-The same applies when the symbol is a part of the operand. A symbol that holds
-a formula is not chosen as the variable: the variable is chosen from the
-symbols of its formula and the other symbols of the operand. Assign the
-formula before you parse or box the expression, because the variable is
-chosen at that time.
-
-```js
-ce.parse('\\int_0^1 G + x').evaluate().print();
-// ➔ 3/2 - cos(1)
-
-ce.box(['ND', ['Multiply', 2, 'G'], 1]).N().print();
-// ➔ 1.0806046117191754
-```
-
-When the symbol is read inside an inner integral, limit or derivative, that
-operator uses the variable of the formula, and an outer operator with no
-variable written chooses its variable from the other symbols. In this double
-integral, the inner integral is over `x` and the outer integral is over `y`:
-
-```js
-ce.parse('\\int_0^1\\int_0^1 G y').evaluate().print();
-// ➔ 1/2 - 1/2 * cos(1)
-```
+`Limit`, `Series`, `ND`, `NIntegrate` and `NLimit` still look up
+stored formulas. With `G` defined as above, `ND(G, 1)` computes
+the slope of the sine function at 1.
 
 `D`, `Integrate`, `Limit`, `Solve` and `NSolve` read the body of a function
 that the formula calls in the same way: a symbol of the body with the name of
@@ -1864,8 +1898,8 @@ ce.withValues({ a: 1 }, () => ce.parse('f(2)').evaluate()).print();
 // ➔ 3
 ```
 
-A value is checked as `ce.assign()` checks it: a value that the declared type
-of the symbol does not admit throws. The value `undefined` gives the symbol no
+`ce.withValues()` checks each value as `ce.assign()` does and throws if a
+value is incompatible. The value `undefined` gives the symbol no
 value while `fn` runs, but a value that an assumption gives
 (`ce.assume(ce.parse('a = 3'))`) still applies. A constant, a symbol bound to a
 function definition, a value that is a function, and a value that `ce.assign()`
@@ -2195,7 +2229,7 @@ flowchart TD
   canon -- no --> err["error: canonicalize first"]
   canon -- yes --> lazy{"f is lazy?"}
   lazy -- yes --> assoc
-  lazy -- no --> args["evaluate each argument, left to right<br/>a held argument, or a Hold, stays symbolic<br/>a Sequence result is spliced in; an empty one is dropped"]
+  lazy -- no --> args["evaluate each argument, left to right<br/>a quotation runs only its escapes<br/>a Sequence result is spliced in; an empty one is dropped"]
   args --> assoc{"f is associative?"}
   assoc -- yes --> flat["flatten: f(f(a, b), c) → f(a, b, c)"]
   assoc -- no --> apply
@@ -2215,14 +2249,30 @@ flowchart TD
       function. If it wasn't held, the result of evaluating the expression would
       be used, not the symbolic expression.
 
-      Alternatively, using the `Hold` function will prevent its argument from
-      being evaluated. Conversely, the `ReleaseHold` function will force an
-      evaluation.
+      `Hold` quotes its argument. Active escapes run once, in written
+      order, when the quotation is constructed. A nested quotation keeps
+      its own escapes for later. `Evaluate` inserts the computed value.
+      For example, `["Hold", ["Add", 1, ["Evaluate", ["Add", 2, 3]]]]`
+      gives `["Hold", ["Add", 1, 5]]`. A call to `ReleaseHold` inside
+      that syntax inserts the contents of a quotation without running
+      them. The same rules apply inside either argument of `IsSame`.
 
-      `IsSame` compares its arguments as written, so
-      `["IsSame", ["Add", 1, 1], 2]` is `False`. An argument of `IsSame`
-      wrapped in `ReleaseHold` or `Evaluate` is evaluated before the
-      comparison: `["IsSame", ["Evaluate", ["Add", 1, 1]], 2]` is `True`.
+      Assignment and function return preserve the names in a quotation.
+      With `x` assigned 3, `["Hold", ["List", "x", ["Evaluate", "x"]]]`
+      gives `["Hold", ["List", "x", 3]]`. On release, the first element
+      uses the binding of `x` in the releasing scope.
+
+      The free variables of a quotation are the names read by its
+      active escapes. For example, `["Hold", ["Add", "x", ["Evaluate",
+      "y"]]]` has the free variable `y` when both names are unassigned.
+      Use `.symbols` to inspect all names. Explicit `.subs()` can also
+      replace a name in quoted syntax.
+
+      In a value argument, `ReleaseHold` releases one layer and evaluates
+      the contents. For example, `["Tuple", 0, ["ReleaseHold", ["Hold",
+      ["Add", 2, 3]]]]` evaluates to `["Tuple", 0, 5]`.
+      `Same` evaluates each argument once and compares the resulting values.
+
       Another lazy function, such as `Block` or `Sum`, evaluates such an
       argument itself, when it evaluates its other arguments: after the
       statements before it, or for each value of the index.
@@ -2308,7 +2358,7 @@ most powerful and most expensive:
 
 | Tier | Method | Operator | Notation | Answers |
 | :--- | :--- | :--- | :--- | :--- |
-| Syntactic | `isSame()` | `Same` | `===`, `≣` (Epsil) | Always `True` or `False` |
+| Structural | `isSame()` | `Same` on values, `IsSame` on syntax | `===`, `isSame(a, b)` (Epsil) | `True` or `False` for present, valid operands |
 | Arithmetic | `isEqual()` | `Equal` | `=`, `==` (Epsil) | `True`, `False`, or undetermined |
 | Identity | `isIdenticallyEqual()` | `IdenticallyEqual` | `\equiv`, `≡` | `True`, `False`, or undetermined |
 
@@ -2318,8 +2368,24 @@ Each tier answers a different question: "are these the same expression?",
 "do these have the same value?", and "are these the same function of their
 free variables?".
 
-The operator, its LaTeX/Epsil notation and its JavaScript method share the
-same semantics at each tier.
+For structural equality, choose what to compare.
+
+- `Same` (Epsil `===`) evaluates each operand once from left to right and
+  compares the resulting values. A list counts as one value.
+- `IsSame` (Epsil `isSame(a, b)`) compares expressions as written. This
+  includes names of parameters and loop variables. Inside either operand,
+  `Evaluate` inserts a value and `ReleaseHold` splices quoted syntax. For
+  example, `["IsSame", ["ReleaseHold", ["Hold", ["Add", 1, 2]]], 3]`
+  gives `False` because the left side is the written sum.
+- The JavaScript method `lhs.isSame(rhs)` compares the two expressions you
+  give it, without evaluating them.
+
+With `x` assigned the value `3`, `["Same", "x", 3]` evaluates to `True` and
+`["IsSame", "x", 3]` to `False`. To compare canonical forms without reading
+assignments, use `canonicalForm(Hold(x + 0)) === Hold(x)` in Epsil. It gives
+`true` because canonicalization removes the zero and returns `Hold(x)`.
+For a stored quotation, `canonicalForm(evaluate(h))` works on the contents
+as stored. Any substitutions made during assignment have already occurred.
 
 ### Syntactic Equality: `isSame()`
 
@@ -2625,8 +2691,8 @@ that require evaluation, such as `\sin(\pi)`.
 | `lhs.match(rhs) !== null`                | Pattern match                          |
 | `ce.expr(["Equal", lhs, rhs]).evaluate()` | Synonym for `lhs.isEqual(rhs)`                |
 | `ce.expr(["IdenticallyEqual", lhs, rhs]).evaluate()` | Synonym for `lhs.isIdenticallyEqual(rhs)` |
-| `ce.expr(["IsSame", lhs, rhs]).evaluate()` | Synonym for `lhs.isSame(rhs)`, comparing the operands as written (they are not canonicalized). An operand wrapped in `Evaluate` is compared by its value: `["IsSame", ["Evaluate", ["Add", 1, 1]], 2]` is `True` |
-| `ce.expr(["Same", lhs, rhs]).evaluate()`  | Synonym for `lhs.isSame(rhs)` (Epsil `===`). Always decides. In the body of a function literal or a binder (`Sum`, a loop), a parameter or a binder variable is replaced by its argument first, so `["Any", ["List", 1, 2, 3], ["Function", ["Same", "e", 2], "e"]]` is `True`. |
+| `ce.expr(["IsSame", lhs, rhs]).evaluate()` | Compares the supplied syntax. `Evaluate` inserts a value. `ReleaseHold` splices syntax. |
+| `ce.expr(["Same", lhs, rhs]).evaluate()` | Compares the evaluated values structurally (Epsil `===`). |
 
 </div>
 
@@ -4475,32 +4541,55 @@ ce.infer([ce.parse("u + 1")]);
 An expression reads a declaration made after it was created: after
 `ce.declare("x", "string")`, the `x` of `expr` above has the type `string`.
 
-An inferred type can be adjusted later as further information is provided.
-However, if the type is provided in the declaration, the type cannot be
-changed later.
+## Migrating existing assignments
 
+If your code reuses a name for different kinds of values, check the **second
+assignment**. The first value assigned with `ce.assign()` establishes the
+variable's type, even if an earlier use suggested a different type. Compatible
+changes are still allowed. For example, assigning `4` and then `4.5` widens
+the numeric type.
 
+```js
+ce.assign("n", ce.string("abc"));
+ce.assign("n", 4); // throws TypeCompatibilityError
+```
+
+The failed assignment leaves `n` holding `"abc"`. Evaluating a MathJSON
+`Assign` expression reports an `incompatible-type` error in the result.
+
+**If both kinds of value are intentional**, declare a union before the first
+assignment. In a fresh scope, write
+
+```js
+ce.declare("n", "string | number");
+ce.assign("n", ce.string("abc"));
+ce.assign("n", 4);
+```
+
+**If the name now means something different**, remove its binding in the
+current scope and start again.
+
+```js
+ce.undeclare("n");
+ce.assign("n", 4);
+```
+
+`ce.undeclare()` requires a local binding. If an enclosing scope also
+declares the name, its declaration becomes visible again.
+
+If an expression already contains a type error, [box the original input
+again](/compute-engine/guides/evaluate/#rechecking-a-boxed-error) to check it
+against the new binding.
 
 ## Forgetting a Symbol
 
-**To _reset_ what is known about a symbol** use the `ce.forget()` function.
+Use `ce.assign("n", undefined)` to clear the value while keeping the type.
+Use `ce.forget("n")` to also remove [assumptions](/compute-engine/guides/assumptions/)
+about `n` in the current scope. Both keep the declaration, so neither lets you
+switch from a string to a number.
 
-The `ce.forget()` function will remove any
-[assumptions](/compute-engine/guides/assumptions) associated with a symbol, and
-remove its value. However, the symbol will remain declared, since other
-expressions may depend on it.
-
-**To forget about a specific symbol**, pass the name of the symbol as an
-argument to `ce.forget()`.
-
-**To forget about all the symbols in the current scope**, use `ce.forget()`
-without any arguments.
-
-:::info[Note]
-Note that only symbols in the current scope are forgotten. If assumptions about
-the symbol existed in a previous scope, those assumptions will be in effect when
-returning to the previous scope.
-:::
+With no arguments, `ce.forget()` clears assumptions in the current scope.
+Assigned values remain in place.
 
 ## Temporary Names
 
@@ -4719,12 +4808,14 @@ console.log(ce.parse("s").evaluate());
 // ➔ s + 1
 ```
 
-**To store an expression as inert data**, without capturing or resolving
-anything, wrap it in `Hold`: the value of the symbol is then the held
-expression itself, which stays unchanged under evaluation.
+**To store an expression as inert data**, use `ce.hold(body)`. This
+also preserves literal `Evaluate` and `ReleaseHold` calls in saved data.
+For a saved MathJSON quotation `["Hold", body]`, pass the body alone.
+To run the constructor and its escapes, use
+`ce.box(["Hold", body]).evaluate()`.
 
 ```js
-ce.assign("a", ce.box(["Hold", ["Add", "p", 5]]));
+ce.assign("a", ce.hold(["Add", "p", 5]));
 ce.parse("p := 2").evaluate();
 console.log(ce.parse("a").evaluate());
 // ➔ Hold(p + 5)
@@ -4992,6 +5083,17 @@ A call with a symbol in its arguments stays as it is: `Out(n)`, also when `n`
 has a value. So does a call of a function that is not pure (`pure: false`, or declared with an
 effect), and a call whose handler returns `undefined`, `NaN` or an error.
 
+`D`, `Integrate`, `Solve` and `Limit` do not run the handler of a function that
+is not pure: when their operand calls one, directly or in the body of a user
+function, they stay unevaluated. `NIntegrate` and `NLimit` still evaluate the
+function at sample points.
+
+```js
+ce.declare("Out", { signature: "(integer) -> any", pure: false, evaluate: () => ce.parse("x^2") });
+ce.box(["D", ["Multiply", "x", ["Out", 2]], "x"]).evaluate().toString();
+// ➔ D(x * Out(2), x)
+```
+
 **A handler must not evaluate the expression that contains its call**, for
 example an expression that your code keeps in a variable. The engine does not
 detect this, and the result is not specified. With `evaluateAsync()`, the
@@ -5095,10 +5197,9 @@ and `isNumber()` guards — the same narrowing the `Power` handler uses.
 **`expression.ops[i]` is not always the provenance of `args[i]`.** The
 evaluated arguments are produced by a pass that reindexes them: it flattens an
 **associative** operator (`f(a, f(b, c))` arrives as three arguments, one more
-than the node has), it unwraps `ReleaseHold` (so `expression.ops[i]` is the
-wrapper rather than what was evaluated), and it drops an argument whose
+than the node has), and it drops an argument whose
 evaluation yields nothing. The positional correspondence holds only for a
-non-associative operator with no `ReleaseHold` and no dropped argument. If your
+non-associative operator with no dropped argument. If your
 handler indexes into `expression.ops`, treat
 `expression.ops.length !== args.length` as "no provenance available" and fall
 back.
@@ -10450,7 +10551,7 @@ The Compute Engine supports the following primitive types:
 | `nothing`       | The type whose only member is the symbol `Nothing`; the unit type                                             |
 | `missing`       | The type whose only member is the symbol `Missing`; a position-preserving absent value. It can be inferred, but a declaration cannot name it |
 | `never`       | The type that has no values; the empty type or **bottom type**. It is a subtype of every type, which is why the empty collection — whose elements are drawn from no values at all — types as `list<never>` and is a member of every list type |
-| `unknown`       | An inference marker: a type still to be inferred, which each assignment or use refines. As a set of values it restricts nothing (every type is a subtype of it), and it proves no contract (it is a subtype only of `any` and itself). |
+| `unknown`       | An inference marker: a type still to be inferred, which uses can suggest and the first assignment establishes. As a set of values it restricts nothing (every type is a subtype of it), and it proves no contract (it is a subtype only of `any` and itself). |
 | `expression`       | The type of a symbolic expression that represents a mathematical object, such as `["Add", 1, "x"]`, a `symbol`, a `function` or a `value`  |
 | `symbol`        | The type of a named object, for example a constant or variable in an expression such as `x` or `alpha` |
 | `function`        | The type of a function literal: an expression that applies some arguments to a body to produce a result, such as `["Function", ["Add", "x", 1], "x"]` |
@@ -11830,9 +11931,6 @@ ce.box(["g", 2]).evaluate().print();
 // ➔ 3
 ```
 
-This mirrors how the rest of the type system treats inference: an inferred type
-is flexible and revisable, a declared one is enforced.
-
 ### Overload Sets
 
 A function that can be called in several different ways is described by an
@@ -12014,7 +12112,10 @@ evaluates to it. A list held by a symbol is checked when the call is
 evaluated, so the check reads the value that the symbol holds then. A `NaN`
 element is accepted at `list<real>` and `list<integer>`, as a `NaN` argument
 is at `real` and `integer`: `h([1, NaN])` gives `1`. A `Missing` element and
-an element with no value are not refused.
+an element with no value are not refused. The same holds for a field of a
+record and an element of a tuple: at a parameter typed `record{a: real}`, the
+record `{a: NaN}` is accepted, and at `tuple<real, real>`, the tuple
+`(1, NaN)`. The other fields and elements are still checked.
 
 ## Generic Signatures
 
@@ -13244,11 +13345,16 @@ initialization contracts described below:
   to `a: list` leaves `a`'s type `list`, even though the value's own type is
   the much more precise `vector<integer^3>`. An assignment that
   violates the contract (`a = 42`) is an `incompatible-type` error.
-- An **inferred** type — produced by the engine from evidence — is
-  **revisable**. It follows each assignment: after `b = [1, 2, 3]` an
-  undeclared `b` types `vector<integer^3>`; after `b = ["x", "y"]` it types
-  `list<string^2>`. Inference is never a trap: a new assignment or a new use
-  re-infers.
+- An **inferred** type can come from how you use a symbol. Its first
+  assignment can override that inference. Once you assign a value, later
+  assignments must be compatible. A numeric type can widen, and a list
+  can change length. To alternate between strings and numbers,
+  [declare a union before assigning](/compute-engine/guides/symbols/#migrating-existing-assignments).
+
+A `Block` or `Program` can replace a function defined outside it. If the
+last expression calls that function, the previous function's result type
+may no longer apply. The sequence can report `unknown` before evaluation.
+An explicit signature on the name still constrains the replacement.
 
 A Program or Block variable has a fixed contract even when its type was inferred.
 Preparation uses its initialization without executing it: mutable numeric values
@@ -13291,10 +13397,7 @@ ce.assign("y", ce.parse("x + 1"));
 ce.expr("y").type;
 // ➔ "number"
 
-ce.assign("x", 2);
-ce.expr("y").type;
-// ➔ "integer": the type of x + 1 for an integer x
-
+// The first assignment to x overrides the type suggested by x + 1.
 ce.assign("x", ce.parse("[1, 2]"));
 ce.expr("y").type;
 // ➔ "vector<integer^2>"
@@ -13346,10 +13449,9 @@ and the element slot is a placeholder that refines from evidence: `a: list`
 holding `[1, 2, 3]` reports `list<integer>` — the element type came
 from the assignment, while rank and length stay open (you wrote `list`, so
 list-ness of any shape is what you chose). The refinement never hardens:
-`a = ["x"]` re-refines to `list<string>`, exactly as an unannotated
-variable would re-infer, and `a = 42` is still rejected against the `list`
-contract. An *explicit* element type (`list<integer>`, `list<any>`) is a
-full contract and never moves. For non-collection loose annotations the
+`a = ["x"]` re-refines to `list<string>`, and `a = 42` is still rejected
+against the `list` contract. An *explicit* element type (`list<integer>`,
+`list<any>`) is a full contract and never moves. For non-collection loose annotations the
 same principle applies at whole-type granularity: `x: unknown` behaves
 like no annotation at all, while `x: any` is a fixed contract.
 
@@ -13401,7 +13503,7 @@ Inference writes happen at these moments:
 
 1. **Assignment to an undeclared symbol** (or one declared `unknown`): the
    value's type — widened per the table above — becomes the symbol's
-   inferred type, and each later assignment re-infers.
+   inferred type. Later assignments can widen it within compatible types.
 2. **Argument positions**: passing an `unknown`-typed symbol to a typed
    parameter requires the parameter's type of the symbol (see the `f(n)`
    examples above). This includes *forwarding* through user functions: in
@@ -14463,6 +14565,19 @@ and `UnitDimension` accept a string too:
 ["Quantity", 120, "min"]
 ```
 
+In all four operators a unit name is literal, even if a variable has the
+same name. Use `Evaluate` to read a unit from a variable. Here the value of
+`u` supplies the target unit.
+
+```json example
+["Block",
+  ["Declare", "u", "'string'"],
+  ["Assign", "u", "'m'"],
+  ["UnitConvert", ["Quantity", 2, "km"], ["Evaluate", "u"]]]
+// evaluates to:
+["Quantity", 2000, "m"]
+```
+
 In [Epsil](/literals/#quantities), put a space between a number and
 its unit. Keep a compound unit together. For example,
 `unitConvert(36 km/h, "m/s")` gives `10 m/s`. The expression `2 m` means
@@ -15404,7 +15519,7 @@ This supports distinct and repeated linear factors, irreducible quadratic factor
 
 When a `Divide` expression has a denominator already in factored form (a product or power), `simplify()` applies partial fraction decomposition if the result is simpler: `\frac{2x+3}{(x+1)(x+2)}` becomes `\frac{1}{x+1}+\frac{1}{x+2}`. A quotient whose decomposition is not simpler is kept: `\frac{1}{(x+1)(x+2)}`.
 
-In the other direction, `simplify()` puts a small sum of polynomial quotients over one denominator, and cancels the common factors, if the result is simpler: `\frac{1}{x}+\frac{1}{y}` becomes `\frac{x+y}{xy}`. A sum whose quotient is not simpler is kept: `\frac{1}{x+1}+\frac{1}{x+2}`. To put any sum of quotients over one denominator, use `Together`.
+In the other direction, `simplify()` puts a small sum of polynomial quotients over one denominator, and cancels the common factors, if the result is simpler: `\frac{1}{x}+\frac{1}{y}` becomes `\frac{x+y}{xy}`. A sum whose quotient is not simpler is kept: `\frac{1}{x+1}+\frac{1}{x+2}`. A term whose numerator or denominator holds a quotient is put over one denominator first: `\frac{x}{\frac{x}{y}+1}-\frac{y}{\frac{y}{x}+1}` becomes `0`. To put any sum of quotients over one denominator, use `Together`.
 
 <ReadMore path="/compute-engine/reference/arithmetic/" > Read more about
 <strong>Polynomial Arithmetic</strong> <Icon name="chevron-right-bold" /></ReadMore>
@@ -15670,8 +15785,9 @@ Each rule applies specific identities:
 - **Sum-to-product**: `sin(x) + sin(y)` → `2sin((x+y)/2)cos((x-y)/2)`
 - **Morrie's law**: `cos(x)cos(2x)cos(4x)` → `sin(8x)/(8sin(x))`
 
-**Odd and even functions.** When the argument is `-x` or a negative number,
-`simplify()` moves the sign out of an odd function (`Sin`, `Tan`, `Cot`,
+**Odd and even functions.** When the argument is `-x`, a negative number, or
+an expression written with a minus sign in front (`-2x`, `-a - c`,
+`(-a - c)/d`), `simplify()` moves the sign out of an odd function (`Sin`, `Tan`, `Cot`,
 `Csc`, `Sinh`, `Tanh`, `Arcsin`, `Arctan`, `Arsinh`, `Erf`, `Erfi`,
 `SinIntegral`, `FresnelS`, `FresnelC`, …) and drops it for an even function
 (`Cos`, `Sec`, `Cosh`, `Sech`). Terms of a sum that differ only by this sign
@@ -15688,6 +15804,12 @@ ce.parse('\\sinh(x) + \\sinh(-x)').simplify();
 // ➔ 0
 
 ce.parse('\\operatorname{erf}(-x) + \\operatorname{erf}(x)').simplify();
+// ➔ 0
+
+ce.parse('\\sin(-2x)').simplify();
+// ➔ -sin(2x)
+
+ce.parse('\\operatorname{erf}(\\frac{a+c}{d}) + \\operatorname{erf}(\\frac{-a-c}{d})').simplify();
 // ➔ 0
 ```
 
@@ -16268,6 +16390,27 @@ of `inputs`, the first varying fastest; the cell count is the product of their
 lengths and nothing is expanded on the caller's side. `options.out` is a
 caller-owned output array, filled and returned instead of a new one; it must
 hold at least `outputs` values per cell (below).
+
+**Reusing calculations within a batch.** If you sample a formula at many
+points while a parameter stays fixed, give its name in `frameInputs`.
+The JavaScript compiler can compute expensive terms once per synchronous
+`broadcast()` call. Each call uses the current values.
+
+```javascript
+const wave = compile(ce.parse('x + \\sin(t)'), { frameInputs: ['t'] });
+const x = Float64Array.of(0, 1, 2);
+wave.broadcast({ x, t: 0 });           // Float64Array [0, 1, 2]
+wave.broadcast({ x, t: Math.PI / 2 }); // Float64Array [1, 2, 3]
+```
+
+This is a performance hint. You can still supply a column or grid index
+for `t`, in which case it varies as usual. In a sum, a term such as
+`sin(k t)` can be stored once for each index `k` and reused at every
+point. Use `frameInputs: []` to request tables that need only the index
+and constants. The first matching batch can take longer to compile.
+The hint applies to supported strict-mode JavaScript expressions.
+It leaves `run()`, `broadcastAsync()`, reloaded code and other targets
+unchanged.
 
 **Index axes** (`grid` layout only). A variable that `options.indexes` names
 is an axis whose value at each cell is the cell's position along that axis.
@@ -16855,7 +16998,7 @@ declines, and compiles after `ce.declare('N', 'real')`.
 argument.** With `f := t ↦ 2t`, `f(L)` with `L: list<real>` compiles to a map
 of the scalar variant over the list, and `f(p)` with `p: tuple<real, real>`
 calls a variant compiled for a point. No test of the shape runs. An input
-declared with a union of shapes declines (`outside-profile`): with
+declared with an ordinary union of shapes declines (`outside-profile`): with
 `y: real | tuple<real, real>`, `f(y)` declines. Declare one shape, or compile
 one function for each shape.
 
@@ -16899,6 +17042,71 @@ the interpreter. With
 `f(P)` gives `[[2, 4], [6, 8]]` for `P = [[1, 2], [3, 4]]`. A point that is
 not an arm of the union (two numbers at `number | tuple<real, real, real>`)
 declines.
+
+**JavaScript can select a protocol method when it compiles a call.**
+A number, string, boolean or named record can select a single Epsil
+implementation that covers every possible receiver.
+
+```javascript
+executeEpsil(ce, `protocol Ordered {
+  function compare(self: Self, other: Self) -> integer
+}
+type number is Ordered {
+  function compare(self, other: number) -> integer { sign(self - other) }
+}`);
+const order = compile(ce.box(['compare', 3, 2]), { fallback: false });
+order.run({}); // 1
+```
+
+A separate string implementation can coexist with this one. If you also
+define an integer implementation, compiling a call on a real input
+declines. The interpreter can choose either implementation depending on
+the value of the input.
+
+**JavaScript can match variants of a declared sum.** When two constructors
+would have the same JavaScript representation, every variant of that sum
+carries its constructor name in `_tag`. Named fields are ordinary properties.
+A compiled result can go straight into a second function of the same type.
+
+```javascript
+executeEpsil(ce, `type shape = circle(r: real) | square(s: real)
+function area(x: shape) -> real {
+  match x { circle(r) => 3 * r^2; square(s) => s^2 }
+}`);
+const make = compile(ce.box(['circle', 2]), { fallback: false });
+const area = compile(ce.box([
+  'Function', ['area', 'x'], ['Typed', 'x', "'shape'"]
+]), { fallback: false });
+const disk = make.run({}); // { _tag: 'circle', r: 2 }
+area.run(disk); // 12
+area.run({ _tag: 'square', s: 4 }); // 16
+```
+
+A function can read a named field directly when every possible constructor
+stores it under the same JavaScript key with compatible types. For example,
+with `type components = link(a: integer, b: integer) | ground(a: integer)`,
+`function terminal(e: components) -> integer { e.a }` compiles to a property
+read. A host value `{ _tag: 'ground', a: 4 }` gives 4. To read `e.b`, first
+match `link` and bind its second field. Positional keys such as `_0` do not
+introduce field names in Epsil.
+
+A tagged constructor without fields has just `_tag`. A positional field
+takes its zero-based index prefixed with an underscore, such as `_0`.
+A field named `_tag` also takes its positional name. If a declared field
+already has that name, prepend underscores until the key is free.
+
+When the declaration gives every variant a distinct JavaScript kind, omit
+the tags. A fieldless constructor gives `null`, a single positional operand
+gives the operand itself, and a tuple payload gives an array in field order.
+Adding a constructor can change the layout of every variant. Rebuild saved
+values and recompile both functions after changing a declaration.
+
+Use finite, immutable values of the declared type. A list of variants is
+an array. A match can test nested constructors and pure boolean guards.
+Cover every case unconditionally or end with a wildcard. Fields can hold
+real numbers, integers, booleans, strings, other declared sums and flat
+lists of these values. Numeric batches, GLSL, interval JavaScript and
+bigint mode decline declared sums.
 
 **JavaScript can build a tree in a typed fold.** A zero in the traversal
 word pushes a leaf. A positive integer `d` groups the first `d` trees
@@ -16956,6 +17164,23 @@ branch has two. Each `?!` asserts that the selected child exists. A node
 with fewer than two children fails the assertion, and the example ignores
 children past the second.
 
+A tuple or dictionary can keep a tree alongside other values. Bind the
+field to a local before testing whether the node has children.
+
+```epsil
+function annotate(t: tree, cost: integer) { {root:t, cost:cost} }
+function score(t: tree) -> integer {
+  let info = annotate(t, 10)
+  let node = info.root
+  if node is list { info.cost + length(node) } else { info.cost }
+}
+```
+
+Here `score(0)` gives 10 and `score([0, 0])` gives 12. A caller can also
+pass the field directly to a function that takes the same tree alias.
+When a branch or a fold replaces the record, the tree field must keep
+that alias. Use `?!` before storing a child that might be missing.
+
 A function can also build a new tree. The result type tells the compiler
 that a list is one node and that each child must be a tree. This example
 swaps the two children at every branch of a binary tree.
@@ -16982,7 +17207,7 @@ word. A recursive result cannot be written to a numeric batch by
 `broadcast()` or `broadcastAsync()`.
 
 **JavaScript can compile a choice between numbers, booleans, strings,
-a flat list of scalars, tuples and dictionaries** when the program moves its value or tests its type. The value
+a flat list of scalars, tuples and dictionaries** when the program moves the value, tests its type or reads a shared field or length. The value
 in the code is the value of the branch taken. With `n: integer`,
 `If(n < 0, False, If(n < 3, 0, True))` gives `false`, `0` and `true` for
 `n = -1`, `1` and `5`. With the Epsil function
@@ -16991,7 +17216,21 @@ gives `1` for `x = 2` and `true` for `x = -2`. The value can be the result,
 the value of a local (`let v = g(x)`), the result of a function, and an
 argument of a parameter of no stated type, of type `any` or of a union type.
 
-A tuple or dictionary can have number, boolean or string fields.
+A positional tuple or dictionary can store a choice in a field. For
+example, with `g` above, `(3, g(x))` returns `[3, 1]` at 2 and `[3, true]`
+at −2. A caller can extract a field and test its type before using it.
+
+```epsil
+function result(x: real) { {score: g(x)} }
+function score(x: real) { let v = result(x).score; if v is boolean { 0 } else { v + 1 } }
+```
+
+Here `score(2)` gives 2 and `score(-2)` gives 0. If two branches return
+dictionaries containing choices, corresponding fields must have the same
+alternatives.
+
+When the tuple or dictionary is itself one of the alternatives, its
+fields must be numbers, booleans or strings.
 For example, with integer `n`, let `v = if n == 1 { (1, 3) } else { [1, 3] }`.
 Then `v is tuple` gives `true` at 1 and `false` at 2. Returning `v` gives an
 ordinary JavaScript array in both cases. The distinction stays inside the
@@ -17009,6 +17248,12 @@ The compiler proves the field types and checks only the tuple length at
 run time. Each length can have one field layout. If a test would need to
 inspect the types of individual fields, compilation declines.
 
+You can skip the test for reads that work on either tuple. With
+`let v = pick(n)`, `length(v)` gives 2 or 3 and `v[1]` gives `n`. A constant
+index must be in range on every branch and select compatible scalar types.
+For example, `v[3]` still needs the test because the pair has no third field.
+The same rules apply when a flat list is one of the alternatives.
+
 A choice can also include several named tuple types and one dictionary
 layout. Even identical fields preserve their declared type. In this
 separate example, `coord(1)` returns 1 and `coord(2)` returns 3.
@@ -17022,6 +17267,9 @@ function coord(n: integer) { let v = pick(n); if v is Pt { v.x } else { v.y } }
 
 Returning either value from `pick` gives the same JavaScript object
 fields. The type distinction is private to the compiled program.
+A read of `v.x` needs no test because both types have an integer field
+named `x`. The field can occur in different positions or come from a
+dictionary with the same key.
 
 For example, `If(n == 0, 0, [1])` gives `0` at zero and `[1]` otherwise.
 The list can also come from `Range`, `Map` or `Filter`, even when its length
@@ -17076,6 +17324,23 @@ You can also use `Fold((a, v) ↦ a + If(v is boolean, 1, 0), 0, L)`.
 It gives 2. The initial zero keeps the accumulator numeric. A filter
 preserves the original element type, so a later callback still needs
 its own type test before doing arithmetic on a mixed element.
+
+The accumulator itself can also change type in a seeded JavaScript fold.
+This example returns the last integer greater than 3, or `false` when
+there is no match.
+
+```epsil
+function sample(n: integer) {
+  fold((a,i) => if i > 3 { i } else { a }, false, 1..n)
+}
+```
+
+At `n = 0` the empty range leaves the seed unchanged. The result stays
+`false` through 3, then gives 4 at 4 and 5 at 5. The compiler infers
+`boolean | integer` for `a`. It checks that the seed and each step fit
+the same alternatives. You can also carry a choice between a scalar
+and a flat list, or between named tuples with scalar fields. Use
+`is` in the step or on the result to distinguish the alternatives.
 
 For mixed strings and numbers, a callback can use `Length`, `StartsWith`
 or `EndsWith` after testing the element. For example,
@@ -17163,8 +17428,10 @@ compile(expr, { symbolic: ["a"] }).run({ x: 2, a: -3 });
 
 The symbol needs a declared type (`ce.declare("a", "real")`). A symbol
 whose type was only inferred from an assigned value makes the compilation
-decline. Use `vars` when the input must have a given spelling in the
-emitted code.
+decline. The message of the decline gives that type: name the symbol in the
+`inputs` option with it instead (`inputs: { S: "tuple<real, real, real>" }`
+for a point `S`). Use `vars` when the input must have a given spelling in
+the emitted code.
 
 #### Giving the Types of the Inputs: the `inputs` Option
 
@@ -17338,6 +17605,141 @@ const median = compile(ce.expr(['Median', 0, 'x', 'L']), { fallback: false });
 median.run({ x: 4, L: [1, 2] }); // ➔ 1.5
 ```
 
+### Fits, Quantiles and Histograms
+
+On JavaScript, `Quantile` of a list, `LinearRegression`, `PolynomialFit`,
+`BinCounts` and `Histogram` compile for lists of real numbers. The points of a
+fit are two lists, or one list of pairs.
+
+```js
+ce.declare('xs', 'list<real>');
+ce.declare('ys', 'list<real>');
+ce.declare('n', 'integer');
+
+const fit = compile(ce.expr(['PolynomialFit', 'xs', 'ys', 'n']));
+fit.run({ xs: [0, 1, 2, 3], ys: [1, 2, 5, 10], n: 2 });
+// ➔ approximately [1, 0, 1]: the polynomial 1 + x²
+
+const bins = compile(ce.expr(['Histogram', 'xs', 2]));
+bins.run({ xs: [1, 2, 2, 3] }); // ➔ [[1, 1], [2, 3]]
+```
+
+A call throws a `RangeError` where the interpreter gives an error, for example
+for fewer points than the degree needs. The form with a variable,
+`LinearRegression(xs, ys, x)`, does not compile: use the coefficients.
+
+For a high degree and abscissas far from 0, such as years, fit the offsets from
+the first one. The coefficients in terms of the year itself are sensitive to
+rounding.
+
+`Differences` compiles on every target. On GLSL the length of the list must be
+part of its type, for example `list<real^4>`.
+
+### Densities and Distribution Functions
+
+`PDF` and `CDF` of a distribution compile to the closed form of the
+distribution. The parameters and the point can be inputs.
+
+```js
+ce.declare('x', 'real');
+ce.declare('m', 'real');
+ce.declare('s', 'real');
+
+const density = compile(ce.expr(['PDF', ['NormalDistribution', 'm', 's'], 'x']));
+density.run({ m: 0, s: 1, x: 0.5 }); // ➔ 0.3520653267642995
+
+const tail = compile(ce.expr(['CDF', ['NormalDistribution', 0, 1], 'x']));
+tail.run({ x: -6 }); // ➔ 9.865876450376937e-10
+```
+
+| Distribution                                                                      | `PDF`    | `CDF`    |
+| --------------------------------------------------------------------------------- | -------- | -------- |
+| `Normal`, `Uniform`, `Exponential`, `Geometric`, `StudentT`                       | compiles | compiles |
+| `Poisson`, `Binomial`, `NegativeBinomial`, `ChiSquare`, `Gamma`, `Beta`, `FRatio` | declines | compiles |
+| `Hypergeometric`                                                                  | declines | declines |
+
+The `PDF` of the distributions of the second row declines because its closed
+form overflows for parameters of a few hundred. When the parameters are
+small, compile the closed form itself:
+
+```js
+ce.declare('a', 'real');
+ce.declare('k', 'integer');
+
+const mass = compile(ce.expr(['PDF', ['PoissonDistribution', 'a'], 'k']).evaluate());
+mass.run({ a: 2, k: 3 }); // ➔ 0.1804470443154836
+mass.run({ a: 150, k: 150 }); // ➔ Infinity (the value is 0.0326)
+```
+
+On GLSL and on the interval target, the `PDF` and `CDF` of the normal,
+uniform, exponential and geometric distributions compile; on GLSL the `PDF`
+of the Student t distribution compiles too.
+
+The compiled code does not check the parameters. A parameter outside the
+domain of its distribution, such as a negative standard deviation, gives an
+unspecified value where the interpreter gives an error.
+
+### Constant Lists and Matrices
+
+On the JavaScript target, `Zeros`, `Ones`, `Fill`, `IdentityMatrix`,
+`ZeroMatrix` and `OnesMatrix` create lists and matrices when the compiler can
+prove that each size is an integer. Each call gets its own list.
+
+```js
+ce.declare('n', 'integer');
+const zeros = compile(ce.expr(['Zeros', 'n']), { fallback: false });
+const ones = compile(ce.expr(['Ones', 'n']), { fallback: false });
+zeros.run({ n: 3 }); // ➔ [0, 0, 0]
+ones.run({ n: 3 }); // ➔ [1, 1, 1]
+ones.run({ n: -1 }); // ➔ []
+
+ce.declare('m', 'integer');
+compile(ce.expr(['Zeros', 'n', 'm'])).run({ n: 2, m: 3 }); // ➔ [[0, 0, 0], [0, 0, 0]]
+compile(ce.expr(['Fill', 0.5, 'n'])).run({ n: 3 }); // ➔ [0.5, 0.5, 0.5]
+
+const identity = compile(ce.expr(['IdentityMatrix', 'n']));
+identity.run({ n: 2 }); // ➔ [[1, 0], [0, 1]]
+identity.run({ n: 0 });
+// throws RangeError: expected-positive-integer: a matrix of 0 rows or columns
+```
+
+A size of 0 or less gives an empty axis for `Zeros`, `Ones` and `Fill`, and
+throws a `RangeError` for the three matrix constructors, where `evaluate()`
+gives the error `expected-positive-integer`. A size known only to be real
+declines compilation, and so do three or more sizes unless all are constants.
+
+### Distinct Numeric Values
+
+JavaScript returns a compiled `SetFrom` result as an array. For a numeric
+list literal, the engine removes duplicates and determines the order
+before converting the numbers to JavaScript. For example, integers come
+before noninteger reals. Use `Sort(ListFrom(SetFrom(samples)))` for
+ascending numeric order.
+
+```js
+ce.declare('samples', 'list<real>');
+const distinct = compile(
+  ce.box(['Sort', ['ListFrom', ['SetFrom', 'samples']]]),
+  { fallback: false }
+);
+distinct.run({ samples: [3, 1.5, 3, 2] }); // ➔ [1.5, 2, 3]
+
+compile(ce.box(['SetFrom', ['Repeat', 0, 1_000_000]]), {
+  fallback: false,
+}).run({}); // ➔ [0]
+```
+
+An integer list input also works without the outer sort. A real list
+input needs the sort. A computed list can decline when rounding might
+change the number of distinct values. For example, the engine can
+evaluate `0.1 + 0.2` and `0.3` to the same value where JavaScript
+would keep both.
+
+`Repeat(value, count)` takes the count last. For a pure numeric value,
+`SetFrom` needs at most one copy. The same shortcut applies to
+`Zeros(count)` and `Ones(count)`. A nonpositive count gives an empty
+array. An expression such as `Random()` still needs a draw per copy.
+
 ### Two Lists of Run-Time Length
 
 On the `javascript` target, an operation that reads two lists index by
@@ -17377,6 +17779,23 @@ Lists whose lengths the compiler proves equal (the same input, two stated
 lengths) are not compared. The GLSL and interval targets compare no length:
 there, the result for lists of two lengths is unspecified.
 
+### Searching Counts and Sorting Pairs
+
+JavaScript can search a local numeric list when the compiler can
+prove its elements are integers. `IndexOf`, `Contains` and `Element`
+also accept the minimum or maximum of an integer list as the value to
+find. When two classes tie, `IndexOf` returns the first position.
+
+```js
+ce.declare("votes", "list<integer>");
+compile(ce.box(["IndexOf", "votes", ["Max", "votes"]]))
+  .run({ votes: [1, 4, 4] }); // ➔ 2
+```
+
+A pure two-argument comparator can sort a list of numeric tuples.
+For example, a nearest-neighbor classifier can sort pairs by distance
+and break ties by the row number stored in each pair.
+
 ### Lists of Lists
 
 The rows of a `list<list<integer>>` or a `list<list<real>>` can have
@@ -17384,6 +17803,30 @@ different lengths. On the `javascript` target, an input or a parameter of
 one of these types is the host's array of arrays. So is such a list read by a
 user function as a free input, a part of a tuple input
 (`tuple<integer, list<list<integer>>>`) and a typed parameter of `Apply`.
+
+A record field declared as a list of numeric lists can also supply rows
+of different lengths when the compiler can verify each row. An empty
+row still counts as one row. In Epsil a local table can start with
+`let a:list<list<real>> = []` or a single numeric row and grow by
+appending longer rows. Use the explicit type for an empty table because
+a bare `[]` starts a flat list of integers.
+
+For a graph, each row can list pairs of integers giving the neighbouring
+vertex and the edge weight. In default JavaScript mode the compiler can
+infer this layout from a literal argument, even when the function declares
+only `list`. For example, this Epsil call gives `[2, 0, 1]`.
+
+```epsil
+function degrees(adj: list) -> list<integer> {
+  listFrom(map(nbrs => length(nbrs), adj))
+}
+degrees([[(2, 7), (3, 4)], [], [(1, 8)]])
+```
+
+A traversal can also read `adj[u]` and iterate over the pairs in that
+row. At least one row must establish the pair layout. Keep the parentheses
+around each pair. A bare `list` input supplied by the host leaves the
+element type unknown.
 
 To get the length of each row, pass `Length` directly to `Map`. Other
 unary callbacks include `Sum`, `Mean`, `Reverse` and `Unique`. You can
@@ -17397,14 +17840,19 @@ operation. In this example `Length(First(g))` gives 3. As with `At`,
 `IsMissing` distinguishes an absent row from an empty one. Returning
 a possibly absent row directly still declines.
 
-Compiled code reads it in five ways: the element `g[i][j]`
-(`At(At(g, i), j)`), which is `NaN` where an index is out of range; row by
-row, by `Length(g)`, `Count(g)`, `IsEmpty(g)`, `IndexWhere`, `Fold` and
-`Reduce` over `g`, and a `Map` over `g` whose value for each row is a number;
-the row `g[i]` at an index known at run time (negative from the end), read
-by a reader of a list; `Flatten(g)`, a new list of the elements of the rows
-in order, which every reader of a list reads; and an argument of a user function at a parameter of
-the same type or of type `list`, which takes it whole. At depth zero,
+Both `g[i][j]` and `g[i, j]` read a single element for scalar numeric
+indices. A negative column counts from the end of the selected row,
+even when row lengths differ. Either index outside its range gives
+`NaN`.
+
+`Length(g)`, `Count(g)`, `IsEmpty(g)`, `IndexWhere`, `Fold` and `Reduce`
+can work over the rows. So can `Map` when it returns a number for each
+row. A list operation can read `g[i]` even when the row index is known
+only at run time. A negative index counts from the last row.
+
+A user function can take the whole input at a parameter of the same
+type or of type `list`. `Flatten(g)` collects the elements of the rows
+in order into a new list. At depth zero,
 `Flatten(g, 0)` preserves the rows, including empty rows. An
 element type `number` is read as `real`, except in the `complex` mode. Out of range the interpreter's row is
 `Missing`: compiled, `Length(g[i])` and `First(g[i])` are `NaN`,
@@ -17445,6 +17893,14 @@ time, gives an array of arrays. Every reader above reads it, a local, an
 arrays. A function declared to return a matrix such as `matrix<real>` must
 produce rows of a uniform width that the compiler can prove. Use
 `list<list<real>>` for a result whose row lengths can differ.
+
+A nonrecursive function can return a numeric matrix directly, with
+inferred or declared dimensions. JavaScript allows a variable row count.
+GLSL requires fixed dimensions and two to four columns. In JavaScript,
+a caller can also use `Transpose` or `Trace` when the body proves that
+all rows have the same width at run time. For example,
+`map(i => 1..n, 1..n)` has that property. In `map(i => 1..i, 1..n)`
+the row length depends on the iteration, so those operations decline.
 
 ```js
 ce.declare("n", "integer");
@@ -17550,8 +18006,31 @@ compile(ce.box(["MatrixMultiply", "M", ["Transpose", "M"]])).run({ M });
 // ➔ [[14, 32], [32, 77]]
 ```
 
-Where `MatrixMultiply` reads two lengths that the compiler cannot prove
-equal, the compiled code compares them once at run time and throws a
+On JavaScript, `Dot` of two real matrices gives their matrix product.
+A single column stays a matrix. With a real vector on either side
+of a matrix, `Dot` gives a vector, even for a single entry. Two lists
+of points give one inner product per pair of points.
+
+```js
+compile(ce.box(["Dot", "M", "A"])).run({ M, A: [[1], [0], [2]] });
+// ➔ [[7], [16]]
+compile(ce.box(["Dot", "M", ["List", 1, 0, 2]])).run({ M });
+// ➔ [7, 16]
+compile(ce.box(["Dot", ["List", 1, -2], "M"])).run({ M });
+// ➔ [-7, -8, -9]
+```
+
+To read one number, supply a row and a column to `At` (Epsil
+`M[i, j]`). Both indices start at 1. A negative index counts from
+the end of its axis. An out-of-range index gives `NaN`.
+
+```js
+compile(ce.box(["At", "M", -1, 2])).run({ M }); // ➔ 5
+compile(ce.box(["At", "M", 3, 1])).run({ M });  // ➔ NaN
+```
+
+When the compiler cannot prove that the inner dimensions agree,
+`Dot` and `MatrixMultiply` compare them once at run time and throw a
 `RangeError` when they differ, where `evaluate()` gives the error
 `incompatible-dimensions`. `Trace` does the same for a matrix that is not
 square:
@@ -17575,10 +18054,16 @@ are supported. Results can feed another transform or an element-wise operation
 such as `Abs`. These kernels and `MatrixExp` accept real array inputs and
 complex arrays constructed inside the compiled expression.
 
+JavaScript also compiles `LinearSolve(A, b)` for a square real matrix
+and a real vector or matrix. The solution has the shape of `b`.
+The code computes the inverse and product in machine precision.
+A singular pivot gives NaN entries. When the dimensions are unknown,
+the code checks that the matrix is square and that the right side
+has the same number of rows.
+
 `Determinant`, `Inverse`, `MatrixExp` and `MatrixPower` compare the number of rows with
 the number of columns once, and throw a `RangeError` for a matrix that is not
-square. `Shape` and `Rank` compile too. `RowReduce` of a matrix whose size is
-known only at run time declines:
+square. `Shape`, `Rank` and `RowReduce` compile too:
 
 ```js
 const Q = [[1, 2], [3, 4]];
@@ -17592,11 +18077,39 @@ compile(ce.box(["Shape", "M"])).run({ M });                // ➔ [2, 3]
 compile(ce.box(["Determinant", "M"])).run({ M });
 // throws RangeError: expected-square-matrix: a matrix of 2 rows and 3 columns
 
-compile(ce.box(["RowReduce", "M"])).success;               // ➔ false
+compile(ce.box(["RowReduce", "M"])).run({ M });            // ➔ [[1, 0, -1], [0, 1, 2]]
 ```
+
+These operators of a real matrix compile as well, with the algorithms that
+`.N()` uses: `MatrixRank`, `SingularValues`, `AdjugateMatrix`,
+`CholeskyDecomposition`, `LUDecomposition`, `QRDecomposition`, `SVD`,
+`HadamardProduct`, `IsSquareMatrix`, `IsSymmetric`, `IsDiagonal`, and `Norm` with
+the order 1, 2, `"Infinity"` or `"Frobenius"`:
+
+```js
+const S = [[4, 2], [2, 5]];
+
+compile(ce.box(["MatrixRank", "M"])).run({ M });                  // ➔ 2
+compile(ce.box(["Norm", "M", 1])).run({ M });                     // ➔ 9
+compile(ce.box(["IsSymmetric", "M"])).run({ M: S });              // ➔ true
+compile(ce.box(["CholeskyDecomposition", "M"])).run({ M: S });    // ➔ [[2, 0], [1, 2]]
+compile(ce.box(["At", ["LUDecomposition", "M"], 2])).run({ M: S });
+// ➔ [[1, 0], [0.5, 1]], the factor L
+```
+
+`CholeskyDecomposition` throws a `RangeError` for a matrix that is not
+symmetric or not positive definite. In an Epsil function, take the factors of a
+decomposition with a pattern, such as `let (q, r) = qrDecomposition(a)`: a
+variable that holds the whole tuple declines when the size of the matrix is
+known only at run time. `Eigenvalues`, `Eigenvectors`, `PseudoInverse` and
+`Kernel` decline.
 
 `Sum` and `Product` of a matrix give the list of the sums and of the products
 of its columns, as `evaluate()` does (it adds the rows element by element).
+A nonrecursive JavaScript function declared to return an integer can
+return the maximum or minimum of one flat list of integers. An empty list
+gives `NaN`, so a caller that needs a guaranteed integer can still decline.
+
 `Max` and `Min` give one number, the largest and the smallest element:
 
 ```js
@@ -17713,7 +18226,21 @@ characters, and `Map`, `Filter`, `Count`, `Any`, `All`, `Reverse`, `Take`,
 read with the interpreter's text (NFC), also an element of an input list.
 `At(L, i)`, `First(L)` and `Last(L)` compile as the result, which is
 `undefined` out of range, and in `IsMissing`, `Coalesce` and `AssertPresent`;
-another use of such a read does not compile, and `Coalesce` is the remedy.
+use `Coalesce` before passing a possibly absent element to another text
+operation.
+
+For a string `s`, `At(s, i)` counts grapheme clusters from 1 or from the
+end for a negative index. The result is `undefined` for zero, a fraction
+or an index outside the string. You can compare characters directly for
+equality or inequality, including characters read from `Characters(s)`.
+Use `IsMissing` to check for an absent character before comparing it.
+
+```js
+ce.declare("s", "string");
+ce.declare("i", "real");
+compile(ce.box(["At", "s", "i"])).run({ s: "a🇨🇦b", i: -2 }); // ➔ "🇨🇦"
+```
+
 A text operator applied to a list of strings (`ToUpperCase(L)`, which maps
 over `L`) does not compile, and the interpreter computes it;
 `Map(ToUpperCase, L)` compiles.
@@ -17771,7 +18298,17 @@ compile(ce.box(['String', { str: 't = ' }, 't'])).run({ t: 1.5 });
 compile(ce.box(['String', ['Divide', 't', 1000]])).success;   // ➔ false
 ```
 
-`RangeOf` and `At` of a string, an order of a character and a string, and
+JavaScript also recognizes a binary digit in
+`String(floor(n / 2^k) % 2)` for integer inputs. Position zero is the
+least significant bit. A negative position gives `"0"`.
+
+```javascript
+ce.declare('k', 'integer');
+const bit = ['Mod', ['Floor', ['Divide', 'n', ['Power', 2, 'k']]], 2];
+compile(ce.box(['String', bit])).run({ n: 5, k: 2 }); // ➔ "1"
+```
+
+`RangeOf` of a string, an order of a character and a string, and
 another `String` of a number do not compile, and no string compiles to `glsl` or `interval-js`. Code with a
 string input or a string result reports `strings: true` and has no batch
 form: `broadcast()` and `broadcastAsync()` throw, and so do the batch
@@ -17798,10 +18335,25 @@ compile(ce.box(['PadStart', 's', 'n', { str: '0' }])).run({ s: '7', n: -1 });
 // ➔ throws RangeError: PadStart: n must be a non-negative integer
 ```
 
+On JavaScript, the optional third argument of `IntegerDigits` sets the
+width from 0 through 1,000,000. For example,
+`IntegerDigits(-259, 256, 4)` gives `[0, 0, 1, 3]`. Shorter widths
+keep the least significant digits. A negative or excessive literal
+width prevents compilation. An invalid computed width throws a
+`RangeError`.
+
 The integer operations `Mod` and `GCD` compile, and compute with doubles: an
 operand beyond the safe integer range (±2^53) is not checked. `IntegerDigits`,
 `FromDigits`, `DigitSum`, `Divisors`, `PrimeFactors`, `Sigma0`, `IsOdd`,
-`IsEven` and `PowerMod` compile to `javascript`. Those that read the digits
+`IsEven`, `IsPrime`, `IsComposite`, `IsSquare`, `IsTriangular`, `Divides`,
+`Congruent`, `PowerMod`, `ModularInverse`, `FactorInteger`, `NextPrime`,
+`IntegerSqrt`, `Sigma1`, `JacobiSymbol`, `LucasL`, `CatalanNumber`,
+`Subfactorial`, `BellNumber`, `NPartition`, `Stirling` and `Eulerian` compile to
+`javascript`. The result is a double: `BellNumber(60)` is rounded.
+`ModularInverse` computes with exact intermediate integers. Both operands
+must be safe integers. The residue follows the sign of the modulus.
+If the inverse does not exist at run time, the call throws a `RangeError`.
+Those operations that read the digits
 or the factors of an operand throw a `RangeError` for an operand beyond the
 safe integer range, where the double may stand for another integer:
 
@@ -17816,6 +18368,44 @@ compile(ce.box(['PowerMod', 2, 'n', 1000])).run({ n: 10 });
 compile(ce.box(['IntegerDigits', 'n'])).run({ n: 2 ** 60 });
 // ➔ throws RangeError: `IntegerDigits`: 1152921504606847000 is beyond the
 //   safe integer range of compiled code
+```
+
+For integers of any size, use `mode: 'bigint'`. In that mode the operators of
+this section are exact and have no limit of range. The inputs and the result are
+`bigint` values, and a call with no value, such as `BellNumber(-1)`, gives `NaN`:
+
+```javascript
+const exact = (expr) => compile(ce.box(expr), { mode: 'bigint' });
+
+exact(['IsPrime', 'n']).run({ n: 2n ** 127n - 1n });
+// ➔ true
+exact(['NextPrime', 'n']).run({ n: 10n ** 30n });
+// ➔ 1000000000000000000000000000057n
+exact(['FactorInteger', 'n']).run({ n: 2n ** 64n + 1n });
+// ➔ [[274177n, 1n], [67280421310721n, 1n]]
+exact(['BellNumber', 'n']).run({ n: 30n });
+// ➔ 846749014511809332450147n
+```
+
+The bitwise operators `BitAnd`, `BitOr`, `BitXor`, `BitNot`, `BitShiftLeft`,
+`BitShiftRight`, `BitGet`, `BitLength`, `BitRotateLeft` and `BitRotateRight`
+compile to `javascript`. A negative integer is read in
+two's complement, as the interpreter reads it, and an operand is not cut to
+32 bits. They compute with the integer that the double holds: for exact
+values beyond the safe integer range, use the `bigint` mode:
+
+```javascript
+ce.declare('a', 'integer');
+ce.declare('b', 'integer');
+compile(ce.box(['BitXor', 'a', 'b'])).run({ a: 6, b: 3 });
+// ➔ 5
+compile(ce.box(['BitAnd', 'a', 0xff])).run({ a: -12 });
+// ➔ 244
+compile(ce.box(['BitXor', 'a', 'b']), { mode: 'bigint' }).run({
+  a: 2n ** 100n,
+  b: 1n,
+});
+// ➔ 1267650600228229401496703205377n
 ```
 
 ### Colors
@@ -18168,6 +18758,29 @@ function is assigned, so no call of it is compiled: with `h` declared
 an `incompatible-type` error (see
 [Typed Function Literals](/compute-engine/guides/types/#typed-function-literals)).
 
+On JavaScript, a local initialized with an integer can stay an integer
+through a loop when every assignment preserves that type. For example,
+`let x = 0` followed by `while x < n { x = x + 1 }` can supply an
+integer result. A write of `x / 2` can make the local real, even if a
+particular call only visits even values. In the default mode, the test
+in `while x % 2 == 0 { x = x / 2 }` proves the division exact. The
+compiler uses this proof only for the value that passed the test.
+
+The compiler can also infer an integer result from a helper such as
+`degree(p: list<number>) = length(p) - 1`. When only some parameters
+have annotations, the compiler can specialize an unannotated parameter
+for a number at one call and a whole list at another.
+
+`FromDigits` produces an integer when the compiler establishes that the
+digits and base are integers. A helper can keep this information when
+it takes the whole digit list through an untyped parameter. Arithmetic
+still uses JavaScript numbers.
+
+A loop can also replace an inferred numeric tuple such as
+`let best = (0, 0)` with another pair. Every assignment must keep the
+same number of coordinates. Replacing the pair with a list or a triple
+declines, as does reassignment with an explicit tuple annotation.
+
 ### Function Values
 
 Compiled code calls a function only when it can see the function where the
@@ -18176,6 +18789,81 @@ call is written. A call compiles when the function is:
 - a function defined with `ce.assign()` or `ce.declare()` with a value;
 - a local of a block declared with a function literal as its value;
 - a function literal written at the call site.
+
+JavaScript compilation follows type aliases for list, tuple and record
+results, including inferred results. A function parameter can also use
+an alias for a record or a numeric tuple.
+
+```epsil
+type alias pair = tuple<integer, integer>
+function total(p: pair) -> integer { p[1] + p[2] }
+total((3,4))
+```
+
+The call gives `7`. The compiler checks the required fields or
+tuple length and element types. The body must satisfy its declared result.
+When calling a compiled function from JavaScript, pass each positional
+tuple as one array, such as `[3, 4]`. The caller must supply the declared
+length and element types. A free variable of type `pair` supplied through
+`vars` still declines compilation.
+
+A nonempty list of numeric rows can supply the element type when a
+function takes the list whole. For example, with
+`function sums(a) { map(p => sum(p), a) }`, the call
+`sums([[1,2],[3]])` gives `[3,3]`. The rows can have different lengths.
+An operation that requires a matrix still needs proof of a common width.
+
+A named function can get that proof from its argument. For example,
+with `function mv(a: list<list<real>>) { matrixMultiply(a, [1,2]) }`,
+the JavaScript compiler accepts `mv([[1,2],[3,4]])` and gives `[5,11]`.
+The argument must establish at least one row and a common row length.
+The call `mv([[1],[2,3]])` still declines. A function that calls itself
+keeps the general list binding. For a rectangular input whose dimensions
+are known only at run time, declare `matrix<real>`.
+
+On JavaScript you can declare a tuple or record parameter when the
+argument's static type proves the field types. The compiler can also
+prove the length of a returned list when the function preserves the
+length of an argument. If a function takes an untyped parameter, the
+compiler can preserve the integer type when mapping over a list of
+integers or passing a whole list or point whose elements are all
+known to be integers.
+
+```epsil
+function score(p: tuple<integer, boolean>) { if p[2] { p[1] } else { 0 } }
+function read(r: record{a: integer}) { r.a }
+function flip(xs: list<integer>) { reverse(xs) }
+function sample(n: integer) { flip([n,n+1]) }
+```
+
+For integer `n` equal to 3, `score((n,true))` and `read({a:n})` both
+give 3. The compiler can tell that `sample` returns exactly two elements
+because reversing the list preserves its length. At 3 it returns `[4,3]`.
+
+A JavaScript helper can take a list through a generic collection
+parameter. For example, declare `q` as `(collection<unknown>) -> unknown`
+and define `q(v) = Map(Sin, v)`. For `N: list<real>`, the compiler
+can infer that `q(N)` produces a list of reals. You can supply lists
+of different lengths to the same compiled expression.
+
+An unannotated parameter can also take different mixed tuples,
+dictionaries or fixed-size numeric matrices at different calls. The
+JavaScript compiler uses each argument's layout. A function with an
+open result type such as `any` can return a numeric matrix with a known
+row width or a list of strings.
+
+```epsil
+function second(v) { v[2] }
+function next(n: integer) -> real { n + 1 }
+function twice(x: integer) { 2 * x }
+function sample(n: integer) { (second((true,n)), twice(next(n))) }
+```
+
+At 3, the compiled `sample` returns `[3,8]`. The compiler can read the
+second field of the mixed tuple. It can also prove that `next` returns
+an integer, so `twice` accepts the result. This works for nonrecursive
+functions declared to return `real`. A declaration of `complex` still
+selects complex arithmetic.
 
 A user function with an unconstrained result (`any`, `unknown` or `value`)
 can return a flat numeric or boolean list or a list of points when the
@@ -18200,13 +18888,80 @@ compile(ce.box(["Filter", "L", ["Function", ["Greater", "x", 1], "x"]]))
 compile(ce.parse("p'(u)")).run({ u: 2 });                    // ➔ 12
 ```
 
+On JavaScript, a user function can call a known callback. For example,
+the Epsil function `function invoke(f, x) { f(x) }` accepts
+`invoke(t => t*t, 3)` and returns `9`. The callback can be a literal or a
+named user function with an inferred signature, one unannotated parameter
+per argument and no declared result type. Its body can use its parameters
+and built-in operations. It can also read a constant that stores a finite
+real number. For example, with `const gain = 2`, the callback in
+`invoke(x => gain * x, 3)` reads `gain` from its defining scope.
+The compiler records the numeric constants and any named callback
+in `symbolDeps`. Mutable variables, constants local to a call and
+symbolic values still cause a decline.
+
+A JavaScript compilation can also use a helper defined inside a block.
+Here each call of `shifted` supplies its own value of `offset`.
+
+```js
+executeEpsil(ce, `
+function shifted(n: integer) {
+  let offset = n + 1
+  let shift = x => x + offset
+  [shift(k) for k in 1..3]
+}
+`);
+const shifted = ce.function('shifted', [ce.number(4)]);
+compile(shifted, { fallback: false }).run(); // ➔ [6, 7, 8]
+```
+
+Call the helper directly with one argument per parameter. Use a pure
+function literal with plain parameters and no return annotation. It
+can read earlier real or integer locals in the same block. The helper
+and the locals it reads must keep their initial values. Returning the
+helper itself or passing it to another function still declines.
+
+A callback can also be a field of a named record supplied when you
+compile the call. Here the compiler can see the spring's force law.
+
+```js
+const spring = executeEpsil(ce, `
+type model = record{name: string, force: function}
+function model(name: string, force: function) { {name, force} }
+function sample(m: model, x) { m.force(x) }
+const stiffness = 2
+model("spring", q => -stiffness*q)
+`).value;
+const call = ce.function('sample', [spring, ce.number(3)]);
+compile(call, { fallback: false }).run(); // ➔ -6
+```
+
+The field must hold a pure function literal with plain parameters
+and no result annotation. It can read its parameters, built-ins and
+the same finite real constants as a callback passed directly. Here
+`stiffness` is a constant. Changing its declaration to `let` would
+make the compiler decline.
+The receiving function can read other fields, but it must call the
+function field directly with the right number of arguments. Returning
+the callback, passing the whole record on, or supplying the record only
+at run time still declines. A record type alone does not identify the
+function to call.
+
+Supply a named callback at the entry to the
+compiled program. A free function name passed as an argument inside a
+user function is a capture and does not compile. Each different callback
+gets its own compiled version of the calling function. A local such
+as `let fy = f(t, y)` can be reassigned when the callback body proves
+that it returns a list and each replacement has a compatible shape
+and element type.
+
 These forms do not compile, and with the default fallback the interpreter
 evaluates them:
 
 - a partial application or a curried call: `Apply(f, 1)` with `f` a function
   of two parameters, or `Apply(Apply(f, 1), u)`;
-- a function passed as an argument to a user function that calls it, for
-  example `h(x ↦ x + u)`, and a function with a parameter declared with a
+- a callback chosen at run time or one that reads an input, for example
+  `h(x ↦ x + u)`, and a function with a parameter declared with a
   function type, for example `h = (g: function) ↦ g(1)`;
 - a call whose value is a function: with `mk = a ↦ (x ↦ x + a)`,
   `Apply(mk(1), u)`;
@@ -18745,6 +19500,37 @@ bytes, or `color`. The compiled code reads and writes the cells of the engine's 
 with no copy when `run()` starts or returns. The interpreter, the compiled
 code and the host program share one typed array.
 
+In the default mode JavaScript also compiles local tables made with
+`arrayFrom(xs, "integer")` from a list of integers or a repeated integer.
+Counts may exceed 32 bits. Arithmetic uses JavaScript numbers. These
+tables keep the engine's expression cells and throw on an invalid store.
+
+For a distance table, use
+`let dist = arrayFrom(repeat(oo, n), "number")`. This keeps positive
+infinity for unreachable vertices. You can also start with a list of
+real numbers. Stores and copies use JavaScript number precision.
+Reading a symbolic or complex cell throws a `TypeError`. This support
+is limited to local tables. Parameters and captured names of type
+`array<number>` still decline.
+
+For a local table of flags, use
+`let isComposite = arrayFrom(repeat(false, n), "boolean")`. The count
+runs first. You can read and update individual cells, then filter indices
+with `[k for k in 2..n if not isComposite[k]]`. JavaScript compiles this
+filter when it can prove the flags stay unchanged through the end of
+the call, including in callers. A later write or host call can prevent
+compilation. Boolean array parameters and captures still decline.
+
+A compiled function can also capture a named `array<integer>` from the
+engine. It reads the current binding on each call. If a cell holds a
+symbolic expression, reading that cell throws a `TypeError`. For an
+array passed as a parameter, use machine cells.
+
+A compiled copy between integer cells also goes through a JavaScript
+number. Copying `9007199254740993` writes `9007199254740992` to the
+destination, even though the source cell stays exact. Use the interpreter
+if a table must preserve integers outside the safe range.
+
 ```js
 const pixels = ce.array(new Uint8Array(4));
 ce.assign("screen", pixels);
@@ -18822,7 +19608,7 @@ copies the four bytes; a test against a constant color (`a[i] == live`)
 compares the bytes. A store of a color that can be of two spaces at run time
 (an `If` of an `Rgb` and an `Hsl`) declines: convert each arm with `asRgb`.
 
-Compiled code and the interpreter differ in two cases, which the
+For machine cells, compiled code and the interpreter differ in two cases, which the
 interpreter reports as errors:
 
 - A compiled store at an index that is 0, not an integer or out of range
@@ -18831,7 +19617,7 @@ interpreter reports as errors:
   writes in the typed array (a `Uint8Array` cell keeps the low 8 bits of
   300). The interpreter gives the error `incompatible-type`.
 
-These decline, and run in the interpreter: an array whose cells are
+These decline, and run in the interpreter: other arrays whose cells are
 expressions (`array<number>`, `array<rational>`), an array as the result of
 the function, a read or a store in a callback
 (`["Map", ["Range", 1, "n"], ["Function", ["At", "a", "k"], "k"]]`: write a
@@ -19072,7 +19858,7 @@ the one-clause `Which`: `If(c, t)` compiles on every target and returns
 `NaN` when `c` is false (`[NaN, NaN]` for a point).
 
 When the branch is a list, such as a restriction of a list of curves, the
-`If` compiles on `javascript` and `interval-js` (and on GLSL for a list of
+`If`, or a `Which` of one clause and no `True` clause, compiles on `javascript` and `interval-js` (and on GLSL for a list of
 stated length) where `At`, `First` or `Last` reads an element, where `Max`,
 `Min` or `Sum` reduces the list, or where arithmetic changes it before one of
 these reads it. The element is `NaN` where `c` is false. This holds also when
@@ -19138,8 +19924,24 @@ its case values only when each value is a literal and a case takes every value
 (`_`). Otherwise it is `unknown`, and `x is T` of that `Match` does not compile.
 
 `N(x)` and `N(x, p)` of a number, a string or a boolean compile to `x`, for a
-precision `p` of at least 15 digits; a smaller precision does not compile,
-because the interpreter rounds to `p` digits. On `javascript`, `N` of a list
+literal integer precision `p` of at least 15 digits. A smaller precision
+does not compile because the interpreter rounds to `p` digits. On
+`javascript`, an integer parameter can supply the precision if every call
+to that compiled version passes a literal of at least 15. The result still
+has machine precision.
+
+A product such as `h * f(h)` can have a number, list or tuple as its
+result. JavaScript can compile `N` of that product when the arguments
+prove that the result is a single real number or a list or tuple of
+real numbers with a known shape. The product is evaluated once. For
+example, this call compiles and returns `6`.
+
+```epsil
+function scaled(f, h, digits: integer) { N(h * f(h), digits) }
+scaled(t => t + 1, 2, 40)
+```
+
+On `javascript`, `N` of a list
 or a tuple of real numbers, of a list of points or a pair of points
 (`N(((-2, -2), (t, 2)), 15)`), and of a dictionary of such values, strings and
 booleans (`N({bounds: ((-2, -2), (2, 2)), grid: true}, 15)`) compiles to
@@ -19294,13 +20096,32 @@ when every write of it has that form: a list of reals, integers or booleans,
 or a list of points. Its length can change at each write, in a loop or in the
 arms of an `If`, and the list can be read in any way (`ys = xs`, `f(xs)`). A
 written value of another type (a point of three numbers into a list of
-pairs) and a local that is also changed element by element decline. An empty
+pairs) and a flat list that also receives in-place updates decline. An empty
 list of no stated type starts as an empty list of integers, which a write of
 reals widens. A block local that holds a value of a named tuple type can be
 replaced as a whole the same way, `out = Figure(…)`, when each value written
 has fields of the same types as the first one, except the length of a list
 field; a write of one field of it declines. On `glsl` and `interval-js` such a
 local declines.
+
+On JavaScript you can grow a list of numeric tuples and replace a tuple
+by index. Each replacement builds a new list, so earlier reads keep their
+values. The compiler gets the tuple width from the initializer or a type
+declaration, including a transparent alias. The new tuple must have the
+same width and compatible numeric elements.
+
+```epsil
+type alias Pair = tuple<integer, integer>
+function update() {
+  let p: list<Pair> = []
+  p = [...p, (2,3)]
+  p[-1] = (2,5)
+  p
+}
+update()
+```
+
+The result is `[(2, 5)]`. The index `-1` selects the last tuple.
 
 ```live
 // import { compile } from '@cortex-js/compute-engine';
@@ -19759,8 +20580,8 @@ gave.
 
 The special functions whose value is complex for some real operands —
 `HurwitzZeta`, `LerchPhi`, `PolyLog`, `EllipticK`, the complete `EllipticE`,
-`Hypergeometric2F1`, `LambertW`, `PolyGamma` and `Gamma` — promote under
-`complex` the same way. The complex kernel is used where the operand facts do not prove
+`Hypergeometric2F1`, `LambertW`, `PolyGamma`, `Gamma` and `LogGamma` — promote
+under `complex` the same way. The complex kernel is used where the operand facts do not prove
 the value real (`x ≥ −1/e` for `LambertW`, `z ≤ 1` for `PolyLog`, `m ≤ 1` for
 the elliptic integrals), so under `mode: 'complex'` compiled `LambertW(x)` at
 `x = −1` is `{ re: -0.318…, im: 1.337… }`, as `.N()` gives, and compiled
@@ -20595,6 +21416,26 @@ The benchmarks test the same mathematical expressions across different targets:
 
 **Precision:** Compiled functions use machine-precision (64-bit) floating-point
 arithmetic only. Arbitrary-precision and symbolic calculations are not available.
+Rounding can change the outcome of an exact zero test. For example, a
+tiny residual in polynomial division can make a repeated factor disappear.
+Use the interpreter when an algorithm depends on exact cancellation.
+
+The weights `1/6`, `1/3`, `1/3` and `1/6` add to exactly 1, but the sum of the
+four floats does not. Where an approximate answer is enough, compare with a
+tolerance:
+
+```js
+const w = [1/6, 1/3, 1/3, 1/6];
+ce.declare('w', 'list<real>');
+
+compile(ce.expr(['Equal', ['Sum', 'w'], 1])).run({ w });
+// ➔ false (the interpreter gives True for the exact fractions)
+
+compile(
+  ce.expr(['Less', ['Abs', ['Subtract', ['Sum', 'w'], 1]], 1e-9])
+).run({ w });
+// ➔ true
+```
 
 **Complex numbers:** The JavaScript target supports complex arithmetic when the
 expression involves complex-valued operands (e.g., `i`, complex-typed symbols).
@@ -23872,6 +24713,18 @@ ce.expr(['Count', M]).evaluate();
 To operate on the scalar entries instead, flatten the matrix first:
 `['Count', ['Flatten', M]]` is 6.
 
+An index that is a list or a range selects several rows, and the indices
+after it read each selected row. So a range of rows followed by a column
+number is a column:
+
+```js example
+ce.expr(['At', M, ['Range', 1, 2], 3]).evaluate();
+// → [3, 6] (column 3)
+
+ce.expr(['At', M, ['List', 2, 1], ['List', 1, 3]]).evaluate();
+// → [[4, 6], [1, 3]] (rows 2 and 1, columns 1 and 3)
+```
+
 ## Practical Examples
 
 ### Creating Special Matrices
@@ -24253,7 +25106,7 @@ A lightweight data interchange format for mathematical notation.
 | Math                      | MathJSON                                                                 |
 | :------------------------ | :----------------------------------------------------------------------- |
 | $$\displaystyle\frac{n}{1+n}$$       | `["Divide", "n", ["Add", 1, "n"]]`                           |
-| $$\sin^{-1}^\prime(x)$$ | `["Apply", ["Derivative", ["InverseFunction", "Sin"]], "x"]` |
+| $$\sin^{-1}^\prime(x)$$ | `["Apply", ["Derivative", ["InverseFunction", "Sin"], 1], "x"]` |
 
 </div>
 
@@ -50680,8 +51533,10 @@ ce.parse('\\sqrt{t^2}').simplify(); // ➔ t
 - `ce.assign(name, value)` gives a symbol a value; `ce.declare(name, type)`
   gives it a type; `ce.assume(predicate)` records a fact used by
   `simplify()` and `solve()`.
-- These change the engine. Wrap temporary definitions in
-  `ce.pushScope()` … `ce.popScope()`, or use a separate engine.
+- These change the engine. For temporary values, use
+  `ce.withValues({ x: 2 }, () => …)`, or a separate engine. `ce.popScope()`
+  removes what was declared after `ce.pushScope()`, but `ce.assign()` to a
+  name that already had a value changes that value for good.
 - An unknown symbol is a free variable and an unknown function stays
   symbolic: `ce.parse('f(2)').evaluate()` is `f(2)`, not an error.
 
@@ -50780,7 +51635,7 @@ contract.
 | Calling `expr.expand()` or `expr.factor()` | the free functions `expand(expr)`, `factor(expr)` |
 | A MathJSON string `"hello"` read as text | it is a symbol; write `"'hello'"` or `{ "str": "hello" }` |
 | Wrapping `parse()` in `try`/`catch` to detect bad input | check `expr.isValid` and `expr.errors` |
-| `ce.assign()` in shared code leaking into later calls | `ce.pushScope()`/`ce.popScope()`, or a separate engine |
+| `ce.assign()` in shared code leaking into later calls | `ce.withValues({ x: 2 }, () => …)`, or a separate engine |
 | Passing an `async` function to `ce.withTimeLimit()` | `expr.evaluateAsync({ signal })` |
 
 ## Entry Points
@@ -53146,12 +54001,12 @@ labels, subtyping, and callback checks.
 
 ## Pattern matching
 
-**A bare name binds; pin a value with `==`.** `match x { Pi => … }` binds a
+**A bare name binds; pin a value with `=`.** `match x { Pi => … }` binds a
 new variable named `pi`. To compare against a value, pin it.
 
 ```epsil
 classify(x) = match x {
-  == pi => "pi"
+  = pi => "pi"
   0 => "zero"
   n if n > 0 => "positive"
   _ => "other"
@@ -53247,7 +54102,8 @@ indices, chained comparisons, and `**` for exponentiation.
 3. **`//` is a comment, not floor division**, and `=` assigns only as a whole statement — inside an expression it is `Equal`, never
    equality. Both fail *quietly* — see [Traps](#traps).
 
-There is no `print`. A program's value is the value of its **last statement**.
+`print(…)` writes to the console, as in Python. A program also has a value: the
+value of its **last statement**, which the command line displays.
 
 ## Variables and Functions
 
@@ -53296,6 +54152,7 @@ let double = x => 2x
 | `range(5, 0, -1)` | `Range(5, 1, -1)` |
 | `len(xs)` | `length(xs)` |
 | `sorted(xs)` / `sorted(xs, reverse=True)` | `sort(xs)` / `sort(xs, (a, b) => a > b)` |
+| `sorted(xs, key=lambda p: (p[1], p[0]))` | `sort(xs, p => (p[2], p[1]))` — tuples are ordered by their first components that differ, as in Python |
 | `sum`, `min`, `max`, `any`, `all` | `sum`, `min`, `max`, `any`, `all` |
 | `reversed(xs)` | `reverse(xs)` |
 | `zip(a, b)` | `zip(a, b)` |
@@ -53328,6 +54185,41 @@ A missing numeric dictionary field yields `NaN` rather than raising
 `KeyError`; a missing nonnumeric field remains `missing`. `isMissing`
 recognizes either representation, and `Coalesce(value, fallback)` supplies a
 default. See [Traps](#traps).
+
+### A variable that starts as `None`
+
+Declare the type of the values to come, and start with `missing`:
+
+```epsil
+let best: integer = missing
+for k in [3, 1, 2] {
+  if isMissing(best) || k < best { best = k }
+}
+best
+// ➔ 1
+```
+
+Every type accepts `missing` as "no value yet", so there is no
+`Optional[int]` to write. Test it with `isMissing(best)`, or replace it with
+`best ?? 0`; `best == missing` is not a test, because a comparison with
+`missing` is `false`. Without the type, `let best = missing` can hold only
+`missing`, and a later `best = 3` is an error. A variable that starts as one
+case of a sum type has the type of that case: annotate it too, as in
+`let shape: Shape = empty()`.
+
+When every path gives the variable a value before it is read, declare it with
+no value:
+
+```epsil
+let sign
+if -4 < 0 { sign = -1 } else { sign = 1 }
+sign
+// ➔ -1
+```
+
+A read of `sign` before it has a value is an error
+(`read-before-initialization`), so use `missing` when "no value yet" is a
+state that the program tests.
 
 ### Comprehensions
 
@@ -53433,7 +54325,7 @@ map(classify, [-2, 0, 5])
 ```
 
 Because a bare name binds, `match x { Pi => … }` does *not* test for π — it
-binds a fresh variable named `pi`. Write `match x { == Pi => … }`. This is the
+binds a fresh variable named `pi`. Write `match x { = Pi => … }`. This is the
 same rule as Python's (where a bare `case FOO:` is a capture pattern), but it
 bites more often because Epsil's constants are ordinary names.
 
@@ -53581,7 +54473,7 @@ still returns a plausible-looking value.
 | `xs[1:3]` | Python's half-open slice; `xs[2..3]` is 1-based and inclusive | check both ends |
 | `x^1/2` | `(x^1)/2` — `^` binds tighter than `/` | `sqrt(x)` or `x^(1/2)` |
 | `x = 5` inside an expression | Compares, rather than assigning — only a whole statement assigns | `:=` to assign in place, `==` to be explicit |
-| `print(x)` | Inert, nothing is printed | the program's value is its last statement |
+| `print(x)` as the last statement | Prints `x`, but the value of the program is then `nothing` | end the program with `x` |
 | `round(2.5)` | `3` (half away from zero), not Python's `2` | *(intentional)* |
 | `3!^2` | Diagnostic — the lexer reads `!^` as one token | `3! ^ 2` |
 | `a +b` | Diagnostic — an infix operator needs spaces on both sides or neither | `a + b` or `a+b` |
@@ -53661,7 +54553,7 @@ function does.
 | `a == b`, `SameQ[a, b]` | `a == b`, `a === b` — see below |
 | `expr // N` | `expr \|> N` (or `~>`) |
 | `N[expr]`, `N[expr, 25]` | `N(expr)`, `N(expr, 25)` |
-| `Hold[expr]` | `HoldValues(expr)` — evaluate with assigned symbols kept symbolic |
+| `Hold[expr]` | `Hold(expr)` quotes syntax. Inside it `evaluate(e)` inserts a value and `ReleaseHold(h)` splices syntax. Use `HoldValues(expr)` to evaluate with assigned symbols kept symbolic. |
 | `SetAttributes[f, HoldAll]; f[e_] := …` | `hold f(e) = …` — the whole definition holds its arguments. For `HoldFirst`, mark the parameter: `f(hold e, n) = …` holds `e` and evaluates `n` |
 | `print[x]` | *(no printing)* — the program's value is its **last statement** |
 | `%`, `Out[3]` | *(no history)* — bind with `let` |
@@ -53678,16 +54570,20 @@ Only the value of the **last** statement is returned; an earlier statement
 that evaluates to an error value also raises a diagnostic, so nothing vanishes
 silently.
 
+To replace in the value of a variable, use
+`replaceAll(Evaluate(expr), Rule(x, 3))`. See
+[explicit evaluation](/evaluation/#asking-for-a-value-explicitly).
+
 ### `==` vs `===` (Wolfram's `SameQ`) {#equality-vs-sameq}
 
-`==` is the semantic comparison: it evaluates, compares the values, and may
-stay an unresolved *condition* (`x == y` is what you hand to `solve`). `===`
-is `SameQ`: structural identity, no evaluation, and **total** — it always
-answers `True` or `False`.
+`==` evaluates the operands and may leave an unresolved *condition*
+such as `x == y`, which you can hand to `solve`. Like Wolfram's `SameQ`,
+`===` compares the structure of the evaluated values and always answers
+`True` or `False`.
 
 ```epsil
 (sin(pi) == 0, sin(pi) === 0, x === y, 1 === 1.0)
-// ➔ (true, false, false, true)
+// ➔ (true, true, false, true)
 ```
 
 Unlike Wolfram's `Equal`, `==` has no tolerance: two floats are equal only
@@ -53699,6 +54595,11 @@ One caveat for Wolfram users: `SameQ[1, 1.]` is `False` there, because `1` and
 `1.` are different *kinds* of number. In Epsil `1 === 1.0` is `True` — the
 lexer folds `1.0` to the integer literal `1`, and `===` compares number leaves
 by exact value, so `0.5 === 1/2` is `True` too.
+
+With `let a = 1`, `a === 1` is `true`. Use `isSame` for the expressions as
+written. For example, `isSame(1 + 1, 2)` is `false`. The name in
+`isSame(a, 1)` stays a name and gets the
+[`same-of-variable` warning](/errors/#same-of-variable).
 
 ## Lists and Parts
 
@@ -53776,6 +54677,10 @@ let squares = table(k^2, k in 1..5)
 ```
 
 `D(expr, x, x)` takes a second derivative (Wolfram's `D[expr, {x, 2}]`).
+`D`, `integrate`, `limit` and `series` take the formula as written. If `expr` is a
+variable containing a formula, write `D(evaluate(expr), x, x)` or
+`integrate(evaluate(expr), x)`. For a formula stored with `Hold`, use
+`ReleaseHold(expr)` in the same position.
 
 ```epsil
 sum(table(k^2, (k, 5)))
@@ -53807,7 +54712,7 @@ let g = x => x^2 + 1
 
 `match` replaces the whole `Switch`/`Which`/`Cases` family. It is structural
 and total: it always selects a case, and a bare identifier in pattern position
-**binds** rather than compares. Guards use `if`, and `== expr` pins a value.
+**binds** rather than compares. Guards use `if`, and `= expr` pins a value.
 
 ```epsil
 classify(z) = match z {
@@ -53823,7 +54728,7 @@ Because a pattern is parsed as an ordinary expression, matching on operator
 structure comes for free — a case pattern `a + b` destructures an `Add` and
 captures its operands, the Wolfram `Plus[a_, b_]` idiom. Blank patterns are
 spelled differently: `_` is the wildcard, `name` is a named capture (Wolfram's
-`name_`), `name: type` adds a type guard (`name_Integer`), and `...rest`
+`name_`), `:integer` tests a type (`_Integer`), `name: type` adds a type guard (`name_Integer`), and `...rest`
 captures the remainder of a list (`___`). See
 [Control Flow](/control-flow/#match) for the full pattern grammar.
 
@@ -54508,8 +55413,10 @@ Every name in that tower up to `complex` means a **finite** number. The
 infinities and `NaN` are not in any of them: they have types of their own,
 `infinity` and `nan`, and only the top of the tower covers all three —
 `number` is `complex`, `infinity` and `nan` together. So `f(x: real)` takes
-`3` and rejects `Infinity` and `NaN` with an `incompatible-type` error, while
-`f(x: number)` takes all of them.
+`3` and rejects `Infinity` with an `incompatible-type` error, while
+`f(x: number)` takes it. `NaN` is the one exception: a `NaN` argument is
+accepted at `real` and at `integer`, because `NaN` is what `0/0` or a read past
+the end of a list of numbers gives.
 
 ## When to write an annotation
 
@@ -54605,6 +55512,15 @@ end of a list of numbers gives.
 ```epsil
 function first(xs: list<integer>) -> integer { xs[1] }
 first([1, NaN])   // 1
+```
+
+The same holds for a field of a record and an element of a tuple: `{a: NaN}`
+is accepted at `record{a: real}`, and `(1, NaN)` at `tuple<real, real>`. The
+other fields and elements are still checked.
+
+```epsil
+function f(p: record{a: real}) { p.a + 1 }
+f({a: 0 / 0})   // NaN
 ```
 
 A **return** annotation (`-> integer`) is recorded in the function's
@@ -55478,6 +56394,19 @@ let q = deleteAt(p, "y")
 // ➔ ({"x": 1}, {"x": 1, "y": 2}, TypeFrom("record\{x: integer\}"))
 ```
 
+A copy made with the spread of a value of a record type has the fields of
+that type, and a field given after the spread replaces the field of the same
+name. So a copy with one field changed is a value of the record type, and a
+function that takes the record takes the copy:
+
+```epsil-live
+type alias pt = record{x: real, y: real}
+function norm1(p: pt) { abs(p.x) + abs(p.y) }
+let a: pt = {x: 1, y: 2}
+norm1({...a, y: -5})
+// ➔ 6
+```
+
 A **dictionary** has any keys, with values of one type: declare it
 `dictionary<V>` when a program reads keys that are not known in advance. A
 key that it does not have reads as the absent value of `V`:
@@ -56127,6 +57056,26 @@ This does not apply when the body returns or stores the local function,
 passes it to a function, calls it from a function literal, or assigns its
 name: the local function can then outlive the call, and a body that calls it
 or assigns a local that it assigns must declare the `scope` effect.
+A local function may call itself, or another local function of the body
+that the body only calls: such a call runs only while the body runs.
+A call from a function literal that `count`, `any`, `all` or `indexWhere`
+applies counts as a call of the body, because the result of these functions
+cannot keep the function literal. This function needs no effect specifier
+either:
+
+```epsil
+function countPositive(xs) {
+  let n = 0
+  function visit(x) { if x > 0 { n = n + 1 }; true }
+  count(xs, x => visit(x))
+  n
+}
+countPositive([1, -2, 3])
+// ➔ 2
+```
+
+A function literal given to `map` or `filter` does not count: their result
+keeps it.
 
 A function that passes a function literal to a function that **keeps** it does not
 need the `scope` effect for the assignments of the function literal: they happen when
@@ -56480,6 +57429,18 @@ Here `+` has whitespace after but not before: an **asymmetric** case. The
 parser recovers as infix `Add` but reports an
 `asymmetric-operator-whitespace` diagnostic (with a fix-it), since this is
 more useful to the author than silently ending the statement.
+
+An infix operator may touch a prefix `-` or `!` that follows it: `10^-3` is
+`10 ^ -3`, `x=-1` is `x = -1`, and `p&&!q` is `p && !q`. The lexer reads a
+run of operator characters as one token, but a run that is not an operator
+and is an infix operator followed by `-` or `!` is read as these two tokens.
+A run that is an operator keeps its meaning (`->`, `=>`, `!=`), and the
+precedence is that of the spaced form: `2^-x^2` is `2 ^ -(x^2)`.
+
+```epsil-live
+[10^-3, 2*-3, 5==-5]
+// ➔ [1/1000, -6, false]
+```
 
 ## Pipe: `|>` and `~>` {#pipe}
 
@@ -57315,7 +58276,12 @@ Three spellings, two meanings:
 
 - **`:=` always assigns.** It never compares.
 - **`==` always compares** (and `===` is `Same`, structural identity).
-  A third comparison tier asks the prover whether the two sides are equal
+  `===` evaluates both operands and compares the structure of the values.
+  After `let a = 1`, `(a === 1, 1 + 1 === 2, a == 1)` is
+  `(true, true, true)`. Use `isSame` to compare expressions as written.
+  Both `isSame(a, 1)` and `isSame(1 + 1, 2)` are `false`. The former gets
+  the [`same-of-variable` warning](/errors/#same-of-variable).
+  The function `identicallyEqual` asks the prover whether the two sides are equal
   for **every** value of their free variables:
   `identicallyEqual(sin(t)^2 + cos(t)^2, 1)` is `True`, where `==` leaves
   the equation as an inert condition. It is deliberately spelled as a call,
@@ -57684,6 +58650,124 @@ evaluated as usual. A held parameter read twice is evaluated twice — read
 it once into a `let` when that matters. See
 [Hold functions](/control-flow/#hold-functions).
 
+### Asking for a value explicitly
+
+Some library functions take an expression or a name in a particular
+position. Use `evaluate` to supply a value in that position.
+For example, `replaceAll` matches the target before evaluating the result.
+To match the expression stored in a list, read it first.
+
+```epsil
+let k = [h^2, 3h]
+(replaceAll(k[2], Rule(h, 2)), replaceAll(Evaluate(k[2]), Rule(h, 2)))
+// ➔ (3h, 6)
+```
+
+A parameter follows the same rule as a variable. In a function with
+parameter `e`, write `replaceAll(evaluate(e), Rule(x, 3))` to match inside
+the argument. A bare `e` matches the name itself.
+
+For structural replacement, hold the target. The rule can match inside
+the wrapper, which keeps the result unevaluated.
+
+```epsil
+replaceAll(Hold(x^2), Rule(x, 3)) // Hold(3^2)
+ReleaseHold(replaceAll(Hold(x^2), Rule(x, 3))) // 9
+```
+
+A rule can itself come from a variable or a list. Its left side is a
+pattern. Write `Rule(Evaluate(names[i]), 5)` to use the value of a list
+element as the pattern.
+
+Escapes work anywhere inside the target or pattern, up to the next
+quotation. `evaluate` inserts a value. `ReleaseHold` splices one layer of
+syntax. For example, the first rule below sees `x^2` and the second sees
+`9`.
+
+```epsil
+let x = 3
+let p = Hold(x^2)
+(replaceAll(ReleaseHold(p), Rule(x, 5)), replaceAll(evaluate(ReleaseHold(p)), Rule(x, 5)))
+// ➔ (25, 9)
+```
+
+Building a rule prepares its pattern once. Storing it copies the values
+its right side reads. A wildcard such as `_x` takes its value from the match.
+
+If a function declares which effects it uses, write the rules directly
+in `replaceAll` or in a list there. The effect checker can inspect those
+replacements and predicates. When it cannot see the rules supplied by a
+variable or a computation, it assumes they can have any effect.
+
+```epsil
+let x = 7
+let r = Rule(x, x + 1)
+(r, replaceAll(x^2, r))
+// ➔ (Rule(x, 7 + 1), 64)
+```
+
+`D`, `integrate`, `limit`, `series` and `jacobianMatrix` take the **formula as written**.
+A name in the formula stands for that symbol, even if it has a value.
+Use `evaluate` on just the part whose value you want.
+Here the first derivative keeps both symbols,
+the second uses the value of the coefficient, and the third differentiates
+the number `75`.
+
+```epsil
+let a = 3
+let x = 5
+(D(a*x^2, x), D(evaluate(a)*x^2, x), D(evaluate(a*x^2), x))
+// ➔ (2*a*x, 6*x, 0)
+```
+
+The result stays symbolic until another operation evaluates it. To keep
+the formula for later use, wrap the calculation in `Hold` and request its
+value inside the quotation.
+
+```epsil
+let a = 3
+let x = 5
+Hold(evaluate(D(a*x^2, x)))
+// ➔ Hold(2*a*x)
+```
+
+The variable of `D`, `integrate`, `limit`, `series` and polynomial operations
+such as `polynomialDegree` is a name. With `let v = x`, `D(x^3, v)` gives
+`0`. Write `D(x^3, Evaluate(v))` for `3x^2`. The request runs before the
+variable is bound and must yield a symbol. In an order specification,
+write `D(x^3, [Evaluate(v), 2])` for `6x`.
+
+With `let g = [x*y, x+y]`, the gradient `jacobianMatrix(g, [x,y])`
+is `[0,0]` because neither variable occurs in the name `g`.
+Use `jacobianMatrix(evaluate(g), [x,y])` for the matrix
+`[[y,x],[1,1]]`. The pipe `g |> jacobianMatrix` also supplies the value.
+A named function supplies its body and its declared parameter order.
+
+In `solve` and `nSolve`, a bare first name supplies its value. With
+`let eqs = [x+y == 3, x-y == 1]`, both `solve(eqs, [x,y])` and
+`solve(evaluate(eqs), [x,y])` give `[(2, 1)]`.
+
+Inside a written equation or list, names are literal. With `let a = 5`,
+`solve(x-a, x)` gives `[a]` and `solve(x-evaluate(a), x)` gives `[5]`.
+To keep an equation intact when `x` has a value, store
+`let h = Hold(x^2 == 4)` and use `solve(ReleaseHold(h), x)`.
+
+Names are also literal in variable lists in `solve`, `nSolve` and
+`jacobianMatrix`. With `let vs = [y, x]`, bare `vs` names a single
+variable. Use `evaluate(vs)` to read the list. Its order determines the
+order of solution tuples and the columns of a Jacobian.
+
+```epsil
+let vs = [y, x]
+solve([x + y == 3, x - y == 1], evaluate(vs))
+// ➔ [(1, 2)]
+```
+
+To compute one name, use `[x, evaluate(v)]`. To unpack a collection
+alongside other names, use `[...vs, z]`. A domain applies to the names
+supplied by a request. For example, with `let v = x`,
+`solve(x^2 - 4, Element(evaluate(v), 1..5))` gives `[2]`.
+
 ## Collections: literals are values, pipelines are generators
 
 A collection **literal** — a list `[…]`, set `set(…)` or dictionary — and a
@@ -57716,9 +58800,8 @@ when the expression is, but enumeration is deferred until the collection is
 materialized (displayed, indexed, aggregated, or iterated).
 
 An **assignment** is a snapshot for them too. When the right-hand side of a
-`let` or an `=` is a finite lazy collection that reads a variable, the
-statement stores the list of its elements, computed with the values the
-variables have at that statement:
+`let` or an `=` is a lazy collection that reads a variable, its elements are
+those that the values of the variables at that statement give:
 
 ```epsil
 let xs = [1, 2, 3]
@@ -57728,38 +58811,100 @@ xs = filter(xs, c => c > 2)
 // ➔ ([3], [2, 3])
 ```
 
-Two lazy collections stay lazy when they are assigned: one with no last
-element (`filter(1..oo, p)`), which cannot be listed, and one that reads no
-variable (`map(f, 1..1000000)`), which nothing can change. A `filter` over a
-dictionary also stays lazy. Such a collection is made as a call is: a
-variable that is one of its operands (`xs` in `filter(xs, p)`, `f` in
-`map(f, xs)`) gives the value that it holds at that statement, and its inline
-function is a closure. The closure reads a local of the block or the
-function that made the collection, and a global, when an element is
-computed, so a later assignment of the variable is seen:
+A field of an object stores a snapshot in the same way, so a field can be
+computed from its own elements:
+
+```epsil
+type Counter = object{counts: list<integer>}
+let c = Counter(counts: [1, 2])
+c.counts = [n + 1 for n in c.counts]
+c.counts
+// ➔ [2, 3]
+```
+
+The statement stores such a collection in one of two forms. A short one is
+stored as the list of its elements. One with no last element
+(`filter(1..oo, p)`), or whose source has more elements than the
+[materialization cap](/reference/collections/#the-materialization-cap),
+stays lazy, and the statement saves with it the values of the variables that
+it reads, also those that its function reads:
 
 ```epsil
 let k = 3
 let big = filter(1..oo, c => c > k)
 k = 10
 first(big)
-// ➔ 11
+// ➔ 4
 ```
 
-To keep the elements that the collection has at a statement, list them
-there: a finite part of it is listed by `listFrom`.
+A function that a `let` gives a name is a variable too, and is saved with the
+values of the variables that it reads. Three things are not saved:
+
+- The content of an object or of an array. The collection holds the object
+  itself, so an infinite collection sees a later write to one of its fields
+  or elements. A finite collection that reads an object or an array is
+  stored as a list, whatever its length.
+- What a function defined with `function` or `f(x) = …` reads. See the end of
+  this section.
+- Any variable of an infinite collection whose function has an effect, or
+  calls a function whose effects are not known (an element of a list of
+  functions). The function reads the variables when an element is computed.
+
+A collection that reads no variable and has no effect (`map(f, 1..1000000)`)
+stays lazy whatever its length: nothing can change it. A `filter` over a
+dictionary also stays lazy, with the values of its variables.
+
+To store the elements of a part of an infinite collection, list them with
+`listFrom`:
 
 ```epsil
 let k = 3
-let big = filter(1..oo, c => c > k)
-let firsts = listFrom(take(big, 3))
-k = 10
+let firsts = listFrom(take(filter(1..oo, c => c > k), 3))
 firsts
 // ➔ [4, 5, 6]
 ```
 
 A lazy collection that is not assigned (an argument, an operand) still reads
 program state **at materialization time**, like a generator in Python.
+
+A finite lazy collection **with an effect** is listed when it is assigned
+and when it is passed to a function of the program. It has an effect when
+its function assigns a variable outside itself, prints, draws a random
+number, or calls a function that does; here a named function counts. Its
+effects happen once, in the order of the elements, at the statement or at
+the call, and a read of the variable or of the parameter does not make them
+again:
+
+```epsil
+let c = 0
+function bump(x) scope { c = c + 1; c }
+let a = [bump(k) for k in 1..3]
+(sum(a), sum(a), c)
+// ➔ (6, 6, 3)
+```
+
+```epsil
+let c = 0
+function bump(x) scope { c = c + 1; c }
+function two(xs) { (listFrom(xs), listFrom(xs)) }
+(two(map(bump, 1..3)), c)
+// ➔ (([1, 2, 3], [1, 2, 3]), 3)
+```
+
+Each element of a comprehension is a computation of its own, also when it
+is a collection that reads no index:
+
+```epsil
+let c = 0
+function bump(x) scope { c = c + 1; c }
+let t = [[bump(i) for i in 1..2] for j in 1..2]
+(t, c)
+// ➔ ([[1, 2], [3, 4]], 4)
+```
+
+A collection with an effect and no last element (`map(bump, 1..oo)`) stays
+lazy: its function runs when an element is read, at each read. A
+collection with no effect stays lazy too, whatever its length.
 
 The **value of a program**, that is the value of its last statement, is a
 snapshot too. When the last statement gives a finite lazy collection, the
@@ -57782,10 +58927,10 @@ gives is not listed: nothing reads its value.
 flowchart TD
   rhs["let xs = … or xs = …"] --> lit{"right-hand side<br/>is a literal?"}
   lit -- yes --> snap["stored as its elements: a snapshot"]
-  lit -- "no: a lazy collection" --> reads{"reads a variable, as written?<br/>(an inline function counts;<br/>a named function is not inspected)"}
+  lit -- "no: a lazy collection" --> reads{"reads a variable, as written?<br/>(an inline function counts;<br/>a named function is not inspected)<br/>or has an effect?"}
   reads -- "no, as map(f, 1..1000000)" --> lazy["stays lazy: enumerated when materialized"]
-  reads -- yes --> fin{"has a last element?"}
-  fin -- "no, as filter(1..oo, c => c > k)" --> bound["stays lazy: its variable operands<br/>are read now, its function<br/>when an element is computed"]
+  reads -- yes --> fin{"short?<br/>(a last element, and a source<br/>within the materialization cap)"}
+  fin -- "no, as filter(1..oo, c => c > k)" --> bound["stays lazy, with the values<br/>of its variables at this statement"]
   fin -- yes --> snap2["stored as the list of its elements,<br/>computed with the values at this statement"]
 ```
 
@@ -57858,10 +59003,14 @@ The type of the cells chooses the storage:
 | A tuple of four integers in `0..255` (a pixel)     | Four bytes for each cell         |
 | Any other type                                     | One value for each cell          |
 
-Only an array of machine cells (the first three rows, and `color`) compiles.
-An array of any other cell type, `"integer"` with no bound included, runs in
-the interpreter: give the range of the integers, such as `"integer<-1..1>"`
-for steps of -1, 0 and 1, to get machine cells. An integer cell holds its
+JavaScript compiles machine cells (the first three rows and `color`).
+For unbounded `"integer"` cells, compiled code can use a named array
+from the engine or make a local array from a list of integers or a
+repeated integer. It reads the current cells and throws if a cell holds
+a symbolic value. Compiled arithmetic uses JavaScript numbers.
+For an array parameter, give the range of the integers, such as
+`"integer<-1..1>"` for steps of -1, 0 and 1, to get machine cells.
+In the interpreter an integer cell holds its
 value exactly. A `real` cell holds the machine
 number of the value, so `a[1] = 1/3` reads back as `0.3333333333333333`,
 where a list keeps `1/3`; declare `array<rational>` or `array<number>` to keep
@@ -58384,6 +59533,19 @@ canonicalize `["Declare", "W", {"value": 5, "constant": "True"}]` without
 evaluating it: `(k = W) => k` is then accepted as a constant default, and a
 call of it reads the variable `W`. The parameters with a
 default come after the parameters without one. A function with a rest parameter (`...xs`) has no defaults.
+A [constructor function](/types/#constructor-functions) has no
+defaults either: `function tb(n: string, k: integer = 1)` after
+`type tb = record{n: string, k: integer}` is an error. Write a second
+function that calls the constructor, or pass the argument.
+
+The type of a `const` default must fit the parameter type. When the value of
+the `const` is a computed value, its type is known only when the `const`
+statement runs. The check of the program before the run then accepts the
+default, and the function statement checks its type when it runs: with
+`type tf = tuple<num: list<number>, den: list<number>>` and
+`const unity = tf([1], [1])`, `function g(h: tf = unity) { h.den }` gives
+`g()` = `[1]`, and `function g(h: string = unity) { h }` is an error when it
+runs.
 
 A default fills an argument that the call leaves out, and nothing else: an
 argument that the call supplies is passed to the body as it is, also when it
@@ -58663,8 +59825,9 @@ g()   // ➔ 4
   and the body would get the name of the variable. Such a call is the error
   `held-argument-reads-caller-local`, also when the body does not read the
   parameter. Evaluate the expression into a local first, as `g` does below,
-  or give the variable as an argument of the hold function. A variable in the
-  operand of `Hold` is not this error.
+  or give the variable as an argument of the hold function. Written names inside `Hold` and `isSame` stay literal. An
+  active escape such as `Hold(evaluate(p))` can read a caller parameter
+  when the held argument is used.
 
 ```epsil
 hold id(e) = e
@@ -58966,6 +60129,85 @@ if x > 0 { 1 } else if x < 0 { 2 } else { 3 }
 A `{ }` block's value is its last expression — the same block semantics
 as a multi-statement program (see [Blocks](#blocks) below).
 
+### A condition that is neither true nor false {#undecided-condition}
+
+A condition can be neither `true` nor `false`: a comparison with a name that
+has no value (`m > 0` with `m` free), or a comparison that is not defined
+(`(1, 1) < (2, 1)`). An `if` whose value is discarded needs a decision.
+So does a branch that would transfer control with `break` or `continue`.
+An undecided condition then gives an `incompatible-type` error at the
+condition, as the condition of a [`while`](#loops) does. Neither branch runs.
+
+The same rule applies **even when you use the value** if a branch has
+a known impure effect. Examples include printing, drawing a random number,
+calling a function that changes an enclosing variable, and assigning to a
+variable declared outside the branch. That includes a parameter or local
+of the enclosing function. Once the condition is decided, the selected
+branch can do all of these things.
+
+<!-- epsil-test: expect-diagnostics -->
+```epsil
+let n = 0
+if m > 0 { n = 1 } else { n = 2 }
+n
+// ➔ 0, and the error incompatible-type at `m > 0`:
+//   incompatible type: boolean at `0 < m`
+```
+
+In an `else if` chain the error names the condition that is undecided, and
+an `if` without `else` gives the error too. An error in a function body ends
+the call, and the error is the value of the call. The `if` that ends the body
+of a loop is a statement when it changes a variable of the function:
+
+<!-- epsil-test: expect-diagnostics -->
+```epsil
+function total(xs, m) {
+  let s = 0
+  for x in xs { if x > m { s = s + x } }
+  s
+}
+let t = total([1, 2, 3], q)
+t
+// ➔ the error incompatible-type, when the call runs:
+//   incompatible type: boolean at `q < x`
+```
+
+With `total([1, 2, 3], 1)` the value is `5`. The same holds for a function
+that counts the checks it makes:
+
+<!-- epsil-test: expect-diagnostics -->
+```epsil
+let passed = 0
+let failed = 0
+function check(actual, expected) scope {
+  if actual == expected { passed = passed + 1 } else { failed = failed + 1 }
+}
+check(m, 2)
+[passed, failed]
+// ➔ [0, 0], and the error incompatible-type when the call runs:
+//   incompatible type: boolean at `m == 2`
+```
+
+A pure conditional used as a **value** can stay symbolic in an initializer,
+an operand, an argument or a function result. A branch can declare and
+update its own temporaries. For example, `if t > 0 { let k = a; k = k + 1; k } else { 0 }`
+can wait for `t`. Moving `let k = a` outside the branch makes the assignment
+an effect on the enclosing scope.
+
+To delay a computation with effects, put it in a function and call the
+function once the condition has a value. To keep a symbolic result, keep
+the branches pure.
+
+```epsil-live
+function size(x) { if x > 0 { "big" } else { "small" } }
+size(m)
+// ➔ If(0 < m, {"big"}, {"small"})
+```
+
+The [conditional expression](#the-conditional-expression-a-if-c-else-b)
+`a if c else b` is always a value. To run a branch only when a condition is
+known to be `true`, write `isTrue(c)`: it is `false` when `c` is undecided.
+
 ### The conditional expression `a if c else b`
 
 When both branches are single expressions, the braces are noise. The
@@ -59102,31 +60344,46 @@ net for that: it fires because the `Pi => 1` case is non-final and matches
 anything, not because `pi` is a reserved name. To test against the value of
 the constant, use a pin.
 
+A nested pattern can hide a constant even when later cases are reachable.
+For example, `(pi, x) => x` accepts any pair. Both `epsil check` and
+execution report `pattern-shadows-constant` on the unused `pi`. Write
+`(= pi, x)` to require π or `(_, x)` to ignore the first element.
+
+The warning covers library constants with multi-letter names (including
+`π`, an alias for `Pi`) and visible `const` declarations. A capture used
+in a guard or body, a typed or membership binding, and a rest capture
+stay quiet. Single-letter library names such as `e` and `i` are common
+variables and stay quiet too. The same check applies to nested patterns
+in `if let` and `while let`.
+
 ### Pins
 
-`== expr` matches the subject against the **value** of `expr`, evaluated in
+`= expr` matches the subject against the **value** of `expr`, evaluated in
 the enclosing scope — this is how to test a symbolic constant or a runtime
 variable, since a bare identifier always binds instead:
 
 ```epsil
 match x {
-  == pi => "is-pi"
+  = pi => "is-pi"
   _ => "no"
 }
 ```
 
 ```epsil
 match x {
-  == limit => 1
+  = limit => 1
   _ => 0
 }
 ```
 
+The older spelling `== expr` is also accepted. The serializer writes
+`= expr`. Parenthesize a comparison or conditional to pin its result.
+
 A pin is resolved at match time, and a pinned name may equally be a constant or
 a runtime variable — the parser cannot tell the two apart lexically, and does
-not need to. A pin of a *literal* (`== 5`) simply matches structurally, the
+not need to. A pin of a *literal* (`= 5`) simply matches structurally, the
 same as writing the literal directly; `Infinity`/`NaN` are numeric literals in
-Epsil, so `== Infinity` is a literal pin too, with no binding trap to avoid.
+Epsil, so `= Infinity` is a literal pin too, with no binding trap to avoid.
 
 ### Or-alternatives
 
@@ -59136,17 +60393,61 @@ matched:
 
 ```epsil
 match x {
-  1 | 2 | == pi => "small"
+  1 | 2 | = pi => "small"
   _ => "big"
 }
 ```
+
+For a choice of types use one union type, such as `:integer | string`.
+Write separate cases for membership constraints and other guarded
+patterns. The guard on an alternative applies to the whole case.
 
 Alternatives must be **binding-free** — `_` is fine (`[0, _] | [_, 0]`), but a
 named binding inside an alternative (`a | 2 => …`) is a
 `match-alternative-binding` diagnostic, since there is no single value for
 the body to bind `a` to when the alternatives disagree on shape.
 
+### Membership patterns
+
+Use `in` to test membership without naming the value. Write a name before
+`in` to use the value in the guard or body. The collection can be a list,
+a set such as `set(1, 2)`, a variable, or a computed range.
+
+```epsil
+let limit = 5
+match 4 {
+  n in 1..limit if n > 2 => n
+  _ => 0
+}
+// ➔ 4
+```
+
+Membership uses the same test as the expression `n in collection`. It runs
+after structural matching, with the pattern's bindings in scope. An
+undecided test falls through. You can mix pins, types and membership at
+any depth.
+
+```epsil
+match (pi, 3, 2) {
+  (= pi, :integer, n in 1..3) => n
+  _ => 0
+}
+// ➔ 2
+```
+
 ### Range patterns
+
+**Choose the range spelling carefully.** The collection `1..5` counts
+by ones. The older bare pattern `1..5` tests the whole closed interval.
+
+```epsil
+match 2.5 {
+  in 1..5 => 1
+  1..5 => 2
+  _ => 0
+}
+// ➔ 2
+```
 
 `lo..hi` in pattern position is an **inclusive numeric membership test**: the
 case is selected when the subject is a real number or an infinity and
@@ -59215,16 +60516,24 @@ match x {
 
 Two consequences worth knowing. First, this is a **carve-out**: a `Range`
 *value* can no longer be matched structurally in pattern position — write
-`== Range(1, 10)` (a pin) to compare against the range value itself. Second,
+`= Range(1, 10)` (a pin) to compare against the range value itself. Second,
 a range nested inside a list, tuple or dictionary pattern keeps its ordinary
 structural meaning; membership applies at the top level of a case pattern (or
 of an or-alternative). A `Range` whose bounds are not literals is likewise
 still an ordinary structural pattern.
 
-Because a run of operator characters lexes as one token, a **negative upper
-bound needs a space**: write `0 .. -1`, not `0..-1` (the same maximal-munch
-rule that makes `3! ^ 2` require its space). The formatter always spaces `..`
-in pattern position for this reason.
+A negative upper bound may touch the `..`: `-5..-1` is `-5 .. -1`, because a
+run of operator characters that is an infix operator followed by a prefix `-`
+reads as these two tokens (see [the whitespace
+rule](/operators/#the-whitespace-rule)). The formatter writes `-5 .. -1`.
+
+```epsil-live
+match -3 {
+  -5..-1 => "negative"
+  _ => "other"
+}
+// ➔ "negative"
+```
 
 ### Guards
 
@@ -59295,6 +60604,17 @@ binds `px = 3` and `py = 4` (the extra `z` key is ignored) and evaluates to
 
 ### Typed bindings
 
+Write `:integer` to check the type without introducing a name. The full
+type grammar applies, including unions such as `:integer | string`.
+
+```epsil
+match 2.5 {
+  :integer => 1
+  :real => 2
+}
+// ➔ 2
+```
+
 `name: type` binds like a bare identifier, plus an implicit type guard,
 conjoined with any explicit guard:
 
@@ -59317,6 +60637,27 @@ match z {
   a + b if a > 0 => a
   _ => 0
 }
+```
+
+A chain of `+`, `*`, `and` or `or` is one pattern with one operand for each
+term, because the subject is one sum, product or connective: `a + b + c`
+matches a sum of three terms, and `a + b` does not match it. To match a sum
+with any number of terms, bind the other terms with `...`:
+
+```epsil
+match x + y + z {
+  a + b => [a, b]
+  a + b + c => [a, b, c]
+  _ => []
+}
+// ➔ [x, y, z]
+```
+
+```epsil
+match x + y + z {
+  a + ...rest => rest
+}
+// ➔ y + z
 ```
 
 A call pattern names its operator as an expression does: a library spelling
@@ -59380,7 +60721,7 @@ A case covers a value only when it matches it unconditionally: a constructor
 pattern whose operands are all bindings, `_` or `...` (`node(v, cs)`,
 `node(v, ...)`), a typed binding (`g: green`, or `x: light` for the whole
 sum), a wildcard or bare binding, or an or-alternative of those. A case with
-an `if` guard, a literal operand (`jnum(0)`) or a pin (`== value`) is
+an `if` guard, a literal operand (`jnum(0)`) or a pin (`= value`) is
 conditional and counts for nothing, since the check does not reason about
 conditions. The subject's type is read from its annotation — a parameter, a
 typed `let`/`const`, or a typed `match` binding — and only a type the check
@@ -59496,7 +60837,8 @@ Two differences are worth remembering when the subject may be symbolic.
 `match` is **structural**: a symbolic `x` is not `0`, even though it might turn
 out to be zero, so it takes the wildcard case. And `match` is **total**: it
 always selects a case (or returns a `match-no-case` error), where an `if` on an
-undecidable condition can stay inert. When you want the semantic question —
+undecidable condition can stay symbolic when used as a pure value ([see above](#undecided-condition)). When you
+want the semantic question —
 "is this actually zero?" — use `if`.
 
 ## Loops
@@ -59845,6 +61187,17 @@ slots fit, the piped value takes the last one: `3 |> fill(2)` is
 The implicit argument only fills a hole. A call that is already complete is
 never rewritten: `xs |> f(y)` applies the *value* of `f(y)` to `xs`, exactly
 as if the pipe were not there.
+
+The variable of `solve`, `D`, `factor`, `series` and the polynomial functions
+can be left out, so `solve(x)` is already complete: it solves the expression
+`x`. Write the `_` to pipe an expression into one of these functions with a
+variable. Without it, `epsil check` warns
+([`pipe-into-variable`](/errors/#pipe-into-variable)).
+
+```epsil
+(x^2 == 4 |> solve(_, x), x^3 |> D(_, x))
+// ➔ ([2, -2], 3x^2)
+```
 
 A stage that is a **function** of one element of the piped list is applied to
 each element, so the pipeline above can shed its `map` entirely —
@@ -60633,6 +61986,27 @@ type list<T> is Summable where T is Summable {
 unless `string` is made `Summable` too. The conformance is recursive for
 free — `list<list<integer>>` conforms because `list<integer>` does, as the
 second call shows.
+
+A type you declare with type parameters conforms for every argument when
+the conformance names the type without a `where` clause, in the declaration
+(`type Bag<inout T> = … is Sized`) or after it (`type Bag is Sized` or
+`type Bag<T> is Sized`, with the names of the declared parameters):
+
+```epsil-live
+protocol Sized { function size(self: Self) -> integer }
+
+type Bag<inout T> = object{items: list<T>} is Sized {
+  function size(self: Self) -> integer { length(self.items) }
+}
+
+(size(Bag(items: [1, 2])), size(Bag(items: ["a"])))
+// ➔ (2, 1)
+```
+
+This is a conditional conformance whose clause has no requirement: each
+parameter keeps the bound of the declaration. A built-in type such as
+`list<T>` has no declared parameters, so its conformance names its variables
+in a `where` clause (`type list<T> is Sized where T`).
 
 In the body of a member, the type of a local or of a type test (`x is T`)
 can name a clause variable or `Self`. Each call reads them at its receiver: for a `list<list<integer>>`,
@@ -61967,7 +63341,10 @@ The binding is a name or a tuple destructuring pattern, with the same grammar
 as the `for` statement. The bound names are visible in the guard, in the later
 clauses and in the body, and nowhere outside the brackets. An element is kept
 only when its guard evaluates to `true`; a guard that cannot be decided
-excludes the element. An element that does not match a tuple pattern is the
+excludes the element, and the run gives the warning
+[`undecided-predicate`](/errors/#undecided-predicate): with `q` that has no
+definition, `[k for k in 1..3 if q(k) != 5]` is `[]`, with the warning. Write
+`isTrue(…)` around such a guard to decide it. An element that does not match a tuple pattern is the
 `incompatible-type` error value in its position, and the comprehension goes
 on with the next element: `[p + q for (p, q) in [(1, 2), 5, (3, 4)]]` has
 three elements, the second one the error. (A `for` loop stops on such an
@@ -61978,7 +63355,9 @@ A list comprehension is the engine's `Comprehension`, a lazy collection like
 iterated. A set comprehension deduplicates its values. In a dictionary
 comprehension the key is an **expression** — it is evaluated, and must produce
 a string — unlike the unquoted key of a literal `{one: 1}`, which is the
-string `"one"`. A repeated key keeps the last value.
+string `"one"`. A key in brackets has the meaning it has in a literal, so
+`{["a{k}"]: k for k in [1, 2]}` is the same as `{"a{k}": k for k in [1, 2]}`,
+`{"a1": 1, "a2": 2}`. A repeated key keeps the last value.
 
 The collection and the guard are read above the conditional expression, so a
 conditional, a pipeline, a `??` or a `->` in either position must be
@@ -62060,11 +63439,13 @@ To use a tuple's elements as list elements, convert explicitly: `ListFrom(t)` is
 
 ## `incompatible-type`
 
-A value's type does not match what its context requires — a typed declaration (`let x: string = …`) whose initializer has a different type, an argument outside a function's signature, or a value that fails a type ascription.
+A value's type does not match what its context requires — a typed declaration (`let x: string = …`) whose initializer has a different type, an argument outside a function's signature, a function body whose value is outside the declared result type (`function g() -> integer { "a" }`), or a value that fails a type ascription.
 
 The message reads "expected `T`, got `U`": T is what the context requires, U is what the value actually has. The diagnostic underlines the offending subexpression. When it underlines more than that (a whole statement), a site follows: "at `x`" quotes the subexpression. A type like `list<string^5>` is a list of exactly 5 strings; `integer` is a whole number, finite like every bare numeric type name.
 
 When two arguments of a call are in each other's place, a note says so ("arguments 1 and 2 look exchanged") and the fixit exchanges them: `map([1, 2, 3], x => x^2)` becomes `map(x => x^2, [1, 2, 3])`. `map` takes its function first, because it takes any number of collections after it; `filter`, `reduce` and most other operations take the collection first.
+
+When a list is written where a tuple is expected, a note says "a tuple is written with parentheses" and the fixit writes the parentheses: with `function move(p: tuple<real, real>)`, `move([0, 0])` becomes `move((0, 0))`. The same fixit applies to a declaration (`let p: tuple<real, real> = [1, 2]`), an assignment and a declared result. A tuple of a named type is built with its constructor instead: `point(0, 0)`.
 
 The check runs twice by design: once statically, when the program is canonicalized (reported before anything runs), and again during evaluation, where the mismatch becomes an error value that propagates outward (see `epsil doc runtime-error`).
 
@@ -62156,7 +63537,7 @@ In `f(1000, principal: 2000)` the first positional argument already occupies `pr
 
 A call passed arguments by name, but the called function has no declaration the engine can read parameter names from — it is undefined, a local function not yet declared, or held in a variable whose declared type gives no parameter names (`function`, or a signature such as `(number, number) -> number`).
 
-Named arguments are checked against the declaration the call resolves through; with no declaration visible there is nothing to check the names against. For a variable, only its declared type counts, never the function it holds now: that function can change after the call is written. A local of a function body declared with `let` and a function literal, with no type (`let h = (x, y) => x - y`), takes the names of that function literal only when no assignment of the body writes the local. Call it positionally, move the definition before the call, or declare the variable with a signature that names its parameters (`let g: (x: number, y: number) -> number = …`).
+Named arguments are checked against the declaration the call resolves through; with no declaration visible there is nothing to check the names against. For a variable, only its declared type counts, never the function it holds now: that function can change after the call is written. A declared type that is a union of signatures gives its parameter names when every member has the same names in the same order and the same optional parameters, as in `((x: number, y: number) -> integer) | ((x: number, y: number) -> string)`. When the members differ (`(x, y)` in one, `(y, x)` in another), a name does not say which argument it fills, and the call is this error. A local of a function body declared with `let` and a function literal, with no type (`let h = (x, y) => x - y`), takes the names of that function literal only when no assignment of the body writes the local. Call it positionally, move the definition before the call, or declare the variable with a signature that names its parameters (`let g: (x: number, y: number) -> number = …`).
 
 A function that calls itself in its own body takes the names of its own parameters: `function pw(x, n) { if n == 0 { 1 } else { x * pw(x, n: n - 1) } }` is accepted. A self-call in a later clause of a function with several clauses (`function f(0) { 1 }`, then `function f(n) { n * f(n: n - 1) }`) has no single list of names to match, and is this error: call it positionally.
 
@@ -62287,6 +63668,18 @@ Write `1 => { a = 2 }` to assign, or `1 => a == 2` if the comparison was meant. 
 
 The warning applies to the whole body of a `match` case, of a branch of a conditional expression and of a function, when the left side is a variable that the program declares, other than a constant, or an element or a field of a declared variable (`a[1] = 2`, `p.x = 2`), and nothing reads the value of the body. The body of a function counts as unread when each read of the function's name is a call whose value is discarded. A body whose value is read (`let r = match k { 1 => a = 2 }`, a function literal passed to `map` or `solve`, the last statement of the program) and an equation of a free name, of a constant, of a parameter or of a pattern variable, or of an element or a field of one, get no warning. It is a warning: the program still runs.
 
+## `same-of-variable`
+
+`isSame` compares expressions as written. With `let a = 1`, `isSame(a, 1)` is `false` because the name `a` differs from the number `1`. The same rule applies to function parameters and loop variables.
+
+Write `a === 1` for structural identity of the values or `a == 1` for mathematical equality. To evaluate only one operand before comparing the expressions, write `isSame(evaluate(a), 1)`. The warning lets the program run.
+
+## `pipe-into-variable`
+
+A pipe adds the piped value to a call only when a required argument is missing. The variable of `solve`, `D`, `factor`, `series` and the other operators on polynomials can be left out (`solve(x^2 == 4)` finds its unknown), so `solve(x)` is a complete call that solves the expression `x`. As a result, `x^2 == 4 |> solve(x)` gives `[0]`, and `x^3 |> D(x)` gives `1`.
+
+Write `_` where the piped value goes: `x^2 == 4 |> solve(_, x)` gives `[2, -2]`, and `x^3 |> D(_, x)` gives `3x^2`. When the variable can be left out, name the function alone: `x^2 == 4 |> solve`. It is a warning: the program still runs.
+
 ## `unused-variable`
 
 A `let` or `const` of a block, of a loop body or of a function body gives a name a value, and nothing in its scope reads the name. So in `function f(n) { let unused = n * 2; n + 1 }` the product is computed and thrown away. An unused name is often a sign of a mistake: a later line reads another name where it meant this one.
@@ -62299,9 +63692,15 @@ A local variable is given a value, by its `let` or by an assignment statement, a
 
 Remove the first value (`let s = n * n`), or read the name where it was meant. The warning is given only when no path of the program can read the first value: not when the second assignment is in a branch, when a function, a comprehension or a held expression of the scope reads the name, when a `break` or a `continue` is between the two statements, for a `const`, or for a binding at the top level of a program. It is a warning: the program still runs.
 
+## `undecided-condition`
+
+The condition of an `if` or a `while` calls a function that the library, the host and the program do not define: `g(x) = "{x}" if isInteger(x) else "{N(x)}"`, where the library has no `isInteger`. A call of an unknown function is not an error: it stays as written, as a symbolic value. So the condition is neither `true` nor `false` and stays unevaluated: `g(2)` gives `If(isInteger(2), …)`.
+
+Call a function that exists (`epsil doc <keyword>` searches the library), or define the function in the program. To test the type of a value, write `x is integer`. It is a warning: the program still runs.
+
 ## `undecided-predicate`
 
-The test of a `filter`, a `count` or a `countIf` gave a value that is neither `true` nor `false` for an element. A comparison with a name that has no value stays a comparison: for the element `z^2 + y`, the test `t => t != 0` gives `z^2 + y != 0`. A `filter` keeps an element only when its test is `true`, so this element is not kept, and `count` and `countIf` stay unevaluated.
+The test of a `filter`, a `count`, a `countIf` or the `if` of a comprehension gave a value that is neither `true` nor `false` for an element. A comparison with a name that has no value stays a comparison: for the element `z^2 + y`, the test `t => t != 0` gives `z^2 + y != 0`, and a call of a function that has no definition stays a call. A `filter` and a comprehension keep an element only when its test is `true`, so this element is not kept, and `count` and `countIf` stay unevaluated.
 
 Write `isTrue(…)` around the test to decide it: `isTrue(p)` is `true` when `p` is `true`, and `false` otherwise. So `filter(pairs, t => !isTrue(t[2] == 0))` keeps each pair whose second element is not known to be `0`, and `filter(pairs, t => isTrue(t[2] != 0))` keeps each pair whose second element is known not to be `0`.
 
@@ -62551,7 +63950,7 @@ To hold a new value, declare a name of the run: `let x = 3` makes a new binding 
 
 A function changes a variable outside it or makes an assumption, and it does not declare the `scope` effect. A function that writes outside itself must say so: an assignment to a top-level `let`, to a parameter or to a local of an enclosing function, an `assume`, or a call of a function that does one of these, in its body. A new function is not defined, and each call of it is not evaluated; a function that had a definition keeps it.
 
-A local function that the body only calls, and that changes only names that the body declares before it, does not write outside the body: `function w() { let a = 1; function bump() { a = a + 1 }; bump(); a }` needs no effect. When the body returns, stores or passes the local function, or calls it from another function literal, its writes count as writes outside the body.
+A local function that the body only calls, and that changes only names that the body declares before it, does not write outside the body: `function w() { let a = 1; function bump() { a = a + 1 }; bump(); a }` needs no effect. When the body returns, stores or passes the local function, or calls it from another function literal, its writes count as writes outside the body. A call from a function literal that `count`, `any`, `all` or `indexWhere` applies is a call of the body: the result of these functions cannot keep the literal.
 
 With `let a = 1`, `function f(x) { a = 2; x }` is this error. Declare the effect after the parameters: `function f(x) scope { a = 2; x }`. A function literal cannot declare effects, so a function assigned as `g = (k) => { a = k }` is written as a `function` statement: `function g(k) scope { a = k }`.
 
@@ -62879,11 +64278,11 @@ The [Core reference](/reference/core/) has the full description and the examples
 | `evaluate` | `Evaluate` | `(any) -> unknown` | Evaluate an expression. |
 | `evaluateAt` | `EvaluateAt` | `(f: function, lower: expression, upper: expression?) -> unknown` | Evaluate a function at one point or between two bounds. |
 | — | `Export` | `(any*) -> nothing` | Export names of a program: `Export(item, …)`, where an item is a name or `Tuple(local, public)`. |
-| `findRoot` | `FindRoot` | `(equations: any, params: any, options: dictionary?) -> dictionary` | FindRoot(equations, params): numerically find parameter values that zero the residuals. |
+| `findRoot` | `FindRoot` | `(equations: any, params: list<symbol \| tuple> \| symbol \| tuple, options: dictionary?) -> dictionary` | FindRoot(equations, params): numerically find parameter values that zero the residuals. |
 | — | `Function` | `(expression, (function \| symbol)*) -> function` | Function(body, param1, param2, …): a function literal. |
 | `graphemeClusters` | `GraphemeClusters` | `(broadcastable<character \| string>) -> list<character>` | A collection of grapheme clusters from a string. |
 | `head` | `Head` | `(any) -> symbol` | Return the head of an expression, the name of the operator |
-| — | `Hold` | `(any) -> unknown` | Hold an expression, preventing it from being canonicalized or evaluated until `ReleaseHold` is applied to it |
+| — | `Hold` | `(any) -> unknown` | Quote an expression as written. |
 | — | `HoldValues` | `(any, any?) -> expression` | HoldValues(body): evaluate `body` with its assigned free symbols shielded — each such symbol becomes a pure symbol (its declared type and in-scope assumptions apply, its assigned value does NOT) for the duration. |
 | — | `HorizontalSpacing` | `(number) -> nothing` | Horizontal spacing annotation. |
 | `identity` | `Identity` | `(T) -> T where T` | Return the argument unchanged |
@@ -62925,9 +64324,9 @@ The [Core reference](/reference/core/) has the full description and the examples
 | `random` | `Random` | `((collection<any> \| set<real>)?) random -> any` | Random(): non-deterministic real in [0, 1) |
 | `randomChoice` | `RandomChoice` | `((T, k: number) random -> T where T: string) & ((collection<any> \| set<real>, k: number) random -> list<any>)` | RandomChoice(domain, k): a list of k independent draws from `domain`, with replacement. |
 | `randomExpression` | `RandomExpression` | `() entropy -> expression` | Generate a random expression. |
-| — | `ReleaseHold` | `(any) -> unknown` | Release an expression held by `Hold` As an operand of `isSame`, which compares its operands as written, the operand is released and evaluated before the comparison, as with `evaluate`. |
-| `replaceAll` | `ReplaceAll` | `(any, any+) -> any` | ReplaceAll(expr, rules): apply one or more replacement rules to `expr`, then evaluate the result (Mathematica `expr /. rules`). |
-| — | `Rule` | `(match: expression, replace: expression, predicate: function?) -> expression` | Rule(match, replace, predicate): a pattern replacement rule. |
+| — | `ReleaseHold` | `(any) -> unknown` | Release an expression held by `Hold` In a value position, evaluate the released contents. |
+| `replaceAll` | `ReplaceAll` | `(any, (collection<expression<Rule> \| nothing> \| expression<Rule> \| nothing)+) -> any` | ReplaceAll(expr, rules): apply one or more replacement rules to `expr`, then evaluate the result (Mathematica `expr /. rules`). |
+| — | `Rule` | `(match: expression, replace: expression, predicate: function?) -> expression<Rule>` | Rule(match, replace, predicate): a pattern replacement rule. |
 | — | `RuntimeError` | `(expression<ErrorCode> \| string) -> never` | Construct an error value when evaluated: the runtime counterpart of a written `Error(…)`, which is a static diagnostic node. |
 | — | `Sequence` | `function` | Ordered sequence of expressions. |
 | — | `Signature` | `(symbol) -> nothing \| string` | Return the signature string of an operator. |
@@ -63215,7 +64614,7 @@ The [Relations reference](/reference/relop/) has the full description and the ex
 | — | `Greater` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Greater-than comparison (strictly greater than). |
 | — | `GreaterEqual` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Greater-than-or-equal comparison (greater than or equal to). |
 | `identicallyEqual` | `IdenticallyEqual` | `(any, any) -> boolean` | Identity comparison (`\equiv`). |
-| `isSame` | `IsSame` | `(any, any) -> boolean` | Compare two expressions for structural equality The operands are compared as written: they are not evaluated, so `isSame(1 + 1, 2)` is False. |
+| `isSame` | `IsSame` | `(any, any) -> boolean` | Compare two expressions for structural equality Compare the written trees after explicit escapes. |
 | — | `Less` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Less-than comparison (strictly less than). |
 | — | `LessEqual` | `(broadcastable<any>, broadcastable<any>*) -> boolean` | Less-than-or-equal comparison (less than or equal to). |
 | — | `NotApprox` | `(any, any*) -> boolean` | Negated approximate-equality relation (not approximately equal). |
@@ -63232,7 +64631,7 @@ The [Relations reference](/reference/relop/) has the full description and the ex
 | — | `NotTildeEqual` | `(any, any*) -> boolean` | Negated approximately/asymptotically-equal relation (not approximately equal). |
 | — | `NotTildeFullEqual` | `(any, any*) -> boolean` | Negated isomorphism/congruence relation (not isomorphic or congruent). |
 | — | `Precedes` | `(any, any*) -> boolean` | Precedes relation in an ordering (comes before). |
-| — | `Same` | `(any, any*) -> boolean` | Structural identity comparison (Epsil `===`). |
+| — | `Same` | `(any, any*) -> boolean` | Structural identity of evaluated values (Epsil `===`). |
 | — | `Succeeds` | `(any, any*) -> boolean` | Succeeds relation in an ordering (comes after). |
 | — | `Tilde` | `(any, any*) -> boolean` | Generic similarity relation (`\sim`): similar geometric figures, asymptotic equivalence, or "is distributed as". |
 | — | `TildeEqual` | `(any, any*) -> boolean` | Approximately or asymptotically equal |
@@ -63417,10 +64816,10 @@ The [Calculus reference](/reference/calculus/) has the full description and the 
 | `circleContour` | `CircleContour` | `(center: complex, radius: real, orientation: integer?) -> expression` | Closed circle: center, positive radius, optional orientation (+1 or -1). |
 | `circularIntegrate` | `CircularIntegrate` | `(function, limits+) -> number` | Closed-path integral. |
 | `contourIntegrate` | `ContourIntegrate` | `(expression, variable: symbol, contour: expression) -> number` | Symbolic integral over an explicit closed contour or the real line (`realLineContour`), using the residue theorem. |
-| — | `D` | `(expression, variables: symbol*) -> expression` | Symbolic partial derivative with respect to one or more variables. |
+| — | `D` | `(expression, variables: symbol*) -> expression` | Differentiate the written formula with respect to one or more variables. |
 | `dSolve` | `DSolve` | `(equation: expression, dependent: symbol, variable: symbol) -> expression` | Solve a differential equation symbolically. |
 | `derivative` | `Derivative` | `(function, order: integer<0..>*) -> function` | Derivative operator that returns a derivative function. |
-| `integrate` | `Integrate` | `(function, limits+) -> list<tuple> \| number \| tensor \| tuple` | Symbolic integral with optional bounds. |
+| `integrate` | `Integrate` | `(function, limits+) -> list<tuple> \| number \| tensor \| tuple` | Integrate the written formula with respect to the named variable. |
 | `interpolatingFunction` | `InterpolatingFunction` | `(list<any>, number?) -> number` | Piecewise-quartic dense-output interpolant of a numeric ODE solution (produced by `ndSolveFunction`). |
 | `jacobianMatrix` | `JacobianMatrix` | `(fs: any, variables: any?) -> value` | JacobianMatrix(fs, variables): the matrix of partial derivatives ∂fᵢ/∂xⱼ, one row per function and one column per variable. |
 | `limit` | `Limit` | `(function, point: number, direction: number?) -> number` | Limit of a function. |
@@ -63695,7 +65094,7 @@ The [Statistics reference](/reference/statistics/) has the full description and 
 | `populationCovariance` | `PopulationCovariance` | `(xs: collection<number \| tuple>, ys: collection<number>?) -> nan \| real` | Population covariance (n denominator) of paired data, given as two equal-length collections or one collection of (x, y) pairs. |
 | `populationStandardDeviation` | `PopulationStandardDeviation` | `((collection<number> \| number)+) -> nan \| real<0..>` | Population Standard Deviation of a collection of numbers. |
 | `populationVariance` | `PopulationVariance` | `((collection<number> \| number)+) -> nan \| real<0..>` | Population variance of a collection of numbers. |
-| `quantile` | `Quantile` | `(collection<number> \| distribution, broadcastable<real<0..1>>) -> nan \| real \| signed_infinity` | Quantile (inverse CDF): the least x with CDF(x) ≥ p, for p in [0, 1]. |
+| `quantile` | `Quantile` | `(collection<number> \| distribution, broadcastable<real<0..1>>) -> nan \| real \| signed_infinity` | Quantile (inverse CDF) of a distribution: the least x with CDF(x) ≥ p, for p in [0, 1]. |
 | `quartiles` | `Quartiles` | `((collection<number> \| number)+) -> tuple<lower: nan \| real \| signed_infinity, mid: nan \| real \| signed_infinity, upper: nan \| real \| signed_infinity>` | Lower quartile, median, and upper quartile of a collection. |
 | `randomSample` | `RandomSample` | `((xs: T, count: number) random -> T where T: string) & ((xs: indexed_collection, count: number) random -> list)` | RandomSample(xs, count): a list of count elements drawn from the indexed collection `xs`, without replacement. "Without replacement" is over POSITIONS, not values: on a multiset, repeats are expected — RandomSample([1, 1, 2], 2) can return… |
 | `skewness` | `Skewness` | `((collection<number> \| number)+) -> nan \| real` | Skewness of a collection of numbers. |
@@ -63865,8 +65264,8 @@ head(x^2)
 // ➔ [1, x]
 ```
 
-`Hold` keeps an expression in its written form: the expression is not
-evaluated until `ReleaseHold` removes the `Hold`.
+`Hold` quotes the written expression. Ordinary calls inside it stay
+unevaluated until you release the quotation.
 
 ```epsil
 Hold(1 + 2)
@@ -63876,6 +65275,41 @@ Hold(1 + 2)
 ```epsil
 ReleaseHold(Hold(1 + 2))
 // ➔ 3
+```
+
+Inside `Hold` and the two operands of `isSame`, use `evaluate(e)` to insert
+the value of `e`. Use `ReleaseHold(p)` to splice the contents of a quotation
+without running them. If `p` has no wrapper, its value goes in unchanged.
+
+```epsil
+let p = Hold(1 + 2)
+(Hold(evaluate(p)), Hold(ReleaseHold(p)), Hold(evaluate(ReleaseHold(p))))
+// ➔ (Hold(Hold(1 + 2)), Hold(1 + 2), Hold(3))
+```
+
+```epsil
+let y = a
+let z = Hold(x + ReleaseHold(y))
+y = 4
+z
+// ➔ Hold(x + a)
+```
+
+Escapes run once each, from left to right, when the quotation is built.
+The surrounding syntax does not run. Even a term multiplied by zero can
+contain an active escape. A nested `Hold` protects its own escapes until
+that quotation is constructed. Inserted syntax is left alone for this pass.
+
+Assignment and function return keep written names intact. Use `evaluate`
+to capture a value now. When you release the quotation, the remaining
+names resolve in the scope where you release it.
+
+```epsil
+function f(v) { Hold([v, evaluate(v)]) }
+let p = f(3)
+let v = 7
+ReleaseHold(p)
+// ➔ [7, 3]
 ```
 
 A function declared with `hold` receives each argument as it is written, not
@@ -63892,24 +65326,31 @@ f(a + 1)
 
 The `==` operator compares **values**. It approximates an exact value when
 the other operand is a float, and it uses no tolerance: `1e-12 == 0` is
-`false`. The `===` operator compares the expressions as they are
-**written** (after canonicalization). It never evaluates and never reads the
-value of a declared or assigned name.
+`false`. The `===` operator evaluates its operands and compares the
+structure of the resulting values. Use `isSame` to compare the expressions
+as written.
 
 ```epsil
-(sin(pi) == 0, sin(pi) === 0, 1e-12 == 0, 1e-12 > 0)
-// ➔ (true, false, false, true)
+(sin(pi) == 0, sin(pi) === 0, isSame(sin(pi), 0), 1e-12 == 0, 1e-12 > 0)
+// ➔ (true, true, false, false, true)
 ```
 
 ```epsil
 let x = 5
 (x == 5, x === 5)
+// ➔ (true, true)
+```
+
+To compare canonical expressions without reading the value of `x`,
+canonicalize the contents of a quotation and compare the held results.
+
+```epsil
+let x = 3
+(canonicalForm(Hold(x + 0)) === Hold(x), canonicalForm(Hold(x + 0)) === Hold(3))
 // ➔ (true, false)
 ```
 
-A parameter of a function, and the variable of a `for` loop or of a
-comprehension, is replaced by its argument before the comparison, so `===`
-can be used in a predicate:
+The same value comparison works in a predicate.
 
 ```epsil
 filter([1, 2, 3], e => e === 2)
@@ -65484,6 +66925,8 @@ BuiltinFunction("Sqrt")(16)
 
 Return the canonical form of an expression.
 
+For a quotation, construct it before canonicalizing the contents. Use `canonicalForm(evaluate(h))` for a stored quotation.
+
 Can be used to sort arguments of an expression.
 
 Sorting arguments of commutative functions is a weak form of canonicalization that can be useful in some cases, for example to accept "x+1" and "1+x" while rejecting "x+1" and "2x-x+1"
@@ -66125,7 +67568,7 @@ Structured error code with optional arguments.
 
 Evaluate an expression.
 
-As an operand of `isSame`, which compares its operands as written, the expression is evaluated before the comparison: `isSame(evaluate(1 + 1), 2)` is True.
+Inside `Hold` or `isSame`, insert the value at that position. For example, `isSame(evaluate(1 + 1), 2)` is True.
 
 ```epsil
 evaluate(x + x)
@@ -66234,7 +67677,7 @@ Export names of a program: `Export(item, …)`, where an item is a name or `Tupl
 
 ### findRoot
 
-MathJSON `FindRoot` · `(equations: any, params: any, options: dictionary?) -> dictionary`
+MathJSON `FindRoot` · `(equations: any, params: list<symbol | tuple> | symbol | tuple, options: dictionary?) -> dictionary`
 
 - `equations` — An equation, a residual expression read as `= 0`, or a list of either. Sample: `x^2 - 2`.
 - `params` — The list of parameter specs: a symbol, `(a, a0)` with a start value, or `(a, a0, lo, hi)` with bounds. Sample: `[(x, 1)]`.
@@ -66477,7 +67920,7 @@ let x = a + 1
 
 `(any) -> unknown`
 
-Hold an expression, preventing it from being canonicalized or evaluated until `ReleaseHold` is applied to it
+Quote an expression as written. During construction, `evaluate` inserts a value and `ReleaseHold` splices one layer of quoted syntax. A nested quotation owns its own escapes.
 
 ```epsil
 Hold(1 + 2)
@@ -66925,7 +68368,9 @@ MathJSON `NSolve` · `(any, any*) -> list`
 
 NSolve(equation, unknown): the solutions of an equation as floats.
 
-It is Mathematica `nSolve`: it takes the same operands as `solve`, including domain specs and systems of equations, and gives the `N` of each solution of `solve`, so `nSolve(x^2 == 2, x)` → `[1.414…, -1.414…]`. When `solve` finds no solution set, `nSolve` stays unevaluated: for a polynomial `solve` already gives numeric roots when there is no closed form, and `findRoot` gives one local root from a start value.
+It is Mathematica `nSolve`: it takes the same operands as `solve`, including literal unknowns, `evaluate(vs)` for computed names, domain specs and systems of equations, and gives the `N` of each solution of `solve`. A bare first name supplies its value.
+
+Inside an equation use `evaluate(a)` to read a coefficient or `ReleaseHold(h)` to splice held syntax. For example, `nSolve(x^2 == 2, x)` → `[1.414…, -1.414…]`. When `solve` finds no solution set, `nSolve` stays unevaluated: for a polynomial `solve` already gives numeric roots when there is no closed form, and `findRoot` gives one local root from a start value.
 
 ```epsil
 nSolve(x^2 == 2, x)
@@ -67404,7 +68849,7 @@ MathJSON `Print` · `(any*) console -> nothing`
 
 - arguments 1, … — A value to print; a string prints its content, without the quotes. Sample: `"Hello"`.
 
-Print the operands to the host console, separated by spaces and followed by a newline. String operands print their content (without quotes); other expressions print their text form, with the booleans and the absence markers written `true`, `false`, `nothing` and `missing`, also inside a collection. Evaluates to `nothing`. On a host without a console, prints nothing. When the host denies console access, evaluates to a `capability-denied` error.
+Print the operands to the host console, separated by spaces and followed by a newline. String operands print their content (without quotes); other expressions print their text form, with a symbol written as its name, without quotes, and the booleans and the absence markers written `true`, `false`, `nothing` and `missing`, also inside a collection. Evaluates to `nothing`. On a host without a console, prints nothing. When the host denies console access, evaluates to a `capability-denied` error.
 
 ```epsil
 print("Hello", 42)
@@ -67672,7 +69117,7 @@ randomExpression()
 
 `(any) -> unknown`
 
-Release an expression held by `Hold` As an operand of `isSame`, which compares its operands as written, the operand is released and evaluated before the comparison, as with `evaluate`.
+Release an expression held by `Hold` In a value position, evaluate the released contents. In a quotation, including a replacement target or pattern, splice the contents without running them. A value without a wrapper is inserted unchanged.
 
 ```epsil
 ReleaseHold(Hold(1 + 2))
@@ -67681,7 +69126,7 @@ ReleaseHold(Hold(1 + 2))
 
 ### replaceAll
 
-MathJSON `ReplaceAll` · `(any, any+) -> any`
+MathJSON `ReplaceAll` · `(any, (collection<expression<Rule> | nothing> | expression<Rule> | nothing)+) -> any`
 
 - argument 1 — The expression in which to replace; it is evaluated after the replacement. Sample: `x^2 + x`.
 - arguments 2, … — A rule, or a list of rules; all the rules are applied at once, in a single pass. Sample: `Rule(x, 3)`.
@@ -67692,7 +69137,9 @@ A rule is `Rule(lhs, rhs)`, or `lhs -> rhs` in LaTeX (parsed as `to`; in Epsil `
 
 A rule whose left side is a sum or a product, with no term or factor that is a wildcard, also replaces some of the terms of a longer sum, or some of the factors of a longer product, and keeps the others, so `replaceAll(a*b*c, Rule(a*b, z))` is `c*z`. Each call replaces one group of terms or factors of a sum or product. A product that has a matrix factor keeps the order of its factors, so it is replaced whole only.
 
-An argument that is a variable with a value is read as its value: after `let e = x + f(x)`, `replaceAll(e, Rule(x, 5))` is `5 + f(5)`, and a variable can hold a rule or a list of rules. A symbol with no value, a mathematical constant such as `pi` and the name of a function stay the symbol.
+Match the target as written, then evaluate the result. With `let k = [h^2, 3h]`, `replaceAll(k[2], Rule(h, 2))` gives `3h`.
+
+Use `replaceAll(evaluate(k[2]), Rule(h, 2))` to match the value of the element and get `6`. Inside the target and the pattern, `evaluate` inserts a value and `ReleaseHold` splices quoted syntax before matching. A variable or computation can supply a rule or a finite collection of rules.
 
 ```epsil
 replaceAll(x^2 + x, Rule(x, 3))
@@ -67706,9 +69153,11 @@ replaceAll(a*b*c, Rule(a*b, z))
 
 ### Rule
 
-`(match: expression, replace: expression, predicate: function?) -> expression`
+`(match: expression, replace: expression, predicate: function?) -> expression<Rule>`
 
 Rule(match, replace, predicate): a pattern replacement rule.
+
+Inside the pattern, `evaluate` inserts a value and `ReleaseHold` splices syntax once when the rule is built. The replacement waits for a match.
 
 With a predicate, `replaceAll` replaces a match only when the predicate gives `True`. The predicate receives one argument for each named wildcard of `match`, in the order of their first occurrence; the capture of a sequence wildcard (`__x`) is a list. A predicate that is not decided (`x > 0` for an unknown `x`) does not replace.
 
@@ -67827,11 +69276,17 @@ The unknown may be omitted: it defaults to the equation's single free variable, 
 
 When no unknown can be chosen, Solve stays unevaluated.
 
+A bare first name supplies its value once, including a stored system.
+
+A compound equation is literal. Use `evaluate(a)` to read a coefficient or `ReleaseHold(h)` to splice a held equation.
+
 If a host function returns an error while reducing a coefficient, Solve stays unevaluated. An empty list means there are no solutions.
 
 The Lambert forms `p(x)·b^q(x) = c`, with `p` and `q` linear in `x` or `p = a·x^m` and `q = g·x^n + d` (`m` divides `n`), are solved with `lambertW`: `solve(x·e^x == 2, x)` → `[lambertW(2)]`. For an unknown declared `real`, the roots are the principal branch `W₀` and, when `-1/e < z < 0` for the argument `z` of `W`, the branch `W₋₁`, the second real root; there is none for `z < -1/e`. For an unknown with no type, a linear `q` gives the family `lambertW(z, k)` for an integer `k`.
 
 Solve([eq1, eq2, …], [x, y, …]): solve a system of equations; each solution is a tuple of values in the order of the variable list, e.g. Solve([x + y == 3, x - y == 1], [x, y]) → [(2, 1)].
+
+Unknowns are literal names. Use `evaluate(vs)` to supply a symbol or list of symbols by value, or `[x, evaluate(v)]` to compute one name. A spread such as `[...vs, z]` reads the collection.
 
 An equation that is a polynomial in `u = x^a`, for a real symbol or an exact constant `a` other than zero, is solved for `u`, then `x = u^(1/a)`: `solve(x^(2a) - 3x^a + 2 == 0, x)` → `[2^(1/a), 1]`.
 
@@ -68024,7 +69479,7 @@ max(...(4, 9, 2))
 
 `(broadcastable<any>*) -> string`
 
-A string created by joining its arguments. The arguments are converted to their default string representation.
+A string created by joining its arguments. A string argument contributes its content; another argument its text form as `print` writes it, with a symbol written as its name and a boolean or an absence marker as `true`, `false`, `nothing` or `missing`.
 
 ```epsil
 String("x", 2)
@@ -69690,7 +71145,7 @@ function, or an expression that uses the implicit argument `"_"`.
 
 `(expression, expression, expression?) -> any`
 
-`If(c, e1, e2)` evaluates to `e1` when `c` is `True` and to `e2` otherwise; without `e2` it is the absent value of the domain of `e1` when `c` is `False`: `NaN` for a number, `missing` otherwise, as for a restriction `e1\{c\}`, which parses to `If(c, e1)`. Only the selected expression is evaluated.
+`If(c, e1, e2)` evaluates to `e1` when `c` is `True` and to `e2` otherwise; without `e2` it is the absent value of the domain of `e1` when `c` is `False`: `NaN` for a number, `missing` otherwise, as for a restriction `e1\{c\}`, which parses to `If(c, e1)`. Only the selected expression is evaluated. An undecided scalar condition leaves a pure selection symbolic. If a deferred expression has a known impure effect, evaluation gives an `incompatible-type` error at the condition. A branch can update its own local variables.
 When `c` is a flat list of booleans (`L < 3` with `L` a list), the selection is made at each position and the value is a list: `If([True, False, True], 1, 0)` is `[1, 0, 1]`, and with `L = [1, 3, 5]`, `If(L < 3, L, 0)` is `[1, 0, 0]`. `If(c, e1, e2)` is `Which(c, e1, True, e2)`: see `Which` for the rules of element-wise selection. A condition that is a scalar selects an arm whole, also when the arm is a list. A branch with an action (an assignment, a `Return`, a `Break` or a `Continue`) needs a boolean condition: a list condition is then an `incompatible-type` error.
 
 In Epsil, `If` is written `if c { a } else { b }`, or
@@ -70220,7 +71675,7 @@ Inside a `Match` pattern, `Pin(expr)` matches the value of `expr` (evaluated at 
 
 `(expression+) -> unknown`
 
-`Which(c1, e1, c2, e2, …)` evaluates to the value of the first `e` whose condition `c` is `True`, and to `missing` when no condition is `True`. A last clause with the condition `True` is the default. Only the selected expression is evaluated.
+`Which(c1, e1, c2, e2, …)` evaluates to the value of the first `e` whose condition `c` is `True`, and to `missing` when no condition is `True`. A last clause with the condition `True` is the default. Only the selected expression is evaluated. An undecided scalar condition leaves a pure selection symbolic. If a deferred expression has a known impure effect, evaluation gives an `incompatible-type` error at the condition. A branch can update its own local variables.
 Element-wise selection: when a condition is a flat list of booleans (`L < 3` with `L` a list), the selection is made at each position, as `numpy.select` does, and the value is a list. At each position, the first clause whose condition is `True` there gives the value: an expression that is a list gives its element at that position, any other expression gives its own value. With `L = [1, 3, 5]`, `Which(L < 2, 10, L < 4, L, True, 0)` is `[10, 3, 0]`. A selected expression whose type is a list and whose elements cannot be read yet (`foo(L)` with `foo` undeclared) keeps the `Which` symbolic.
   - A condition that is not a list applies to every position.
   - Every expression is a number, a point, or a flat list of numbers or of points with the length of the condition, and all have one kind. A nested list, a list of another length, a string and a list of strings are static errors, as is a condition that is a nested list or holds a `missing` cell. A relation (a boolean) is accepted.
@@ -71705,6 +73160,15 @@ To read one entry of a nested collection, give one index per level:
 // ➔ 9
 ```
 
+An index that is a list or a range selects several elements, and the indices
+after it read each selected element. So a range of rows followed by a column
+number is a column:
+
+```epsil
+[[2, 3, 4], [6, 7, 9]][1..2, 3]
+// ➔ [4, 9]
+```
+
 The [Linear Algebra](/reference/linear-algebra/) page has the
 operations on vectors, matrices and tensors.
 
@@ -72117,7 +73581,9 @@ Make a new mutable array from the elements of a finite collection, or from the c
 
 The second operand is a string that names the type of the cells, such as `"integer<0..255>"`. Without it, the cell type is the element type that a variable initialized with the collection takes (`number` for a list of numbers, `any` for an empty list), or the cell type of an array.
 
-The cell type chooses the storage, and only an array of machine cells compiles: an integer type with two finite bounds within `-2147483648..2147483647` (`"integer<0..255>"`, `"integer<-1..1>"`), `"real"`, a tuple of four integers within `0..255`, and `"color"`. Every other cell type, `"integer"` with no bound included, holds one value for each cell, which the interpreter runs and compiled code declines. To keep whole numbers in machine cells, give their range: `"integer<-1..1>"` for steps of -1, 0 and 1.
+Machine cells hold integers with two finite bounds within `-2147483648..2147483647` (`"integer<0..255>"`, `"integer<-1..1>"`), `"real"`, a tuple of four integers within `0..255`, or `"color"`. Other cell types store one expression per cell.
+
+JavaScript compiles machine cells. It also accepts `"integer"` without bounds for a named array captured from the engine or a local array made from a list of integers or a repeated integer. Reading a symbolic integer cell throws. Arithmetic uses JavaScript numbers. For an array parameter, give a range such as `"integer<-1..1>"` for steps of -1, 0 and 1.
 
 Each evaluation makes a new array. A source whose length is not finite or not known leaves the expression unevaluated.
 
@@ -72137,7 +73603,7 @@ Access an element of an indexed collection.
 
 If the index is negative, it is counted from the end.
 
-Multiple indices can be provided to access nested collections (e.g., matrices).
+Multiple indices can be provided to access nested collections (e.g., matrices): each index reads the value that the index before it selected. After a collection of indices, the next indices read each selected element, so `[[1, 2], [3, 4], [5, 6]][2..3, 1]` is the column `[3, 5]`.
 
 If the index is a finite collection of booleans, returns the elements where the mask is True (a mask is a filter over the positions up to the shorter of the mask and the collection; a `missing` or `NaN` member keeps nothing).
 
@@ -75948,7 +77414,7 @@ slice([9, 7, 5, 3], rangeOf([9, 7, 5, 3], [1, 2]))
 `((T, order: (((character) any -> unknown) | ((character, character) any -> boolean | number))?) -> T where T: string) & ((indexed_collection<T>, order: (((T) any -> unknown) | ((any, any) any -> boolean | number))?) -> list<T> where T: any)`
 
 - argument 1 — The collection to sort; a string gives the string of its characters in order. Sample: `[3, 1, 2]`.
-- `order` — A key function of one element, whose values are sorted in ascending order, or a comparison of two elements that returns `True` or a negative number when the first goes first; by default, ascending order. Sample: `x => -x`.
+- `order` — A key function of one element, whose values are sorted in ascending order, or a comparison of two elements that returns `True` or a negative number when the first goes first; by default, ascending order, with tuples ordered by their first components that differ. Sample: `x => -x`.
 
 Return the elements of the collection sorted according to the given comparison function.
 
@@ -78084,10 +79550,10 @@ congruence, and parses as `Congruent`.
 
 `(any, any) -> boolean`
 
-- argument 1 — One expression, compared as written, before it is put in canonical form. An operand wrapped in `Evaluate` or `ReleaseHold` is compared by its value. Sample: `x + 1`.
+- argument 1 — One expression, compared as written, before it is put in canonical form. Sample: `x + 1`.
 - argument 2 — The other expression. Sample: `1 + x`.
 
-Compare two expressions for structural equality The operands are compared as written: they are not evaluated, so `isSame(1 + 1, 2)` is False. To compare the value of an operand, wrap it in `evaluate` (or `ReleaseHold`): `isSame(evaluate(1 + 1), 2)` is True. To test mathematical equality, write `isTrue(a == b)`.
+Compare two expressions for structural equality Compare the written trees after explicit escapes. `evaluate` inserts a value and `ReleaseHold` splices quoted syntax. For example, `isSame(1 + 1, 2)` is False and `isSame(evaluate(1 + 1), 2)` is True.
 
 ```epsil
 isSame(x + 1, x + 1)
@@ -78253,9 +79719,9 @@ Precedes relation in an ordering (comes before).
 
 `(any, any*) -> boolean`
 
-Structural identity comparison (Epsil `===`).
+Structural identity of evaluated values (Epsil `===`).
 
-True iff every adjacent pair of operands is structurally identical.
+Evaluate each operand once and compare adjacent values without numeric tolerance. Lists are compared as a whole. Use `isSame` to compare expressions as written.
 
 `a === b`, also written `≣`, is `True` when the canonical forms of the
 operands are the same expression. It always answers, with no tolerance and
@@ -78515,12 +79981,13 @@ apart.
   infinity (`complexInfinity`, displayed as `~oo`): an infinity with no
   direction. Arithmetic on a signed
   infinity (`oo`, `-oo`) gives a signed infinity.
-- An **indeterminate form**, such as `0/0`, `oo - oo` or `oo * 0`, gives
-  `NaN`: a question with no value.
+- An **indeterminate form**, such as `0/0`, `oo - oo`, `oo * 0` or `oo^0`,
+  gives `NaN`: a question with no value. `0^0` is not one of them: it is `1`,
+  as every finite number to the power `0` is.
 
 ```epsil
-[1/0, 0/0, oo + 1, oo - oo, oo * 0, 1/oo]
-// ➔ [~oo, NaN, +oo, NaN, NaN, 0]
+[1/0, 0/0, oo + 1, oo - oo, oo * 0, 1/oo, 0^0, oo^0]
+// ➔ [~oo, NaN, +oo, NaN, NaN, 0, 1, NaN]
 ```
 
 `NaN` propagates: a numeric function of `NaN` is `NaN`. This is true for
@@ -81088,6 +82555,10 @@ Positive infinity (+∞).
 
 Exponentiation: raise a base to a power.
 
+A finite base to the power 0 is 1, the base 0 included: 0^0 is 1, as in a power series or a polynomial written from the term of degree 0.
+
+An infinite base to the power 0, 1 to an infinite power and 0 to a negative power are not numbers: NaN, NaN and ComplexInfinity.
+
 ```epsil
 [2^10, 2^(1/2), x^2 * x^3]
 // ➔ [1024,sqrt(2),x^5]
@@ -81110,6 +82581,16 @@ evaluated. A power of `i` uses the exponent modulo 4.
 ```epsil
 [(-1)^10000000, i^(10^30 + 1)]
 // ➔ [1,i]
+```
+
+A finite base to the power `0` is `1`, and `0^0` is `1` too, as in a power
+series or a polynomial written from its term of degree 0. An infinite base to
+the power `0` is `NaN`, and `0` to a negative power is `~oo`. A limit does not
+use the value of `0^0` (see `limit`).
+
+```epsil
+[0^0, oo^0, 0^(-1), (0..2)^0]
+// ➔ [1,NaN,~oo,[1,1,1]]
 ```
 
 A power with an infinite operand gives its limit. A base whose absolute value
@@ -83345,6 +84826,47 @@ integrate(2*x, (x, 1, 3))
 // ➔ 8
 ```
 
+`D`, `integrate`, `limit` and `series` use the formula as written.
+If `p` holds a formula, use `evaluate(p)` to supply it. The bare name
+`p` is constant with respect to `x`.
+
+```epsil
+let p = x^2
+(D(p, x), D(evaluate(p), x), integrate(p, x), integrate(evaluate(p), x))
+// ➔ (0, 2x, p * x, 1/3 * x^3)
+```
+
+The point a limit approaches, the center of a series and its order are
+values. The first argument remains a formula in each case.
+
+```epsil
+let p = x^2
+let a = 3
+let n = 2
+(limit(p, x, a), limit(evaluate(p), x, a),
+ series(p, x, 0, n), series(evaluate(p), x, 0, n))
+// ➔ (p, 9, p, x^2)
+```
+
+When you omit the variable, `D` infers it from the formula after processing
+explicit requests. In the first call below the only variable is `p`.
+
+```epsil
+let p = x^2
+(D(p), D(evaluate(p)))
+// ➔ (1, 2x)
+```
+
+Use `ReleaseHold` to insert a quoted formula without evaluating it. Here
+the stored formula and both results keep `x` symbolic.
+
+```epsil
+let p = Hold(x^2)
+let x = 5
+(D(ReleaseHold(p), x), integrate(ReleaseHold(p), x))
+// ➔ (2x, 1/3 * x^3)
+```
+
 A limit asks what a function approaches. The quotient below is undefined
 at zero, but approaches 1 from either side.
 
@@ -83503,7 +85025,7 @@ contourIntegrate(1/(x^2 + 1), x, realLineContour())
 
 `(expression, variables: symbol*) -> expression`
 
-Symbolic partial derivative with respect to one or more variables.
+Differentiate the written formula with respect to one or more variables. Use Evaluate to insert a value or ReleaseHold to splice a formula.
 
 `D(f, x)` is the derivative of the expression `f` with respect to `x`. With
 no variable, it is the single free variable of `f`, or `x` when there are
@@ -83888,7 +85410,11 @@ LaTeX; unapplied, it is written `f^{(1,0)}`, which parses back to the same
 - argument 1 — The integrand. Sample: `x => x^2`.
 - arguments 2, … — The variable of integration, alone for an antiderivative or with its bounds as `(x, a, b)`; several limits give a multiple integral.
 
-Symbolic integral with optional bounds.
+Integrate the written formula with respect to the named variable.
+
+Use Evaluate to insert a value or ReleaseHold to splice a formula.
+
+The optional bounds supply values in their enclosing scopes.
 
 ```epsil
 integrate(x^2, x)
@@ -84143,6 +85669,10 @@ JacobianMatrix(fs, variables): the matrix of partial derivatives ∂fᵢ/∂xⱼ
 
 `variables` is a list of symbols and may be omitted, in which case the free variables of `fs` are used, in lexicographic order.
 
+Formulas and variable names are literal. Use `evaluate(fs)` for a stored system or `ReleaseHold(h)` to splice a held formula.
+
+Use `evaluate(vs)` for a stored list of columns or `[x, evaluate(v)]` for a computed column.
+
 ```epsil
 jacobianMatrix([x^2 * y, x + z], [x, y, z])
 // ➔ [[2x * y,x^2,0],[1,0,1]]
@@ -84165,11 +85695,15 @@ Limit of a function.
 
 Limit(f, x, a) is the limit of f as x approaches a.
 
-Limit(f, a) does not write the variable: it is the first, in sorted order (an uppercase letter before a lowercase one), of the symbols that the expression f reads from outside: not a constant, a library name, a function, or a symbol bound inside f such as the index of a Sum. A symbol with an assigned value is a candidate too, so an assignment does not change the variable. A bare symbol f names a function: Limit(Sin, a) is the limit of sin(t) as t approaches a.
+Limit(f, a) does not write the variable: it is the first, in sorted order (an uppercase letter before a lowercase one), of the symbols that the expression f reads from outside: not a constant, a library name, a function, or a symbol bound inside f such as the index of a Sum. A symbol with an assigned value is a candidate too, so an assignment does not change the variable. A function name such as Sin still denotes its function. Other names in the formula are literal.
 
-A bare symbol f that holds a formula is read as that formula, and the variable is chosen from it: with G := sin(x), Limit(G, 0) is 0.
+Use Evaluate to insert a value or ReleaseHold to splice a held formula.
+
+The point and direction are values in the enclosing scope.
 
 The variable is bound: it never takes the value assigned to a symbol of the same name.
+
+The limit does not use the value 1 of 0^0: in a limit, 0^0 is an indeterminate form. The limit of x^x as x approaches 0 from above is 1, and the limit of 0^x is 0. A limit that does not exist is NaN under N().
 
 ```epsil
 limit(sqrt(x), 3)
@@ -84196,6 +85730,15 @@ gives a numeric approximation; `nLimit` computes one directly.
 // ➔ [1,1]
 [limit(1/x, x, 0, 1), limit(1/x, x, 0, -1)]
 // ➔ [+oo,-oo]
+```
+
+A limit does not use the value `1` of `0^0`: in a limit, `0^0` is an
+indeterminate form. The limit of `x^x` at 0 from above is 1, and the limit of
+`0^x` is 0.
+
+```epsil
+[N(limit(x^x, x, 0, 1)), N(limit(0^x, x, 0, 1)), 0^0]
+// ➔ [1,0,1]
 ```
 
 <MathJson name="Limit" latex={["\\lim"]}>
@@ -84553,7 +86096,7 @@ residue(exp(z)/z^2, z, 0)
 
 `(expression, variable: symbol?, point: value?, order: number?) -> number`
 
-- argument 1 — The expression to expand. Sample: `sin(x)`.
+- argument 1 — The expression as written. Use Evaluate to insert a value or ReleaseHold to splice held syntax. Sample: `sin(x)`.
 - `variable` — The variable of the expansion; by default, the single symbol of the expression, or `x` among several; with several symbols and no `x`, the call stays unevaluated.
 - `point` — The point of the expansion, possibly `Infinity`; by default, 0. Sample: `0`.
 - `order` — The order of the last term kept, in powers of the distance to the point (of `1/x` at infinity), after which a `BigO` term stands; by default, 5. Sample: `3`.
@@ -86255,7 +87798,7 @@ Source: https://epsil.dev/reference/number-theory/
 
 # Number theory
 
-The 70 definitions of the number theory library, each with its Epsil spelling, its MathJSON name, its signature and its full description.
+The 80 definitions of the number theory library, each with its Epsil spelling, its MathJSON name, its signature and its full description.
 
 ## Finite arguments
 
@@ -86482,6 +88025,186 @@ See also: [Bernoulli number](https://en.wikipedia.org/wiki/Bernoulli_number).
 ```
 
 </MathJson>
+
+### bitAnd
+
+MathJSON `BitAnd` · `(broadcastable<integer>, broadcastable<integer>+) -> integer`
+
+- argument 1 — An integer; a negative one is read in two’s complement, with infinitely many leading 1 bits. Sample: `12`.
+- arguments 2, … — A further integer, combined with the result of the integers before it by `BitAnd`. Sample: `10`.
+
+Return the bitwise AND of two or more integers: a bit of the result is 1 when that bit is 1 in every integer. A negative integer is read in two’s complement.
+
+```epsil
+bitAnd(12, 10)
+// ➔ 8
+```
+
+### bitGet
+
+MathJSON `BitGet` · `(n: broadcastable<integer>, k: broadcastable<integer>) -> integer<0..1>`
+
+- `n` — The integer whose bit is read; a negative one is read in two’s complement. Sample: `10`.
+- `k` — The index of the bit: 0 for the least significant bit. It must not be negative. Sample: `1`.
+
+Return the bit `k` of the integer `n`, 0 or 1: the coefficient of `2^k` in the binary form of `n`. The index `k` starts at 0, the least significant bit, because it is the exponent of the power of two; an index of a list starts at 1. A negative `n` is read in two’s complement, with infinitely many leading 1 bits. A negative `k` is an error.
+
+```epsil
+bitGet(10, 1)
+// ➔ 1
+```
+
+```epsil
+bitGet(10, 0)
+// ➔ 0
+```
+
+```epsil
+bitGet(-1, 100)
+// ➔ 1
+```
+
+### bitLength
+
+MathJSON `BitLength` · `(broadcastable<integer>) -> integer<0..>`
+
+- argument 1 — The integer whose bits are counted; a negative one is read in two’s complement. Sample: `255`.
+
+Return the number of bits of the integer `n`: the smallest `b ≥ 0` with `n < 2^b`, so 0 for 0. A negative `n` gives `bitLength(bitNot(n))`, the number of bits of its two’s complement without the sign bit: `bitLength(-8)` is 3.
+
+```epsil
+bitLength(255)
+// ➔ 8
+```
+
+```epsil
+bitLength(256)
+// ➔ 9
+```
+
+```epsil
+bitLength(0)
+// ➔ 0
+```
+
+```epsil
+bitLength(-8)
+// ➔ 3
+```
+
+### bitNot
+
+MathJSON `BitNot` · `(broadcastable<integer>) -> integer`
+
+- argument 1 — The integer whose bits are inverted. Sample: `12`.
+
+Return the bitwise NOT of an integer `n`: each bit of its two’s complement is inverted, which gives `-n - 1`.
+
+```epsil
+bitNot(12)
+// ➔ -13
+```
+
+### bitOr
+
+MathJSON `BitOr` · `(broadcastable<integer>, broadcastable<integer>+) -> integer`
+
+- argument 1 — An integer; a negative one is read in two’s complement, with infinitely many leading 1 bits. Sample: `12`.
+- arguments 2, … — A further integer, combined with the result of the integers before it by `BitOr`. Sample: `10`.
+
+Return the bitwise OR of two or more integers: a bit of the result is 1 when that bit is 1 in at least one integer. A negative integer is read in two’s complement.
+
+```epsil
+bitOr(12, 10)
+// ➔ 14
+```
+
+### bitRotateLeft
+
+MathJSON `BitRotateLeft` · `(n: broadcastable<integer>, k: broadcastable<integer>, width: integer) -> integer<0..>`
+
+- `n` — The integer whose bits are rotated, read modulo `2^width`: a negative one is read in two’s complement. Sample: `1`.
+- `k` — The number of places, read modulo `width`; a negative number rotates the other way. Sample: `1`.
+- `width` — The number of bits of the word: a positive integer. Sample: `8`.
+
+Return the `width` bits of the integer `n` rotated `k` places to the left: a bit that leaves the word on the left enters it on the right. `n` is read modulo `2^width`, so a negative `n` is read in two’s complement, and the result is in `0..2^width - 1`. `k` is read modulo `width`; a negative `k` rotates to the right, as `bitRotateRight(n, -k, width)`. A `width` that is not positive is an error.
+
+```epsil
+bitRotateLeft(1, 1, 8)
+// ➔ 2
+```
+
+```epsil
+bitRotateLeft(128, 1, 8)
+// ➔ 1
+```
+
+### bitRotateRight
+
+MathJSON `BitRotateRight` · `(n: broadcastable<integer>, k: broadcastable<integer>, width: integer) -> integer<0..>`
+
+- `n` — The integer whose bits are rotated, read modulo `2^width`: a negative one is read in two’s complement. Sample: `1`.
+- `k` — The number of places, read modulo `width`; a negative number rotates the other way. Sample: `1`.
+- `width` — The number of bits of the word: a positive integer. Sample: `8`.
+
+Return the `width` bits of the integer `n` rotated `k` places to the right: a bit that leaves the word on the right enters it on the left. `n` is read modulo `2^width`, so a negative `n` is read in two’s complement, and the result is in `0..2^width - 1`. `k` is read modulo `width`; a negative `k` rotates to the left, as `bitRotateLeft(n, -k, width)`. A `width` that is not positive is an error.
+
+```epsil
+bitRotateRight(1, 1, 8)
+// ➔ 128
+```
+
+```epsil
+bitRotateRight(-1, 3, 8)
+// ➔ 255
+```
+
+### bitShiftLeft
+
+MathJSON `BitShiftLeft` · `(n: broadcastable<integer>, k: broadcastable<integer>) -> integer`
+
+- `n` — The integer to shift. Sample: `3`.
+- `k` — The number of bits; a negative number shifts to the right. Sample: `4`.
+
+Return the integer `n` shifted `k` bits to the left: `n · 2^k`. A negative `k` shifts to the right, as `bitShiftRight(n, -k)`.
+
+```epsil
+bitShiftLeft(3, 4)
+// ➔ 48
+```
+
+### bitShiftRight
+
+MathJSON `BitShiftRight` · `(n: broadcastable<integer>, k: broadcastable<integer>) -> integer`
+
+- `n` — The integer to shift. Sample: `48`.
+- `k` — The number of bits; a negative number shifts to the left. Sample: `4`.
+
+Return the integer `n` shifted `k` bits to the right: `n / 2^k` rounded toward negative infinity, so that a negative `n` stays negative (`bitShiftRight(-5, 1)` is -3). A negative `k` shifts to the left, as `bitShiftLeft(n, -k)`.
+
+```epsil
+bitShiftRight(48, 4)
+// ➔ 3
+```
+
+```epsil
+bitShiftRight(-5, 1)
+// ➔ -3
+```
+
+### bitXor
+
+MathJSON `BitXor` · `(broadcastable<integer>, broadcastable<integer>+) -> integer`
+
+- argument 1 — An integer; a negative one is read in two’s complement, with infinitely many leading 1 bits. Sample: `12`.
+- arguments 2, … — A further integer, combined with the result of the integers before it by `BitXor`. Sample: `10`.
+
+Return the bitwise exclusive OR of two or more integers: a bit of the result is 1 when that bit is 1 in an odd number of the integers. A negative integer is read in two’s complement.
+
+```epsil
+bitXor(12, 10)
+// ➔ 6
+```
 
 ### carmichaelLambda
 
@@ -87185,7 +88908,7 @@ See also: [Extended Euclidean algorithm](https://en.wikipedia.org/wiki/Extended_
 
 - argument 1 — The integer or rational to factor; 0 and ±1 give `[(0, 1)]`, `[(1, 1)]` and `[(-1, 1)]`. Sample: `360`.
 
-Return the prime factorization of an integer `n` as a list of `[prime, exponent]` tuples, ordered by ascending prime. For a negative `n`, a leading `[-1, 1]` tuple carries the sign. A rational `p/q` is factored as `p` and `q`, the exponents of the primes of `q` being negative.
+Return the prime factorization of an integer `n` as a list of `[prime, exponent]` tuples, ordered by ascending prime. For a negative `n`, a leading `[-1, 1]` tuple carries the sign. A rational `p/q` is factored as `p` and `q`, the exponents of the primes of `q` being negative. The integers 0, 1 and -1 have no prime factor, and give the one tuple `[0, 1]`, `[1, 1]` and `[-1, 1]` (the convention of Mathematica), so a tuple can hold a value that is not a prime: a product over the tuples, such as a multiplicative function, must skip the tuples whose first element is less than 2.
 
 ```epsil
 factorInteger(360)
@@ -87195,6 +88918,11 @@ factorInteger(360)
 ```epsil
 factorInteger(12/35)
 // ➔ [(2, 2),(3, 1),(5, -1),(7, -1)]
+```
+
+```epsil
+factorInteger(1)
+// ➔ [(1, 1)]
 ```
 
 360 is 2³ · 3² · 5, so its factorization is the list of the tuples
@@ -88877,13 +90605,18 @@ rationalReconstruction(2, 11)
 
 `(broadcastable<integer>) -> integer`
 
-- argument 1 — The integer whose divisors are taken; it stays unevaluated below 1. Sample: `12`.
+- argument 1 — The integer whose divisors are taken; its sign is ignored, and 0 stays unevaluated. Sample: `12`.
 
-Number of positive divisors of n.
+Number of positive divisors of n. The sign of `n` is ignored, as for `divisorSigma`; `sigma0(0)` is undefined.
 
 ```epsil
 sigma0(12)
 // ➔ 6
+```
+
+```epsil
+sigma0(-6)
+// ➔ 4
 ```
 
 The number of positive integers that divide `n` with no remainder. The
@@ -88913,9 +90646,9 @@ See also: [Divisor function](https://en.wikipedia.org/wiki/Divisor_function).
 
 `(broadcastable<integer>) -> integer`
 
-- argument 1 — The integer whose divisors are taken; it stays unevaluated below 1. Sample: `12`.
+- argument 1 — The integer whose divisors are taken; its sign is ignored, and 0 stays unevaluated. Sample: `12`.
 
-Sum of positive divisors of n.
+Sum of positive divisors of n. The sign of `n` is ignored, as for `divisorSigma`; `sigma1(0)` is undefined.
 
 ```epsil
 sigma1(12)
@@ -88952,9 +90685,9 @@ See also: [Divisor function](https://en.wikipedia.org/wiki/Divisor_function).
 
 `(broadcastable<integer>) -> rational`
 
-- argument 1 — The integer whose divisors are taken; it stays unevaluated below 1. Sample: `12`.
+- argument 1 — The integer whose divisors are taken; its sign is ignored, and 0 stays unevaluated. Sample: `12`.
 
-Sum of reciprocals of positive divisors of n.
+Sum of reciprocals of positive divisors of n. The sign of `n` is ignored, as for `divisorSigma`; `sigmaMinus1(0)` is undefined.
 
 ```epsil
 sigmaMinus1(12)
@@ -90408,13 +92141,12 @@ determinant([1..2, 3..4])
 // ➔ -2
 ```
 
-The operator `*` chooses from the type of its operands, and a list of ranges is
-not typed as a matrix, so `*` multiplies element by element. Use
-`matrixMultiply` for the matrix product:
+The operator `*` also reads such a list as a matrix, and gives the matrix
+product, as `matrixMultiply` does:
 
 ```epsil
 [1..2, 3..4] * [1..2, 3..4]
-// ➔ [[1,4],[9,16]]
+// ➔ [[7,10],[15,22]]
 ```
 
 Matrices are stored in **row-major** order: the first element of the outer
@@ -90606,6 +92338,13 @@ power of `0` gives the identity matrix and a negative power uses the inverse.
 ```epsil
 [[1, 2], [3, 4]] ^ -1
 // ➔ [[-2,1],[3/2,-1/2]]
+```
+
+The rows can be ranges or calls:
+
+```epsil
+[1..2, 3..4] ^ 2
+// ➔ [[7,10],[15,22]]
 ```
 
 ## Exact and numeric results
@@ -94394,10 +96133,10 @@ $\frac{1}{N} \sum_{i=1}^N (x_i - \mu)^2$.
 
 `(collection<number> | distribution, broadcastable<real<0..1>>) -> nan | real | signed_infinity`
 
-- argument 1 — The distribution, or a collection of numbers whose empirical quantile agrees with `Quartiles` at 1/4, 1/2 and 3/4. Sample: `normalDistribution(0, 1)`.
+- argument 1 — The distribution, or a collection of numbers, whose quantile interpolates linearly between two sorted data (method 7 of Hyndman and Fan). Sample: `normalDistribution(0, 1)`.
 - argument 2 — The probability p, from 0 to 1; 0 and 1 give the ends of the support, or the least and the greatest datum. Sample: `0.975`.
 
-Quantile (inverse CDF): the least x with CDF(x) ≥ p, for p in [0, 1]. The first argument may also be a data collection, in which case the empirical quantile is returned. A list of probabilities returns one quantile per probability for the same sample or distribution.
+Quantile (inverse CDF) of a distribution: the least x with CDF(x) ≥ p, for p in [0, 1]. The first argument may also be a data collection. The quantile of n sorted data x₁ ≤ … ≤ xₙ then interpolates linearly between two of them: with h = (n − 1)·p + 1, it is x_⌊h⌋ + (h − ⌊h⌋)·(x_⌊h⌋₊₁ − x_⌊h⌋). This is method 7 of Hyndman and Fan, the default of numpy, R and Julia. At p = 1/2 it is the median. At 1/4 and 3/4 it can differ from `quartiles`, which takes the medians of the two halves of the data. A list of probabilities returns one quantile per probability for the same sample or distribution.
 
 ```epsil
 quantile(normalDistribution(0, 1), 0.975)
@@ -94405,8 +96144,13 @@ quantile(normalDistribution(0, 1), 0.975)
 ```
 
 ```epsil
+quantile([1, 2, 3, 4], [0.1, 0.5, 0.9])
+// ➔ [1.3,2.5,3.7]
+```
+
+```epsil
 quantile([1, 2, 3, 4, 5], 1/4)
-// ➔ 3/2
+// ➔ 2
 ```
 
 ```epsil
@@ -94452,7 +96196,7 @@ maximum.
 
 - arguments 1, … — The data, as collections or single numbers that form one sample; no data gives a triple of `NaN`. Sample: `[1, 2, 3, 4, 5]`.
 
-Lower quartile, median, and upper quartile of a collection. Uses the Moore–McCabe (exclusive-hinges) convention: the sample is split at its median, and Q1/Q3 are the medians of the lower/upper halves with the overall median excluded from both halves when the sample size is odd.
+Lower quartile, median, and upper quartile of a collection. Uses the Moore–McCabe (exclusive-hinges) convention: the sample is split at its median, and Q1/Q3 are the medians of the lower/upper halves with the overall median excluded from both halves when the sample size is odd. `quantile` at 1/4 and 3/4 can differ: it interpolates linearly between two data (method 7 of Hyndman and Fan).
 
 ```epsil
 quartiles([1, 2, 3, 4, 5])
@@ -94727,8 +96471,9 @@ the variable `m`, as does `2 * m`.
 
 Keep the factors of a compound unit together. In `3 kg*m/s^2` all three
 names are units. In `36 km / h` the divisor is a variable. Use one factor
-after the slash, with an integer power if needed. Write `9.81 m/s^2` or
-`9.81 m/s²` for acceleration. In `2 m^2` the power applies to the unit.
+after the slash, with an integer power if needed, or a group of units in
+parentheses. Write `9.81 m/s^2` or `9.81 m/s²` for acceleration, and
+`8.314 J/(mol*K)` for a molar heat capacity. In `2 m^2` the power applies to the unit.
 To square the quantity, write `(2 m)^2`.
 
 ```epsil
@@ -94970,9 +96715,17 @@ An unknown unit has no default.
 
 ## Unit arguments
 
-Use `quantity` for a computed magnitude. In a unit argument, a local
-binding takes precedence over an alias. A quoted unit such as `"inches"`
-or a literal such as `2 inches` works even with a variable named `inches`.
+Use `quantity` for a computed magnitude. In `quantity`, `unitConvert`,
+`isCompatibleUnit` and `unitDimension`, a unit name or alias keeps its
+meaning even if a variable has the same name. With `let t = "m"`,
+`quantity(2, t)` means two tonnes. Write `quantity(2, Evaluate(t))`
+for two metres. A function can read a unit from its caller the same way.
+
+```epsil
+function inUnit(q, target: string) { unitConvert(q, Evaluate(target)) }
+inUnit(2 km, "m")
+// ➔ 2000 m
+```
 
 A unit is a name such as `m`, `km` or `h`, or a product, quotient or power
 of names. Each unit operand of `quantity`, `unitConvert`, `isCompatibleUnit`
@@ -95994,7 +97747,8 @@ The compiled route differs from the interpreter in three ways:
 - **Arithmetic is machine arithmetic.** Every number is a float: `1/3` is
   `0.3333333333333333`, `sqrt(2)` is `1.4142135623730951`, and `2 + 1` is the
   float `3.0` (written `3`, and `{num: "3.0"}` with `--json`). A pole is
-  `+oo` or `NaN`, where the interpreter answers an exact value.
+  `+oo` or `NaN`, where the interpreter answers an exact value. Rounding can
+  change the answer of a test for equality, as the example below shows.
 - **Every symbol must have a value.** The interpreter keeps a symbol with no
   value symbolic (`x + 1` evaluates to `x + 1`); compiled code has no
   symbolic values, so such a program is a runtime error naming the symbol.
@@ -96014,6 +97768,24 @@ error: Unbound symbol: `x` has no value; a compiled program cannot keep a symbol
 1 | x + 1
   | ^^^^^
 ```
+
+The weights `1/6`, `1/3`, `1/3` and `1/6` add to exactly 1, and the sum of the
+four floats does not. A program that tests the sum with `==` takes the other
+branch when it is compiled:
+
+```bash
+$ npx epsil -e 'isUnit(w: list<real>) = sum(w) == 1
+isUnit([1/6, 1/3, 1/3, 1/6])'
+true
+$ npx epsil --compile -e 'isUnit(w: list<real>) = sum(w) == 1
+isUnit([1/6, 1/3, 1/3, 1/6])'
+false
+```
+
+Where an approximate answer is enough, compare with a tolerance:
+`abs(sum(w) - 1) < 1e-9` gives `true` on both routes. Where the algorithm needs
+exact cancellation, such as a polynomial division that tests a remainder for
+zero, do not compile it.
 
 A value the compiled code answers that cannot be printed (the program
 evaluates to a function) is a runtime error too. A color is answered in the
@@ -96144,7 +97916,10 @@ style has no options:
   (a long string, a comment).
 - `^` and `..` are written tight (`x^2`, `1..10`); every other infix operator
   has a space on each side (`1 / k`, `2 * x`). A type keeps its spelling
-  (`list<real>`).
+  (`list<real>`). A type written on several lines is put on one line. A type
+  declaration that does not fit has each field of its record type on a line,
+  with no comma after the last field, or each variant of its sum type on a
+  line that starts with `|`. A field whose type is a record stays on one line.
 - A list, a tuple or an argument list that does not fit has one element per
   line and a trailing comma. A list of literals (numbers, strings, names, and
   lists or tuples of them) fills each line instead. When the last argument of
@@ -96159,7 +97934,9 @@ style has no options:
   the next line, the line breaks after `=`, and each operand is on a line of
   its own, one level in. In the condition of `if`,
   `while` and `for`, the continuation lines are indented by four spaces, so
-  they stand apart from the body.
+  they stand apart from the body. In the result of a case of `match`, after `=>`
+  and outside brackets, the chain breaks after each operator: a line that starts with an operator
+  starts the next case (`== lim => …`).
 - A body with one statement is on one line when it fits; a body with several
   statements has one statement per line. `else` follows `}` on the same line.
   A dictionary is written tight against its braces (`{a: 1}`), a body with a
@@ -97002,7 +98779,8 @@ g(x) + f(2)
   chain broken before its dots: `b.grow(2)` then `  .grow(3)`).
 - **Whitespace rule**: an infix operator has spaces on both sides or neither
   (`a + b` or `a+b`; `a +b` is a diagnostic). Prefix `-x`/`!x` and postfix
-  `n!` must touch their operand.
+  `n!` must touch their operand. An infix operator may touch a following
+  prefix `-` or `!`: `10^-3` is `10 ^ -3`, `x=-1` is `x = -1`.
 - **Types** (optional) use the Compute Engine type language:
   `let n: integer = 4`, `f(x: real) -> real = x^2`. Parameter types are
   enforced at call time.
@@ -97055,6 +98833,7 @@ actually happens → write instead:**
 | `7 // 2` floor division | **Silent wrong value**: `//` starts a comment, so this is just `7` | `floor(7 / 2)` |
 | `7 / 2` integer division | Exact rational `7/2`, not `3` or `3.5` | `floor(7 / 2)` for `3`; `N(7 / 2)` for `3.5` |
 | `range(1, 5)` excludes end | Inert call + did-you-mean; `Range(1, 5)` **includes** 5: `[1,2,3,4,5]` | `1..n` for 1…n inclusive (empty when `n < 1`) |
+| `isSame(a, 1)` to compare values | Compares the name `a` as written. With `let a = 1` the answer is `false` and `epsil check` warns | `a === 1` for structural identity of values, `a == 1` for mathematical equality |
 | `x = 5` at top level | Assigns — `=` assigns only as a whole statement with a name on the left | `x == 5` for the equation |
 | `# comment` | Diagnostic (`#` introduces pragmas) | `// comment` or `/* … */` |
 | `def f(x):` / `(x) => …` / `lambda x: …` | Parse diagnostics; `(x) -> …` is recovered with a did-you-mean-`=>` fixit | `f(x) = expr`, `x => expr`, or `function f(x) { … }` |
@@ -97062,7 +98841,7 @@ actually happens → write instead:**
 | `elif` | Parse diagnostic | `else if` |
 | `return` | Reserved word, **not implemented** | A block's value is its last expression |
 | `break` / `continue` | Work as expected inside a `while`/`for` body; the loop context resets at every function and function literal boundary | *(nothing to change)* |
-| `print(x)` | Inert unknown call; nothing prints | The program's value is its **last statement** |
+| `print(x)` to give the result | Prints `x` to the host console; its value is `nothing` | End the program with `x`: the program's value is its **last statement** |
 | `len(xs)` | Inert + did-you-mean | `length(xs)` |
 | `s[0]` / `len(s)` on a string | Works — a string is a collection of its characters (grapheme clusters), 1-based | `s[1]`, `length(s)` |
 | `"a" + "b"` | Error values inside an `Add` | `"{a} and {b}"` interpolation, or `join(a, b)` |
@@ -97222,7 +99001,7 @@ path
 ```
 
 Structural `match` (an expression; `_` is the wildcard; a bare name **binds**
-— use `== expr` to compare against a value):
+— use `= expr` to pin a value, `:integer` to test a type and `in xs` to test membership):
 
 ```epsil
 classify(n) = match n {
@@ -97297,9 +99076,12 @@ search by concept with `epsil doc <keywords>`.
 - **Dictionaries**: `keys`, `values`.
 - **Absence**: `missing` preserves a missing position; `nothing` is the value
   of an empty block, kept as an element like any other value; `isMissing`,
-  `Coalesce`.
+  `Coalesce`. A variable with no value yet: `let best: integer = missing`
+  (with the type; `let best = missing` can hold only `missing`), then
+  `isMissing(best)` or `best ?? 0`, not `best == missing`.
 - **Symbolic**: `simplify`, `HoldValues(body)` (evaluate `body` with its
-  assigned symbols kept symbolic), `solve(eq == v, x)`, `D(expr, x)`,
+  assigned symbols kept symbolic), `solve(eq, x)` for a stored equation,
+  `solve(x-evaluate(a), x)` for a stored coefficient, `D(expr, x)`,
   `derivative(f)`, `integrate`, `N`, `type`, `isError(x)` (true for an error
   value, or an expression carrying one).
 
@@ -97354,15 +99136,15 @@ sort([3, 1, 4, 1, 5], (a, b) => a > b)
   once). The prefix holds every parameter; a `hold` marker on a parameter
   (`f(hold e, n) = …`) holds only that one, and the other arguments are
   evaluated and type-checked as in an ordinary function.
-- **Binder variables stay symbolic**: `D(expr, x)` and `integrate(expr, x)`
-  treat `x` symbolically even if `x` has an assigned value; the *result*
-  then evaluates with the value. So `let x = 2` followed by
-  `N(D(x^3 + x, x))` is `13` — the derivative is taken first.
-- **A variable that holds a formula is read by `D`, `integrate` and
-  `series`**: `let G = sin(x); D(G, x)` is `cos(x)`, and
-  `let G = sin(x); integrate(G, x)` is `-cos(x)`. The `x` in the value is
-  the variable of `D`. A sum or a product does not read it: its index does
-  not reach into the value of another variable.
+- **`D`, `integrate`, `limit` and `series` take the formula as written.**
+  They return symbolic results even when coefficients or variables have
+  assigned values. To use a stored formula, write `D(evaluate(expr), x)`
+  or `integrate(evaluate(expr), x)`. For a quotation, use `ReleaseHold(expr)`
+  to insert the formula without evaluating its contents.
+  A loop variable is a name too. To read the symbol it holds, write
+  `[polynomialDegree(x^3 * y, Evaluate(v)) for v in [x, y]]` for `[3, 1]`.
+  With bare `v` the result is `[0, 0]`.
+  A sum or a product binds its index only in the written expression.
 - **Interpolating a collection broadcasts**: `"{expr}"` with a list-valued
   `expr` maps the string over the elements, yielding a *list of strings*
   (`"n = {[1, 2]}"` → `["n = 1", "n = 2"]`), not one string containing the
@@ -97376,8 +99158,8 @@ sort([3, 1, 4, 1, 5], (a, b) => a > b)
 - **`3!^2` is a diagnostic** — the lexer reads `!^` as one operator token.
   Space it: `3! ^ 2`.
 - **`match` binds bare names**: `match x { Pi => … }` does not compare with π
-  — it binds a new variable named `pi`. Pin values with `==`:
-  `match x { == Pi => … }`.
+  — it binds a new variable named `pi`. Pin values with `=`, as in
+  `match x { = Pi => … }`.
 - **The dot calls protocol functions only**: `c.area()` is `area(c)` when
   `area` is a `protocol` function the type of `c` conforms to. A library
   function is not reached that way — `xs.Sort()` is the error
@@ -99436,7 +101218,7 @@ structurally:
 
 ```epsil
 match x {
-  == pi => "is-pi"
+  = pi => "is-pi"
   _ => "no"
 }
 ```
@@ -99511,8 +101293,11 @@ match n {
 ]
 ```
 
-A typed binding compiles its type test into that same guard slot, conjoined
-with any explicit guard:
+Type and membership constraints use the same guard slot. The parser emits
+`MatchesType` for `n: integer` and `Element` for `n in xs`. For `:integer`
+and `in xs` it generates a distinct capture for each position. The serializer
+omits those names when it recovers the constraints. An explicit guard
+runs after the constraints.
 
 ```epsil
 match n {
@@ -99528,7 +101313,7 @@ match n {
   [
     "MatchCase",
     "_n",
-    ["And", ["Element", "n", "integer"], ["Greater", "n", 0]],
+    ["And", ["MatchesType", "n", ["TypeFrom", {"str": "integer"}]], ["Greater", "n", 0]],
     {"str": "positive integer"}
   ],
   ["MatchCase", "_", {"str": "other"}]
@@ -100940,7 +102725,7 @@ a promise that it never changes.
    operands are gone entirely. A constant whose value may be zero is not
    folded: with `z` declared `{ value: 0, isConstant: true }`, `z/z` and
    `0/z` stay quotients, and their value is `NaN`, as for `0/0`. The power
-   `z^0` is `NaN`, as `0^0` is. The same holds for an operand that has the
+   `z^0` is `1`, as `0^0` is. The same holds for an operand that has the
    number 0 as a factor: `(0x)/(0x)` and `0/(0x)` stay quotients, and their
    value is `NaN`.
 
@@ -101123,13 +102908,13 @@ ce.expr(['Sin', 1], { form: 'structural' }).operatorDefinition?.name;
 
 ## Bound-Symbol Equality
 
-This section describes the **Structural** tier of comparison — `Same` and
-`expr.isSame()`. See
+The JavaScript method `expr.isSame()` compares the supplied expressions.
+`Same` (Epsil `===`) compares evaluated values. It compares names inside
+two library `Hold` quotations by spelling, even if only one quotation
+acquired bindings during construction. The JavaScript method keeps
+binding identity inside quotations too. See
 [Comparing Expressions](/compute-engine/guides/symbolic-computing/#comparing-expressions)
-for the three tiers and how they differ. This contract is a property of
-binder identity, not of value following, so it is **unchanged** by the
-equality-tier semantics: the arithmetic and prover tiers do not enter into
-it.
+for the three tiers.
 
 **Bound-symbol equality is per-binder-instance.** Each canonicalization of a
 binder mints fresh bindings, so the `n` of one `Sum` and the `n` of a
@@ -101909,7 +103694,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z))^{(n)}(z)=z\times(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z))^{(n-2)}(z)+(n-2)(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z))^{(n-3)}(z)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z), n), z)=z\operatorname{Apply}(\operatorname{Derivative}(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z), n-2), z)+(n-2)\operatorname{Apply}(\operatorname{Derivative}(z\mapsto C\operatorname{Ai}(z)+D_{\mathrm{var}}\operatorname{Bi}(z), n-3), z)$$
 
 **Holds when** $z\in\mathbb{C}\land n\in3..\infty\land C\in\mathbb{C}\land D_{\mathrm{var}}\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
@@ -101944,7 +103729,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$((r^2+4r)-n^2+4)(z\mapsto\operatorname{J}_{n}(z))^{(r+2)}(0)+(r+1)(r+2)(z\mapsto\operatorname{J}_{n}(z))^{(r)}(0)=0$$
+$$((r^2+4r)-n^2+4)\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{J}_{n}(z), r+2), 0)+(r+1)(r+2)\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{J}_{n}(z), r), 0)=0$$
 
 **Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -102099,7 +103884,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z^2(r^2+7r+12)\frac{(z\mapsto\operatorname{K}_{\nu}(z))^{(r+4)}(z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{(z\mapsto\operatorname{K}_{\nu}(z))^{(r+3)}(z)}{(r+3)!}+(r\times(r+4)-z^2-\nu^2+4)\frac{(z\mapsto\operatorname{K}_{\nu}(z))^{(r+2)}(z)}{(r+2)!})-2z\frac{(z\mapsto\operatorname{K}_{\nu}(z))^{(r+1)}(z)}{(r+1)!}-\frac{1}{r!}(z\mapsto\operatorname{K}_{\nu}(z))^{(r)}(z)=0$$
+$$(z^2(r^2+7r+12)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{K}_{\nu}(z), r+4), z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{K}_{\nu}(z), r+3), z)}{(r+3)!}+(r\times(r+4)-z^2-\nu^2+4)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{K}_{\nu}(z), r+2), z)}{(r+2)!})-2z\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{K}_{\nu}(z), r+1), z)}{(r+1)!}-\frac{1}{r!}\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{K}_{\nu}(z), r), z)=0$$
 
 **Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -102198,7 +103983,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$z^2(r^2+7r+12)\frac{(z\mapsto\operatorname{J}_{\nu}(z))^{(r+4)}(z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{(z\mapsto\operatorname{J}_{\nu}(z))^{(r+3)}(z)}{(r+3)!}+((r\times(r+4)+z^2)-\nu^2+4)\frac{(z\mapsto\operatorname{J}_{\nu}(z))^{(r+2)}(z)}{(r+2)!}+2z\frac{(z\mapsto\operatorname{J}_{\nu}(z))^{(r+1)}(z)}{(r+1)!}+\frac{1}{r!}(z\mapsto\operatorname{J}_{\nu}(z))^{(r)}(z)=0$$
+$$z^2(r^2+7r+12)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{J}_{\nu}(z), r+4), z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{J}_{\nu}(z), r+3), z)}{(r+3)!}+((r\times(r+4)+z^2)-\nu^2+4)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{J}_{\nu}(z), r+2), z)}{(r+2)!}+2z\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{J}_{\nu}(z), r+1), z)}{(r+1)!}+\frac{1}{r!}\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{J}_{\nu}(z), r), z)=0$$
 
 **Holds when** $\nu\in\mathbb{Z}\land z\in\mathbb{C}\land r\in\mathbb{N}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -102327,7 +104112,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z^2(r^2+7r+12)\frac{(z\mapsto\operatorname{I}_{\nu}(z))^{(r+4)}(z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{(z\mapsto\operatorname{I}_{\nu}(z))^{(r+3)}(z)}{(r+3)!}+(r\times(r+4)-z^2-\nu^2+4)\frac{(z\mapsto\operatorname{I}_{\nu}(z))^{(r+2)}(z)}{(r+2)!})-2z\frac{(z\mapsto\operatorname{I}_{\nu}(z))^{(r+1)}(z)}{(r+1)!}-\frac{1}{r!}(z\mapsto\operatorname{I}_{\nu}(z))^{(r)}(z)=0$$
+$$(z^2(r^2+7r+12)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{I}_{\nu}(z), r+4), z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{I}_{\nu}(z), r+3), z)}{(r+3)!}+(r\times(r+4)-z^2-\nu^2+4)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{I}_{\nu}(z), r+2), z)}{(r+2)!})-2z\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{I}_{\nu}(z), r+1), z)}{(r+1)!}-\frac{1}{r!}\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{I}_{\nu}(z), r), z)=0$$
 
 **Holds when** $\nu\in\mathbb{Z}\land z\in\mathbb{C}\land r\in\mathbb{N}$ &nbsp;_or_&nbsp; $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -102343,7 +104128,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$z^2(r^2+7r+12)\frac{(z\mapsto\operatorname{Y}_{\nu}(z))^{(r+4)}(z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{(z\mapsto\operatorname{Y}_{\nu}(z))^{(r+3)}(z)}{(r+3)!}+((r\times(r+4)+z^2)-\nu^2+4)\frac{(z\mapsto\operatorname{Y}_{\nu}(z))^{(r+2)}(z)}{(r+2)!}+2z\frac{(z\mapsto\operatorname{Y}_{\nu}(z))^{(r+1)}(z)}{(r+1)!}+\frac{1}{r!}(z\mapsto\operatorname{Y}_{\nu}(z))^{(r)}(z)=0$$
+$$z^2(r^2+7r+12)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{Y}_{\nu}(z), r+4), z)}{(r+4)!}+z\times(2r^2+11r+15)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{Y}_{\nu}(z), r+3), z)}{(r+3)!}+((r\times(r+4)+z^2)-\nu^2+4)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{Y}_{\nu}(z), r+2), z)}{(r+2)!}+2z\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{Y}_{\nu}(z), r+1), z)}{(r+1)!}+\frac{1}{r!}\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{Y}_{\nu}(z), r), z)=0$$
 
 **Holds when** $\nu\in\mathbb{C}\land z\in\mathbb{C}\setminus\lbrace0\rbrace\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -102368,7 +104153,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$((r^2+4r)-n^2+4)(z\mapsto\operatorname{I}_{n}(z))^{(r+2)}(0)-(r+1)(r+2)(z\mapsto\operatorname{I}_{n}(z))^{(r)}(0)=0$$
+$$((r^2+4r)-n^2+4)\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{I}_{n}(z), r+2), 0)-(r+1)(r+2)\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{I}_{n}(z), r), 0)=0$$
 
 **Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -102656,7 +104441,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\frac{(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r+4)}(z)}{(r+4)!}=\frac{-1}{z^2(r^2+7r+12)}(2(r^2+5r+6)z\frac{(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r+3)}(z)}{(r+3)!}+((r^2+3r+z^2)-2z\eta-\ell\times(\ell+1)+2)\frac{(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r+2)}(z)}{(r+2)!}+2(z-\eta)\frac{(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r+1)}(z)}{(r+1)!}+\frac{1}{r!}(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z))^{(r)}(z))$$
+$$\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z), r+4), z)}{(r+4)!}=\frac{-1}{z^2(r^2+7r+12)}(2(r^2+5r+6)z\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z), r+3), z)}{(r+3)!}+((r^2+3r+z^2)-2z\eta-\ell\times(\ell+1)+2)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z), r+2), z)}{(r+2)!}+2(z-\eta)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z), r+1), z)}{(r+1)!}+\frac{1}{r!}\operatorname{Apply}(\operatorname{Derivative}(z\mapsto c_1\operatorname{CoulombF}(\ell, \eta, z)+c_2\operatorname{CoulombG}(\ell, \eta, z), r), z))$$
 
 **Holds when** $r\in\mathbb{N}\land c_1\in\mathbb{C}\land c_2\in\mathbb{C}\land\ell\in\mathbb{C}\land\eta\in\mathbb{C}\land(1+\ell+\imaginaryI\eta\notin\mathbb{Z}_{\le0}\land(1+\ell)-\imaginaryI\eta\notin\mathbb{Z}_{\le0})\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack$.
 **Symbols:** **CoulombF** — Regular Coulomb wave function; **CoulombG** — Irregular Coulomb wave function.
@@ -102784,7 +104569,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\operatorname{Erf}(z))^{(n)}(z)=\frac{2}{\sqrt{\pi}}\times(-1)^{n+1}\operatorname{HermitePolynomial}(n-1, z)\exponentialE^{-z^2}$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{Erf}(z), n), z)=\frac{2}{\sqrt{\pi}}\times(-1)^{n+1}\operatorname{HermitePolynomial}(n-1, z)\exponentialE^{-z^2}$$
 
 **Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
@@ -103295,7 +105080,7 @@ Used by the Compute Engine for simplification and equation solving.
 
 ---
 
-$$(z\mapsto\exponentialE^{z})^{(n)}(z)=\exponentialE^{z}$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\exponentialE^{z}, n), z)=\exponentialE^{z}$$
 
 **Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -103541,7 +105326,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\arctan(z))^{(n)}(z)=\frac{(-1)^{n}(n-1)!}{2\imaginaryI}(\frac{1}{(z+\imaginaryI)^{n}}-\frac{1}{(z-\imaginaryI)^{n}})$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\arctan(z), n), z)=\frac{(-1)^{n}(n-1)!}{2\imaginaryI}(\frac{1}{(z+\imaginaryI)^{n}}-\frac{1}{(z-\imaginaryI)^{n}})$$
 
 **Holds when** $n\in\mathbb{N}^*\land z\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
 Used by the Compute Engine for simplification.
@@ -103672,7 +105457,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\arctan(z))^{(n)}(z)=\frac{(n-1)!}{\sqrt{1+z^2}^{n+1}}\operatorname{ChebyshevU}(n-1, -\frac{z}{\sqrt{1+z^2}})$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\arctan(z), n), z)=\frac{(n-1)!}{\sqrt{1+z^2}^{n+1}}\operatorname{ChebyshevU}(n-1, -\frac{z}{\sqrt{1+z^2}})$$
 
 **Holds when** $n\in\mathbb{N}^*\land z\in\mathbb{C}\land\imaginaryI z\notin\lparen-\infty, -1\rbrack\cup\lbrack1, \infty\rparen$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
@@ -103935,7 +105720,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\operatorname{W}(z))^{(r)}(0)=(-r)^{r-1}$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{W}(z), r), 0)=(-r)^{r-1}$$
 
 **Holds when** $r\in\mathbb{N}^*$.
 Used by the Compute Engine for simplification.
@@ -104204,7 +105989,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\operatorname{sinc}(z))^{(n)}(0)=\begin{cases}\frac{(-1)^{\lfloor n/2\rfloor}}{n+1}&\operatorname{IsEven}(n)\\0&\operatorname{IsOdd}(n)\end{cases}$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{sinc}(z), n), 0)=\begin{cases}\frac{(-1)^{\lfloor n/2\rfloor}}{n+1}&\operatorname{IsEven}(n)\\0&\operatorname{IsOdd}(n)\end{cases}$$
 
 **Holds when** $n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -104375,7 +106160,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$z\times(n^2+5n+6)\frac{(z\mapsto\operatorname{sinc}(z))^{(n+3)}(z)}{(n+3)!}+(n^2+5n+6)\frac{(z\mapsto\operatorname{sinc}(z))^{(n+2)}(z)}{(n+2)!}+z\frac{(z\mapsto\operatorname{sinc}(z))^{(n+1)}(z)}{(n+1)!}+\frac{1}{n!}(z\mapsto\operatorname{sinc}(z))^{(n)}(z)=0$$
+$$z\times(n^2+5n+6)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{sinc}(z), n+3), z)}{(n+3)!}+(n^2+5n+6)\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{sinc}(z), n+2), z)}{(n+2)!}+z\frac{\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{sinc}(z), n+1), z)}{(n+1)!}+\frac{1}{n!}\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{sinc}(z), n), z)=0$$
 
 **Holds when** $z\in\mathbb{C}\land n\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -104566,7 +106351,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\sin(z))^{(r)}(z)=\sin(z+\frac{\pi r}{2})$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\sin(z), r), z)=\sin(z+\frac{\pi r}{2})$$
 
 **Holds when** $z\in\mathbb{C}\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -104677,7 +106462,7 @@ Used by the Compute Engine for expansion.
 
 ---
 
-$$(z\mapsto\sin(z))^{(r+2)}(z)=-(z\mapsto\sin(z))^{(r)}(z)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\sin(z), r+2), z)=-\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\sin(z), r), z)$$
 
 **Holds when** $z\in\mathbb{C}\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -104802,7 +106587,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\sin(z))^{(r+4)}(z)=(z\mapsto\sin(z))^{(r)}(z)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\sin(z), r+4), z)=\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\sin(z), r), z)$$
 
 **Holds when** $z\in\mathbb{C}\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -105001,7 +106786,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\sqrt{z})^{(r)}(z)=(-1)^{r}\operatorname{RisingFactorial}(-\frac{1}{2}, r)z^{r-\frac{1}{2}}$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto z^{1/2}, r), z)=(-1)^{r}\operatorname{RisingFactorial}(-\frac{1}{2}, r)z^{r-\frac{1}{2}}$$
 
 **Holds when** $z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land r\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial.
@@ -105167,7 +106952,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(x\mapsto\operatorname{AGM}(1, x))^{(n)}(1)=\frac{(-1)^{n}n!}{8^{n}}\operatorname{SloaneA}(\text{060691}, n)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(x\mapsto\operatorname{AGM}(1, x), n), 1)=\frac{(-1)^{n}n!}{8^{n}}\operatorname{SloaneA}(\text{060691}, n)$$
 
 **Holds when** $n\in\mathbb{N}$.
 **Symbols:** **SloaneA** — Sequence X in Sloane's OEIS.
@@ -108259,7 +110044,7 @@ $$\operatorname{Digamma}(\frac{1}{6})=-(\sqrt{3}\pi)/2-\operatorname{EulerGamma}
 
 ---
 
-$$(z\mapsto\operatorname{PolyGamma}(m, z))^{(n)}(z)=\operatorname{PolyGamma}(m+n, z)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{PolyGamma}(m, z), n), z)=\operatorname{PolyGamma}(m+n, z)$$
 
 **Holds when** $n\in\mathbb{N}\land m\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
@@ -108291,7 +110076,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{PolyGamma}(m, z)=\frac{(-1)^{m+1}}{m!}(\frac{1}{mz^{m}}+\frac{1}{2z^{m+1}}+\sum_{n=1}^{N_{\mathrm{var}}-1}\frac{\operatorname{RisingFactorial}(m+1, 2n-1)}{(2n)!}\frac{\operatorname{BernoulliB}(2n)}{z^{m+2n}})+(z\mapsto\operatorname{StirlingSeriesRemainder}(N_{\mathrm{var}}, z))^{(m+1)}(z)$$
+$$\operatorname{PolyGamma}(m, z)=\frac{(-1)^{m+1}}{m!}(\frac{1}{mz^{m}}+\frac{1}{2z^{m+1}}+\sum_{n=1}^{N_{\mathrm{var}}-1}\frac{\operatorname{RisingFactorial}(m+1, 2n-1)}{(2n)!}\frac{\operatorname{BernoulliB}(2n)}{z^{m+2n}})+\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{StirlingSeriesRemainder}(N_{\mathrm{var}}, z), m+1), z)$$
 
 **Holds when** $m\in\mathbb{N}^*\land z\in\mathbb{C}\setminus\lparen-\infty, 0\rbrack\land N_{\mathrm{var}}\in\mathbb{N}$.
 **Symbols:** **RisingFactorial** — Rising factorial; **StirlingSeriesRemainder** — Remainder term in the Stirling series for the logarithmic gamma function.
@@ -108308,7 +110093,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{PolyGamma}(m, 1-z)=(-1)^{m}(\operatorname{PolyGamma}(m, z)+\pi(z\mapsto\cot(\pi z))^{(m)}(z))$$
+$$\operatorname{PolyGamma}(m, 1-z)=(-1)^{m}(\operatorname{PolyGamma}(m, z)+\pi\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\cot(\pi z), m), z))$$
 
 **Holds when** $m\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}$.
 Used by the Compute Engine for simplification.
@@ -108409,7 +110194,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\operatorname{Digamma}(z))^{(n)}(z)=\operatorname{PolyGamma}(n, z)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{Digamma}(z), n), z)=\operatorname{PolyGamma}(n, z)$$
 
 **Holds when** $n\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
@@ -108690,7 +110475,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{PolyGamma}(m, z)=(z\mapsto\operatorname{GammaLn}(z))^{(m+1)}(z)$$
+$$\operatorname{PolyGamma}(m, z)=\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{GammaLn}(z), m+1), z)$$
 
 **Holds when** $m\in\mathbb{N}\land z\in\mathbb{C}\land z\notin\mathbb{Z}_{\le0}$.
 Used by the Compute Engine for simplification.
@@ -109359,7 +111144,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(\operatorname{DedekindEta}(\tau)^2(33(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\doubleprime}(\tau)^2+\operatorname{DedekindEta}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{(4)}(\tau))-18{(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)}^4+12\operatorname{DedekindEta}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\doubleprime}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)^2)-28\operatorname{DedekindEta}(\tau)^2(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\tripleprime}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)=0$$
+$$(\operatorname{DedekindEta}(\tau)^2(33(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\doubleprime}(\tau)^2+\operatorname{DedekindEta}(\tau)\operatorname{Apply}(\operatorname{Derivative}(\tau\mapsto\operatorname{DedekindEta}(\tau), 4), \tau))-18{(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)}^4+12\operatorname{DedekindEta}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\doubleprime}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)^2)-28\operatorname{DedekindEta}(\tau)^2(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\tripleprime}(\tau)(\tau\mapsto\operatorname{DedekindEta}(\tau))^{\prime}(\tau)=0$$
 
 **Holds when** $\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -110035,7 +111820,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(\tau\mapsto\operatorname{JacobiTheta}(j, z, \tau, s))^{(r)}(\tau)=\frac{\operatorname{JacobiTheta}(j, z, \tau, 2r+s)}{(4\pi\imaginaryI)^{r}}$$
+$$\operatorname{Apply}(\operatorname{Derivative}(\tau\mapsto\operatorname{JacobiTheta}(j, z, \tau, s), r), \tau)=\frac{\operatorname{JacobiTheta}(j, z, \tau, 2r+s)}{(4\pi\imaginaryI)^{r}}$$
 
 **Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\mathbb{C}\land\Im(\tau)\gt0\land r\in\mathbb{N}\land s\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -110682,7 +112467,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(30{(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)}^3-15(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)+(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)^2(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\tripleprime}(\tau))^2+32((\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)-3(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)^2)^3+\pi^2((\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)-3(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)^2)^2{(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{(0)}(\tau)}^{10}=0$$
+$$(30{(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)}^3-15\operatorname{Apply}(\operatorname{Derivative}(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau), 0), \tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)+\operatorname{Apply}(\operatorname{Derivative}(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau), 0), \tau)^2(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\tripleprime}(\tau))^2+32(\operatorname{Apply}(\operatorname{Derivative}(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau), 0), \tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)-3(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)^2)^3+\pi^2(\operatorname{Apply}(\operatorname{Derivative}(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau), 0), \tau)(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\doubleprime}(\tau)-3(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau))^{\prime}(\tau)^2)^2\operatorname{Apply}(\operatorname{Derivative}(\tau\mapsto\operatorname{JacobiTheta}(j, 0, \tau), 0), \tau)^{10}=0$$
 
 **Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land\Im(\tau)\gt0$.
 Used by the Compute Engine for simplification.
@@ -110786,7 +112571,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(z\mapsto\operatorname{JacobiTheta}(j, z, \tau))^{(r)}(z)=\operatorname{JacobiTheta}(j, z, \tau, r)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(z\mapsto\operatorname{JacobiTheta}(j, z, \tau), r), z)=\operatorname{JacobiTheta}(j, z, \tau, r)$$
 
 **Holds when** $j\in\lbrace1, 2, 3, 4\rbrace\land z\in\mathbb{C}\land\Im(\tau)\gt0\land r\in\mathbb{N}$.
 Used by the Compute Engine for simplification.
@@ -112457,7 +114242,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(x\mapsto\operatorname{ChebyshevT}(n, x))^{(r)}(x)=\frac{\operatorname{RisingFactorial}(n, r)\operatorname{RisingFactorial}(n-r+1, r)}{(2r-1)!!}\operatorname{Hypergeometric2F1}(r+n, r-n, \frac{1}{2}+r, \frac{1-x}{2})$$
+$$\operatorname{Apply}(\operatorname{Derivative}(x\mapsto\operatorname{ChebyshevT}(n, x), r), x)=\frac{\operatorname{RisingFactorial}(n, r)\operatorname{RisingFactorial}(n-r+1, r)}{(2r-1)!!}\operatorname{Hypergeometric2F1}(r+n, r-n, \frac{1}{2}+r, \frac{1-x}{2})$$
 
 **Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}\land x\in\mathbb{C}\land(r\le n\lor x\ne-1)$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **RisingFactorial** — Rising factorial.
@@ -112610,7 +114395,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(x\mapsto\operatorname{ChebyshevT}(n, x))^{(r)}(x)=\frac{\sqrt{\pi}}{(x-1)^{r}}\operatorname{Hypergeometric3F2Regularized}(1, -n, n, \frac{1}{2}, 1-r, \frac{1-x}{2})$$
+$$\operatorname{Apply}(\operatorname{Derivative}(x\mapsto\operatorname{ChebyshevT}(n, x), r), x)=\frac{\sqrt{\pi}}{(x-1)^{r}}\operatorname{Hypergeometric3F2Regularized}(1, -n, n, \frac{1}{2}, 1-r, \frac{1-x}{2})$$
 
 **Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}\land x\in\mathbb{C}\setminus\lbrace-1, 1\rbrace$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind.
@@ -112737,7 +114522,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(x\mapsto\operatorname{ChebyshevU}(n, x))^{(r)}(x)=\frac{\operatorname{RisingFactorial}(n+1, r+1)\operatorname{RisingFactorial}(n-r+1, r)}{(2r+1)!!}\operatorname{Hypergeometric2F1}(r+n+2, r-n, \frac{3}{2}+r, \frac{1-x}{2})$$
+$$\operatorname{Apply}(\operatorname{Derivative}(x\mapsto\operatorname{ChebyshevU}(n, x), r), x)=\frac{\operatorname{RisingFactorial}(n+1, r+1)\operatorname{RisingFactorial}(n-r+1, r)}{(2r+1)!!}\operatorname{Hypergeometric2F1}(r+n+2, r-n, \frac{3}{2}+r, \frac{1-x}{2})$$
 
 **Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}\land x\in\mathbb{C}\land(r\le n\lor x\ne-1)$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind; **RisingFactorial** — Rising factorial.
@@ -112755,7 +114540,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(x\mapsto\operatorname{ChebyshevT}(n, x))^{(r)}(1)=\frac{\operatorname{RisingFactorial}(n, r)\operatorname{RisingFactorial}(n-r+1, r)}{(2r-1)!!}$$
+$$\operatorname{Apply}(\operatorname{Derivative}(x\mapsto\operatorname{ChebyshevT}(n, x), r), 1)=\frac{\operatorname{RisingFactorial}(n, r)\operatorname{RisingFactorial}(n-r+1, r)}{(2r-1)!!}$$
 
 **Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}$.
 **Symbols:** **ChebyshevT** — Chebyshev polynomial of the first kind; **RisingFactorial** — Rising factorial.
@@ -112764,7 +114549,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(x\mapsto\operatorname{ChebyshevU}(n, x))^{(r)}(1)=\frac{\operatorname{RisingFactorial}(n+1, r+1)\operatorname{RisingFactorial}(n-r+1, r)}{(2r+1)!!}$$
+$$\operatorname{Apply}(\operatorname{Derivative}(x\mapsto\operatorname{ChebyshevU}(n, x), r), 1)=\frac{\operatorname{RisingFactorial}(n+1, r+1)\operatorname{RisingFactorial}(n-r+1, r)}{(2r+1)!!}$$
 
 **Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind; **RisingFactorial** — Rising factorial.
@@ -112854,7 +114639,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(x\mapsto\operatorname{ChebyshevU}(n, x))^{(r)}(x)=\frac{\sqrt{\pi}(n+1)}{2(x-1)^{r}}\operatorname{Hypergeometric3F2Regularized}(1, -n, n+2, \frac{3}{2}, 1-r, \frac{1-x}{2})$$
+$$\operatorname{Apply}(\operatorname{Derivative}(x\mapsto\operatorname{ChebyshevU}(n, x), r), x)=\frac{\sqrt{\pi}(n+1)}{2(x-1)^{r}}\operatorname{Hypergeometric3F2Regularized}(1, -n, n+2, \frac{3}{2}, 1-r, \frac{1-x}{2})$$
 
 **Holds when** $n\in\mathbb{Z}\land r\in\mathbb{N}\land x\in\mathbb{C}\setminus\lbrace-1, 1\rbrace$.
 **Symbols:** **ChebyshevU** — Chebyshev polynomial of the second kind.
@@ -112995,7 +114780,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{LegendrePolynomial}(n, z)=\frac{(t\mapsto(t^2-1)^{n})^{(n)}(z)}{2^{n}n!}$$
+$$\operatorname{LegendrePolynomial}(n, z)=\frac{\operatorname{Apply}(\operatorname{Derivative}(t\mapsto(t^2-1)^{n}, n), z)}{2^{n}n!}$$
 
 **Holds when** $n\in\mathbb{N}$ &nbsp;_or_&nbsp; $z\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
@@ -113842,7 +115627,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(a\mapsto\operatorname{HurwitzZeta}(s, a))^{(r)}(a)=\operatorname{RisingFactorial}(1-s-r, r)\operatorname{HurwitzZeta}(s+r, a)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(a\mapsto\operatorname{HurwitzZeta}(s, a), r), a)=\operatorname{RisingFactorial}(1-s-r, r)\operatorname{HurwitzZeta}(s+r, a)$$
 
 **Holds when** $s\in\mathbb{C}\land s\ne1\land s+r\ne1\land a\in\mathbb{C}\land\Re(a)\gt0\land r\in\mathbb{N}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function; **RisingFactorial** — Rising factorial.
@@ -114086,7 +115871,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$(s\mapsto\operatorname{HurwitzZeta}(s, a))^{(r)}(s)=\operatorname{HurwitzZeta}(s, a, r)$$
+$$\operatorname{Apply}(\operatorname{Derivative}(s\mapsto\operatorname{HurwitzZeta}(s, a), r), s)=\operatorname{HurwitzZeta}(s, a, r)$$
 
 **Holds when** $s\in\mathbb{C}\land s\ne1\land a\in\mathbb{C}\land\Re(a)\gt0\land r\in\mathbb{N}$.
 **Symbols:** **HurwitzZeta** — Hurwitz zeta function.
@@ -114357,7 +116142,7 @@ Used by the Compute Engine for simplification.
 
 ---
 
-$$\operatorname{KeiperLiLambda}(n)=\frac{1}{n!}(s\mapsto\ln(2\operatorname{RiemannXi}(s/(s-1))))^{(n)}(0)$$
+$$\operatorname{KeiperLiLambda}(n)=\frac{1}{n!}\operatorname{Apply}(\operatorname{Derivative}(s\mapsto\ln(2\operatorname{RiemannXi}(s/(s-1))), n), 0)$$
 
 **Holds when** $n\in\mathbb{N}$.
 **Symbols:** **KeiperLiLambda** — Keiper-Li coefficient.
