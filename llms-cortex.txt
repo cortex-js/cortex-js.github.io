@@ -1739,6 +1739,19 @@ after `ce.assign('v', 'x')`, the derivative
 `['D', ['Power', 'x', 3], ['Evaluate', 'v']]` to differentiate with
 respect to `x` and get `3x^2`. The engine reads `v` before it binds `x`.
 
+The first operand of `JacobianMatrix` is a literal formula. A bare data
+name denotes a scalar, even when it holds a list. Use `['Evaluate', 'g']`
+as the first operand to differentiate a system stored in `g`, or
+`['ReleaseHold', 'h']` to insert a held system. A named function supplies
+its body and its declared parameter order.
+
+In `Solve` and `NSolve`, a bare first name supplies its value once.
+Use this to pass a stored equation or a system. A compound equation
+keeps its names literal. With `ce.assign('x', 5)`, `['Solve', 'x', 'x']`
+solves the constant equation and gives `[]`. The written expression
+`['Solve', ['Add', 'x', 0], 'x']` gives `[0]`. Use `Evaluate` to read a
+coefficient inside an equation or `ReleaseHold` to splice a held equation.
+
 In `Solve`, `NSolve` and `JacobianMatrix`, use `Evaluate` to read a list
 of variables. After `ce.assign('vs', ce.box(['List', 'y', 'x']))`,
 `['JacobianMatrix', ['Multiply', 'x', 'y'], 'vs']` gives `[0]` because
@@ -1797,6 +1810,26 @@ ce.box(['Integrate', ['Evaluate', 'G'], 'x']).evaluate().print();
 // ➔ -cos(x)
 ```
 
+When a function returns an integral or a derivative that stays symbolic,
+the values of its parameters replace their names in the result.
+
+```js
+ce.assign('f', ce.parse('a \\mapsto \\int_0^1 \\max(a, \\sin(w x)) dx'));
+ce.box(['f', 2]).evaluate().print();
+// ➔ int_(0)^(1)(max(2, sin(w * x)) dx)
+```
+
+The same applies to an equation that `Solve` or `NSolve` cannot solve.
+
+```js
+ce.assign('s', ce.box(['Function',
+  ['Solve', ['Equal', ['Cos', 'x'], ['Multiply', 'a', 'x']], 'x'],
+  'a'
+]));
+ce.box(['s', 2]).evaluate().print();
+// ➔ Solve(cos(x) == 2x, x)
+```
+
 When you omit the differentiation variable, the engine looks at the
 prepared formula. `D(G)` differentiates `G` with respect to itself
 and gives `1`.
@@ -1812,7 +1845,23 @@ ce.box(['D', ['ReleaseHold', 'p'], 'x']).evaluate().print();
 // ➔ 2x
 ```
 
-`Limit`, `Series`, `ND`, `NIntegrate` and `NLimit` still look up
+`Limit` and `Series` use the same rule. The formula and the variable are
+literal. The limit point, direction, expansion point and series order are
+values. In a fresh engine, try the same stored sine formula.
+
+```js
+ce.assign('G', ce.parse('\\sin(x)'));
+ce.box(['Limit', 'G', 'x', 0]).evaluate().print();
+// ➔ G
+ce.box(['Limit', ['Evaluate', 'G'], 'x', 0]).evaluate().print();
+// ➔ 0
+ce.box(['Series', 'G', 'x', 0, 3]).evaluate().print();
+// ➔ G
+ce.box(['Series', ['Evaluate', 'G'], 'x', 0, 3]).evaluate().print();
+// ➔ x - 1/6 * x^3 + BigO(x^5)
+```
+
+The numerical operators `ND`, `NIntegrate` and `NLimit` still look up
 stored formulas. With `G` defined as above, `ND(G, 1)` computes
 the slope of the sine function at 1.
 
@@ -17652,32 +17701,50 @@ const tail = compile(ce.expr(['CDF', ['NormalDistribution', 0, 1], 'x']));
 tail.run({ x: -6 }); // ➔ 9.865876450376937e-10
 ```
 
-| Distribution                                                                      | `PDF`    | `CDF`    |
-| --------------------------------------------------------------------------------- | -------- | -------- |
-| `Normal`, `Uniform`, `Exponential`, `Geometric`, `StudentT`                       | compiles | compiles |
-| `Poisson`, `Binomial`, `NegativeBinomial`, `ChiSquare`, `Gamma`, `Beta`, `FRatio` | declines | compiles |
-| `Hypergeometric`                                                                  | declines | declines |
+| Distribution                                                                      | `PDF`                    | `CDF`    |
+| --------------------------------------------------------------------------------- | ------------------------ | -------- |
+| `Normal`, `Uniform`, `Exponential`, `Geometric`, `StudentT`                       | compiles                 | compiles |
+| `Poisson`, `Binomial`, `NegativeBinomial`, `ChiSquare`, `Gamma`, `Beta`, `FRatio` | compiles                 | compiles |
+| `Hypergeometric`                                                                  | declines                 | declines |
 
-The `PDF` of the distributions of the second row declines because its closed
-form overflows for parameters of a few hundred. When the parameters are
-small, compile the closed form itself:
+The `PDF` of the distributions of the second row has a value for large
+parameters too, where the factors of its closed form overflow:
 
 ```js
 ce.declare('a', 'real');
 ce.declare('k', 'integer');
 
-const mass = compile(ce.expr(['PDF', ['PoissonDistribution', 'a'], 'k']).evaluate());
-mass.run({ a: 2, k: 3 }); // ➔ 0.1804470443154836
-mass.run({ a: 150, k: 150 }); // ➔ Infinity (the value is 0.0326)
+const mass = compile(ce.expr(['PDF', ['PoissonDistribution', 'a'], 'k']));
+mass.run({ a: 2, k: 3 }); // ➔ 0.18044704431548364
+mass.run({ a: 1000, k: 1000 }); // ➔ 0.012614611348721503
 ```
 
 On GLSL and on the interval target, the `PDF` and `CDF` of the normal,
-uniform, exponential and geometric distributions compile; on GLSL the `PDF`
-of the Student t distribution compiles too.
+uniform, exponential and geometric distributions compile, and so does the
+`PDF` of the distributions of the second row. On GLSL the `PDF` of the
+Student t distribution compiles too. The other `CDF`s decline there.
 
-The compiled code does not check the parameters. A parameter outside the
-domain of its distribution, such as a negative standard deviation, gives an
-unspecified value where the interpreter gives an error.
+```js
+const shader = compile(ce.expr(['PDF', ['PoissonDistribution', 'a'], 'k']), {
+  to: 'glsl',
+});
+shader.code; // ➔ "_gpu_ir_poissonmass(k, a)"
+
+const box = compile(ce.expr(['PDF', ['PoissonDistribution', 'a'], 'k']), {
+  to: 'interval-js',
+});
+box.run({ a: { lo: 1000, hi: 1000 }, k: { lo: 1000, hi: 1000 } }).value;
+// ➔ { lo: 0.012614611348700495, hi: 0.01261461134874251 }
+```
+
+On GLSL the values have the precision of single floats. On the interval
+target the result encloses the density over the input boxes; it is wide
+when both the point and a parameter are boxes and the parameters are large.
+
+The compiled code does not give the interpreter's error for a parameter
+outside the domain of its distribution, such as a negative standard
+deviation. The value is unspecified; the `PDF` of a distribution of the
+second row gives `NaN`.
 
 ### Constant Lists and Matrices
 
@@ -17740,6 +17807,36 @@ would keep both.
 `Zeros(count)` and `Ones(count)`. A nonpositive count gives an empty
 array. An expression such as `Random()` still needs a draw per copy.
 
+### Local Sets and Distinct Strings
+
+Default JavaScript can compile an Epsil function that makes a local set
+and converts it to a list. For example, `letters(["a", "z", "a", "b"])`
+returns `["z", "b", "a"]`.
+
+```epsil
+function letters(xs: list<string>) -> list<string> {
+  let s = setFrom(xs)
+  listFrom(s)
+}
+```
+
+A string set removes duplicates after Unicode normalization. It lists
+strings in descending UTF-16 order. Use `sort(listFrom(s))` for
+ascending order. A list built this way can grow in a loop by joining
+other lists of strings. A pure two-argument comparator can also sort
+a list of strings.
+
+The interpreter can read a range bound more than once in a
+comprehension. If a function that computes a bound has effects, the
+compiler can decline the comprehension. To compute the bound once,
+store the result in a local variable first.
+
+You can test integer membership in a local set. For instance, a graph
+algorithm can collect the current colors of neighboring vertices in
+a set before it writes a new color to a bounded integer array. The set
+keeps the values it collected. Reassigning the set or passing it to a
+helper still declines.
+
 ### Two Lists of Run-Time Length
 
 On the `javascript` target, an operation that reads two lists index by
@@ -17791,6 +17888,20 @@ ce.declare("votes", "list<integer>");
 compile(ce.box(["IndexOf", "votes", ["Max", "votes"]]))
   .run({ votes: [1, 4, 4] }); // ➔ 2
 ```
+
+A call such as `pos([0.125, 0.54], 0.54)` can also compile in default
+JavaScript when the helper searches its two parameters with `indexOf`.
+The result is 2.
+
+```epsil
+function pos(xs: list, t) { indexOf(xs, t) }
+```
+
+Each call that shares the compiled helper must supply a literal list
+and a literal number that keep their values at JavaScript precision.
+A `real` declaration alone does not prove that. For instance, a search
+can decline if rounding a longer decimal to 0.54 would change the
+position it finds.
 
 A pure two-argument comparator can sort a list of numeric tuples.
 For example, a nearest-neighbor classifier can sort pairs by distance
@@ -18781,6 +18892,12 @@ A loop can also replace an inferred numeric tuple such as
 same number of coordinates. Replacing the pair with a list or a triple
 declines, as does reassignment with an explicit tuple annotation.
 
+A helper returning a pair such as a priority and a vertex can keep
+the vertex's integer type when the caller unpacks the pair. The compiler
+must prove the component is an integer before combining it with the real
+priority. It never rounds the vertex. A caller can also unpack a known
+tuple of lists whose lengths are only available at run time.
+
 ### Function Values
 
 Compiled code calls a function only when it can see the function where the
@@ -18900,6 +19017,11 @@ The compiler records the numeric constants and any named callback
 in `symbolDeps`. Mutable variables, constants local to a call and
 symbolic values still cause a decline.
 
+You can use a known callback parameter in `map` over a list of real
+numbers or integers. The callback must be pure and take one plain
+parameter. In the Epsil option pricing example, `map(payoff, prices(n))`
+applies the payoff supplied to `crr` to the prices at step `n`.
+
 A JavaScript compilation can also use a helper defined inside a block.
 Here each call of `shifted` supplies its own value of `offset`.
 
@@ -18917,8 +19039,12 @@ compile(shifted, { fallback: false }).run(); // ➔ [6, 7, 8]
 
 Call the helper directly with one argument per parameter. Use a pure
 function literal with plain parameters and no return annotation. It
-can read earlier real or integer locals in the same block. The helper
-and the locals it reads must keep their initial values. Returning the
+can read numeric parameters of the enclosing function and earlier
+real or integer locals in the same block. The helper
+and the locals it reads must keep their initial values. The helper can
+initialize its own locals once per call with pure expressions. It can
+also use a nested predicate such as `v => v <= t` in `count(s, v => v <= t)`.
+The predicate binds `v` and reads `t` from the helper. Returning the
 helper itself or passing it to another function still declines.
 
 A callback can also be a field of a named record supplied when you
@@ -18946,6 +19072,14 @@ function field directly with the right number of arguments. Returning
 the callback, passing the whole record on, or supplying the record only
 at run time still declines. A record type alone does not identify the
 function to call.
+
+A function that builds a trajectory can store pairs of numeric
+vectors in a list. The position and momentum in the Kepler example
+each have two components. The compiler can prove the acceleration
+is a vector from the operations in the force callback. Keep the vector
+width fixed throughout the loop. Other numeric lists starting at the
+same width must also keep their length. Replacing the trajectory with
+an empty list still causes a decline.
 
 Supply a named callback at the entry to the
 compiled program. A free function name passed as an argument inside a
@@ -19491,6 +19625,32 @@ shader.preamble;
 shader.readReferences(f);  // ➔ { turn: 1 } when the tick ran with t = 10
 ```
 
+### Local Mutable Objects
+
+In the default JavaScript mode a compiled function can create a mutable
+object and pass it to helpers. Aliases share the same fields. For example,
+compiling the Epsil call `example(3)` gives 12. The loop adds 6 to the
+original size of 3, and the final expression adds the saved size of 3.
+
+```epsil
+type Counter = object{size: integer}
+function counter(n: integer) -> Counter { Counter(size: n) }
+function example(n: integer) {
+  let h = counter(n)
+  let alias = h
+  let before = h.size
+  for k in 1..3 { alias.size = alias.size + k }
+  before + h.size
+}
+```
+
+Each call creates a fresh counter. Use a named, non-generic object with
+stored fields of type `integer`, `array<integer>` or `array<number>`.
+You can assign a proven integer to an integer field or update an array
+cell in place. Replacing the array field declines. The object must stay
+inside the compiled call. Passing an object from the host, putting it in
+a container or returning it to the host declines.
+
 ### Mutable Arrays
 
 A [mutable array](/compute-engine/guides/types/#mutable-arrays) whose cells
@@ -19512,6 +19672,25 @@ real numbers. Stores and copies use JavaScript number precision.
 Reading a symbolic or complex cell throws a `TypeError`. This support
 is limited to local tables. Parameters and captured names of type
 `array<number>` still decline.
+
+You can build a table with a fresh number array for each row.
+A name for a row refers to the same cells. For example, `table(2)`
+returns `[[1, 9], [2, 2]]`.
+
+```epsil
+function table(n: integer) {
+  let m = [arrayFrom(repeat(i, 2), "number") for i in 1..n]
+  let row = m[1]
+  row[2] = 9
+  map(r => listFrom(r), m)
+}
+```
+
+Use a single range and keep the rows local. To return their contents,
+convert each row to a list after the last update. A local function with
+no arguments can also update array cells when its only use is the
+condition of the following while loop. The compiler checks that the
+loop and the function keep the captured bindings unchanged.
 
 For a local table of flags, use
 `let isComposite = arrayFrom(repeat(false, n), "boolean")`. The count
@@ -19744,16 +19923,22 @@ an array of objects:
 ```javascript
 executeEpsil(ce, `type P = tuple<k: integer, x: real>
 function points(t: real) { [P(k, t * k) for k in 1..3] }
-function total(t: real) { let ps = points(t); ps[1].x + ps[3].x + length(ps) }`);
+function total(t: real) { let ps = points(t); ps[1].x + ps[3].x + length(ps) }
+function sumX(ps: list<P>) { sum([p.x for p in ps]) }`);
 ce.declare('t', 'real');
 compile(ce.box(['points', 't'])).run({ t: 2 });
 // ➔ [{ k: 1, x: 2 }, { k: 2, x: 4 }, { k: 3, x: 6 }]
 compile(ce.box(['total', 't'])).run({ t: 2 }); // ➔ 11
+compile(ce.box(['sumX', ['points', 't']])).run({ t: 2 }); // ➔ 12
 ```
 
 A comprehension, a filter and a literal list of records make one. The
 program reads it with an index, `length`, a loop or a `map` over it, passes
 it to a function and returns it, and a record can hold it in a field.
+Here `sumX` takes the entire list. The compiler can see that `points`
+builds each element with the declared constructor `P`. Another type
+with the same field names does not establish that identity. A host
+input declared only as `list<P>` still declines.
 `isMissing(ps[i])`, `ps[i] ?? p0` and `ps[i]?!` decline when `i` can be out
 of range, and so does a list of lists of records.
 
@@ -26874,6 +27059,11 @@ that binds them (`'where T is Comparable'`; the `where` word may be
 omitted). A malformed clause, or a head variable the clause does not bind,
 throws.
 
+Without `options.where`, a declared type with type parameters, given by
+its name (`'Bag'`) or with the names of its declared parameters
+(`'Bag<T>'`), makes every application of the type conform
+(`Bag<integer>`, `Bag<string>`, …).
+
 ####### type
 
 `string`
@@ -27803,6 +27993,8 @@ typeError(expectedType, actualType, where?): Expression
 ```ts
 hold(expr): Expression
 ```
+
+Load syntax as quotation data without activating escape nodes.
 
 ####### expr
 
@@ -29605,6 +29797,23 @@ symbol and evaluates to itself. The answer is computed once per node.
 
 </MemberCard>
 
+<MemberCard>
+
+##### FunctionInterface.\_isValueData() {#_isvaluedata}
+
+```ts
+_isValueData(): boolean
+```
+
+Internal. Does this node evaluate to itself, with no effect: written-out
+data (`_isLiteralData()`), such data with the constants `True` and
+`False` among its elements, or a tagged value of a nominal type whose
+operands are such values (`node(1, leaf(), leaf())`)? Such a node holds
+no symbol other than `True` and `False`, but it can hold user names as
+heads.
+
+</MemberCard>
+
 ### StringInterface {#stringinterface}
 
 Narrowed interface for string expressions.
@@ -30624,10 +30833,9 @@ can only be guessed.
 **`expression.ops[i]` is NOT in general the provenance of `ops[i]`.** The
 evaluated operands come from `holdMap`, which reindexes them: it FLATTENS
 an associative operator (`f(a, f(b, c))` arrives as three operands, one
-more than the node has), it UNWRAPS `ReleaseHold` (so `expression.ops[i]`
-is the wrapper, not what was evaluated), and it DROPS an operand whose
+more than the node has), and it DROPS an operand whose
 evaluation yields nothing. The correspondence holds only for a
-non-associative operator with no `ReleaseHold` and no dropped operand — so
+non-associative operator with no dropped operand — so
 a handler that indexes into `expression.ops` must treat
 `expression.ops.length !== ops.length` as "no provenance" and fall back to
 what it can compute from the evaluated operands alone.
@@ -31237,7 +31445,9 @@ type OperandStructure =
   system: boolean;
   inferred: boolean;
   local: boolean;
+  settledLocal: true;
   assignedParameter: true;
+  parameter: true;
   restParameter: true;
   free: true;
   captured: true;
@@ -31298,7 +31508,9 @@ holding an expression.
   `system`: `boolean`;
   `inferred`: `boolean`;
   `local`: `boolean`;
+  `settledLocal`: `true`;
   `assignedParameter`: `true`;
+  `parameter`: `true`;
   `restParameter`: `true`;
   `free`: `true`;
   `captured`: `true`;
@@ -31352,6 +31564,16 @@ for the statement that gives it a value. Such a local is not a
 generic value, its type is simply not known yet: the handlers that
 ask whether an operand may hold a list read it.
 
+#### OperandStructure.settledLocal?
+
+```ts
+settledLocal?: true;
+```
+
+Present (`true`) beside `local` when the statement that gives the
+local its value has fixed its type. No use infers the type of such a
+local, so one typed `unknown` can hold a list.
+
 #### OperandStructure.assignedParameter?
 
 ```ts
@@ -31363,6 +31585,17 @@ literal, with no type annotation, that the body of the literal
 assigns. Its type is `unknown`, and the assignment can give it a
 list: the handlers that ask whether an operand may hold a list read
 it as they read `local`.
+
+#### OperandStructure.parameter?
+
+```ts
+parameter?: true;
+```
+
+Present (`true`) when the symbol is a parameter of a function
+literal. A parameter of type `unknown` or `any` is declared, but the
+type of its value is not known: the type handler of `Map` reads this
+to tell such a callback from an undeclared symbol.
 
 #### OperandStructure.restParameter?
 
@@ -41020,6 +41253,11 @@ that binds them (`'where T is Comparable'`; the `where` word may be
 omitted). A malformed clause, or a head variable the clause does not bind,
 throws.
 
+Without `options.where`, a declared type with type parameters, given by
+its name (`'Bag'`) or with the names of its declared parameters
+(`'Bag<T>'`), makes every application of the type conform
+(`Bag<integer>`, `Bag<string>`, …).
+
 ####### type
 
 `string`
@@ -41949,6 +42187,8 @@ typeError(expectedType, actualType, where?): Expression
 ```ts
 hold(expr): Expression
 ```
+
+Load syntax as quotation data without activating escape nodes.
 
 ####### expr
 
@@ -44423,7 +44663,9 @@ readonly freeVariables: readonly string[];
 
 The free variables of the expression: symbols that are not constants,
 not operators, not bound to a value, and not locally scoped (e.g.,
-summation/product index variables are excluded).
+summation/product index variables are excluded). In a quotation,
+only active escape arguments contribute reads. Use `symbols` to inspect
+the entire tree.
 
 This is an alias for [unknowns](#unknowns).
 
@@ -44889,7 +45131,10 @@ Replace all the FREE occurrences of the symbols in the expression as
 indicated.
 
 The occurrences replaced are exactly those that `freeVariables` reports
-as free, except the target of an `Assign` (see below). A name bound by
+as free, with two exceptions. An assignment target is protected (see
+below). Explicit substitution also edits names inside quoted syntax,
+where only active escape arguments contribute to free variables.
+A name bound by
 a binder is not replaced where the binder binds it: the index of a
 `Sum`, `Product` or `Comprehension`, the parameter of a `Function`
 literal, the variable of a definite `Integrate`, a local of
@@ -46533,6 +46778,10 @@ expand-and-simplify proof. A `true` obtained from sampling alone is
 therefore a very strong indication, but not a formal proof
 ([Richardson's theorem](https://en.wikipedia.org/wiki/Richardson%27s_theorem)
 makes a complete decision procedure impossible).
+
+Two expressions that differ only at isolated points where one of them is
+not defined or has a pole are identical: `(x²−1)/(x−1)` and `x+1`, or
+`x/(x+1) + 1/(x+1)` and `1`.
 
 When each free variable is known to be non-negative, by an assumption
 (`ce.assume(ce.parse('x > 0'))`) or by its type (`real<0..>`), the
@@ -55536,6 +55785,17 @@ half(5)   // Error(ErrorCode("incompatible-type", "integer", "rational<2.5..2.5>
 A returned value whose type could still be the return type passes: with
 `function h(n) -> integer { n / 2 }`, `h(x)` gives `1/2 * x`.
 
+`NaN` is accepted as a result at `real`, `integer` and the other numeric types,
+so a function declared `-> real` can return it to say "no value":
+
+```epsil
+function root(x: real) -> real { if x >= 0 { sqrt(x) } else { NaN } }
+root(-4)   // NaN
+```
+
+A variable is stricter: `let y: real = NaN` is an error
+([Absence values](#absence-values)).
+
 ### 2. To choose between clauses
 
 When a function has several clauses, parameter types are how a call finds the
@@ -55785,6 +56045,20 @@ the value inside, and the result must be re-tagged on the way out.
 The editor also checks declarations. In `let t: celsius = fahrenheit(32)`,
 it reports `incompatible-type` before the program runs. When two modules
 declare types with the same name, the diagnostic names both modules.
+
+A declared result is checked in the same way. A function declared `-> celsius`
+returns a value that `celsius(…)` made: a plain number, or a `fahrenheit`, is an
+`incompatible-type` error at that function. With `type temps = list<celsius>`,
+the list `[celsius(1)]` is a plain list, so a function declared `-> temps`
+returns `temps([celsius(1)])`:
+
+```epsil-live
+type celsius = number
+type temps = list<celsius>
+function readings(k: number) -> temps { temps([celsius(k)]) }
+readings(1)
+// ➔ temps([celsius(1)])
+```
 
 Written with aliases instead, the same program computes just as well and
 protects nothing:
@@ -56406,6 +56680,10 @@ let a: pt = {x: 1, y: 2}
 norm1({...a, y: -5})
 // ➔ 6
 ```
+
+With `let a = {x: 1, y: 2}`, whose type does not keep the keys, `norm1(a)` and
+`norm1({...a, y: -5})` are accepted too: the fields are checked when the call
+runs.
 
 A **dictionary** has any keys, with values of one type: declare it
 `dictionary<V>` when a program reads keys that are not known in advance. A
@@ -58782,6 +59060,18 @@ xs
 // ➔ [1, 2]
 ```
 
+A value of a type with a constructor is a snapshot in the same way: each
+finite collection that it is made with is stored as the list of its elements.
+
+```epsil
+type tf = tuple<num: list, gain: number>
+let k = 1
+let t = tf(filter([1, 2, 3], x => x > k), 4)
+k = 0
+t.num
+// ➔ [2, 3]
+```
+
 A spread inside a list literal, `[...xs, k]`, is a snapshot too: the literal
 holds the elements of each finite spread operand, also of a lazy one such as
 `take(xs, 2)`. Only an infinite spread (`[...1..oo]`) stays a lazy list. See
@@ -58851,7 +59141,9 @@ values of the variables that it reads. Three things are not saved:
   functions). The function reads the variables when an element is computed.
 
 A collection that reads no variable and has no effect (`map(f, 1..1000000)`)
-stays lazy whatever its length: nothing can change it. A `filter` over a
+stays lazy whatever its length: nothing can change it. The elements that a
+read computes are kept (up to 100 000 of them), so a second read of the same
+`let` or `const` does not call the function again. A `filter` over a
 dictionary also stays lazy, with the values of its variables.
 
 To store the elements of a part of an infinite collection, list them with
@@ -58868,7 +59160,8 @@ A lazy collection that is not assigned (an argument, an operand) still reads
 program state **at materialization time**, like a generator in Python.
 
 A finite lazy collection **with an effect** is listed when it is assigned
-and when it is passed to a function of the program. It has an effect when
+and when it is passed to a function of the program or to `print`, which
+writes its elements. It has an effect when
 its function assigns a variable outside itself, prints, draws a random
 number, or calls a function that does; here a named function counts. Its
 effects happen once, in the order of the elements, at the statement or at
@@ -58903,8 +59196,12 @@ let t = [[bump(i) for i in 1..2] for j in 1..2]
 ```
 
 A collection with an effect and no last element (`map(bump, 1..oo)`) stays
-lazy: its function runs when an element is read, at each read. A
-collection with no effect stays lazy too, whatever its length.
+lazy: its function runs when an element is read, at each read. An argument
+that can have more elements than the
+[materialization cap](/reference/collections/#the-materialization-cap)
+stays lazy too, so `print(map(bump, 1..1000000))` writes the call and does
+not run `bump`. For a `filter` or a `takeWhile`, the length of its source
+counts. A collection with no effect stays lazy, whatever its length.
 
 The **value of a program**, that is the value of its last statement, is a
 snapshot too. When the last statement gives a finite lazy collection, the
@@ -59463,6 +59760,20 @@ half(5)   // Error(ErrorCode("incompatible-type", "integer", "rational<2.5..2.5>
 
 A returned value whose type could still be the return type passes the
 check: with `function h(n) -> integer { n / 2 }`, `h(x)` gives `1/2 * x`.
+
+When compiling to JavaScript, a function can pass a list of named
+tuples or records to a parameter such as `edges: list<Edge>`. The compiler
+must be able to trace the elements to the same `Edge` declaration.
+It can do this for a list built inside the program, including a
+comprehension. A list supplied by the host with only that annotation
+still declines. A parameter declared simply `list` can also receive
+integer pairs and preserve their integer components when unpacked.
+
+A local helper called directly with plain parameters can initialize
+its own locals once per call. Its initializers and result must be pure.
+In `let ecdf = (s, t) => count(s, v => v <= t) / length(s)`, each
+invocation of the predicate binds its own `v` and reads the current
+helper argument `t`.
 
 ### Default values {#default-values}
 
@@ -60658,6 +60969,21 @@ match x + y + z {
   a + ...rest => rest
 }
 // ➔ y + z
+```
+
+A difference is a sum with subtracted terms, so `a - b` matches `x - y`, and a
+chain such as `a + b - c` is one pattern with three terms. A subtracted term
+matches only a term with a minus sign or a negative coefficient: `a - b` does
+not match `x + y`. The engine writes `x - (y - 1) / z` and `x + (1 - y) / z` in
+the same way, so `a - b` matches both, with `(y - 1) / z` for `b`.
+
+```epsil
+match x + y - 2 * z {
+  a - b => [a, b]
+  a + b - c => [a, b, c]
+  _ => []
+}
+// ➔ [x, y, 2z]
 ```
 
 A call pattern names its operator as an expression does: a library spelling
@@ -64206,7 +64532,7 @@ Source: https://epsil.dev/library/
 
 # Epsil Standard Library
 
-The 766 functions and constants of the standard library, by category.
+The 776 functions and constants of the standard library, by category.
 Each row gives a name, its signature (for a function) or its kind and type
 (for a constant or variable), and the first sentence of its description —
 the same description `epsil doc <name>` prints in full and the editor
@@ -64230,7 +64556,7 @@ To search the library by concept rather than by name, use
 - [Calculus](#calculus) — 24 definitions · [full reference](/reference/calculus/)
 - [Polynomials](#polynomials) — 24 definitions · [full reference](/reference/polynomials/)
 - [Combinatorics](#combinatorics) — 12 definitions · [full reference](/reference/combinatorics/)
-- [Number theory](#number-theory) — 70 definitions · [full reference](/reference/number-theory/)
+- [Number theory](#number-theory) — 80 definitions · [full reference](/reference/number-theory/)
 - [Special functions](#special-functions) — 27 definitions · [full reference](/reference/special-functions/)
 - [Linear algebra](#linear-algebra) — 49 definitions · [full reference](/reference/linear-algebra/)
 - [Statistics](#statistics) — 43 definitions · [full reference](/reference/statistics/)
@@ -64896,6 +65222,16 @@ The [Number theory reference](/reference/number-theory/) has the full descriptio
 | `algebraicNumberNorm` | `AlgebraicNumberNorm` | `(broadcastable<number>) -> number` | The norm of a over ℚ in the field ℚ(a): (−1)ᵈ times its minimal polynomial’s constant term over its leading one. |
 | `algebraicNumberTrace` | `AlgebraicNumberTrace` | `(broadcastable<number>) -> number` | The trace of a over ℚ in the field ℚ(a): minus its minimal polynomial’s second coefficient over its leading one. |
 | `bernoulliB` | `BernoulliB` | `(broadcastable<integer>) -> rational` | Return the nth Bernoulli number Bₙ as an exact rational, using the convention B₁ = -1/2. |
+| `bitAnd` | `BitAnd` | `(broadcastable<integer>, broadcastable<integer>+) -> integer` | Return the bitwise AND of two or more integers: a bit of the result is 1 when that bit is 1 in every integer. |
+| `bitGet` | `BitGet` | `(n: broadcastable<integer>, k: broadcastable<integer>) -> integer<0..1>` | Return the bit `k` of the integer `n`, 0 or 1: the coefficient of `2^k` in the binary form of `n`. |
+| `bitLength` | `BitLength` | `(broadcastable<integer>) -> integer<0..>` | Return the number of bits of the integer `n`: the smallest `b ≥ 0` with `n < 2^b`, so 0 for 0. |
+| `bitNot` | `BitNot` | `(broadcastable<integer>) -> integer` | Return the bitwise NOT of an integer `n`: each bit of its two’s complement is inverted, which gives `-n - 1`. |
+| `bitOr` | `BitOr` | `(broadcastable<integer>, broadcastable<integer>+) -> integer` | Return the bitwise OR of two or more integers: a bit of the result is 1 when that bit is 1 in at least one integer. |
+| `bitRotateLeft` | `BitRotateLeft` | `(n: broadcastable<integer>, k: broadcastable<integer>, width: integer) -> integer<0..>` | Return the `width` bits of the integer `n` rotated `k` places to the left: a bit that leaves the word on the left enters it on the right. |
+| `bitRotateRight` | `BitRotateRight` | `(n: broadcastable<integer>, k: broadcastable<integer>, width: integer) -> integer<0..>` | Return the `width` bits of the integer `n` rotated `k` places to the right: a bit that leaves the word on the right enters it on the left. |
+| `bitShiftLeft` | `BitShiftLeft` | `(n: broadcastable<integer>, k: broadcastable<integer>) -> integer` | Return the integer `n` shifted `k` bits to the left: `n · 2^k`. |
+| `bitShiftRight` | `BitShiftRight` | `(n: broadcastable<integer>, k: broadcastable<integer>) -> integer` | Return the integer `n` shifted `k` bits to the right: `n / 2^k` rounded toward negative infinity, so that a negative `n` stays negative (`bitShiftRight(-5, 1)` is -3). |
+| `bitXor` | `BitXor` | `(broadcastable<integer>, broadcastable<integer>+) -> integer` | Return the bitwise exclusive OR of two or more integers: a bit of the result is 1 when that bit is 1 in an odd number of the integers. |
 | `carmichaelLambda` | `CarmichaelLambda` | `(broadcastable<integer>) -> integer` | Return the Carmichael function λ(n) (the reduced totient): the smallest positive integer `m` such that `a^m ≡ 1 (mod n)` for every `a` coprime to `n`. |
 | `catalanNumber` | `CatalanNumber` | `(broadcastable<real>) -> number` | Return the nth Catalan number `C(n) = (2n)! / ((n+1)! · n!)`: 1, 1, 2, 5, 14, 42, … Defined for `n ≥ 0`. |
 | `chineseRemainder` | `ChineseRemainder` | `(residues: collection<integer>, moduli: collection<integer>, lower: integer?) -> integer` | Solve a system of simultaneous congruences: return the smallest non-negative integer `x` such that `x ≡ residues[i] (mod moduli[i])` for every `i`. |
@@ -67679,7 +68015,7 @@ Export names of a program: `Export(item, …)`, where an item is a name or `Tupl
 
 MathJSON `FindRoot` · `(equations: any, params: list<symbol | tuple> | symbol | tuple, options: dictionary?) -> dictionary`
 
-- `equations` — An equation, a residual expression read as `= 0`, or a list of either. Sample: `x^2 - 2`.
+- `equations` — An equation, a residual expression read as `= 0`, or a list of either; a bare name that is not a parameter supplies its value. Sample: `x^2 - 2`.
 - `params` — The list of parameter specs: a symbol, `(a, a0)` with a start value, or `(a, a0, lo, hi)` with bounds. Sample: `[(x, 1)]`.
 - `options` — The options of the search; an unknown key is an error. Sample: `{global: {x: [0, 2]}}`.
   - `global` (`dictionary<list<real>>`) — The parameters (at most two) to search over a range `[lo, hi]` or `[lo, hi, step]` for the lowest sum of squared residuals. Sample: `{x: [0, 2]}`.
@@ -67690,7 +68026,7 @@ FindRoot(equations, params): numerically find parameter values that zero the res
 
 When the residual is above `tolerance`, the residual itself must confirm the Jacobian term: with each parameter moved by `±2 · tolerance · max(1, |θ_j|)` toward and away from the zero, the change of the residual is the change the Jacobian predicts to within half, and the residual reaches `tolerance`, changes sign, or touches 0 to within the rounding of the parameters. So a steep equation with no root (`2 - sin(10^18 a) = 0`) is not `converged` either.
 
-`stationary` is the solver's own stop test, true at such a minimum too; a stacked system of data rows next to an equation reads it as `findFit` reads `converged`. An optional third argument is the options dictionary of `findFit`: `{global: {b: [lo, hi]}}` searches the named parameters (at most two) over the range for the lowest sum of squared residuals of the whole system; the constant phase coefficients of the equations (`3.22` in `cos(3.22 b + c)`) space the grid as the span of a variable does for a fit. With a kernel pool on the engine (`ce.workers`), `evaluateAsync()` scans the grid on the workers.
+`stationary` is the solver's own stop test, true at such a minimum too; a stacked system of data rows next to an equation reads it as `findFit` reads `converged`. An equation given as a bare name supplies its value; use `evaluate(G)` for a stored equation inside a larger expression or a list, and `evaluate(ps)` for stored specs, because a bare `ps` is a parameter. An optional third argument is the options dictionary of `findFit`: `{global: {b: [lo, hi]}}` searches the named parameters (at most two) over the range for the lowest sum of squared residuals of the whole system; the constant phase coefficients of the equations (`3.22` in `cos(3.22 b + c)`) space the grid as the span of a variable does for a fit. With a kernel pool on the engine (`ce.workers`), `evaluateAsync()` scans the grid on the workers.
 
 ```epsil
 findRoot(x^2 - 2, [(x, 1)])
@@ -95478,13 +95814,13 @@ cdf(fRatioDistribution(2, 3), 1.0)
 `(data: any, model: any, params: any, vars: any, options: dictionary?) -> dictionary`
 
 - `data` — The data: a list of (x…, y) tuples, or a plain list of y values at x = 1, 2, 3, …; a list of datasets for a list of models. Sample: `[(0, 1), (1, 3), (2, 5)]`.
-- `model` — The model, an expression in the variables and the parameters, or a list of models that share parameters. Sample: `a * x + b`.
+- `model` — The model, an expression in the variables and the parameters, or a list of models that share parameters; a bare name that is not a parameter or a variable supplies its value. Sample: `a * x + b`.
 - `params` — The parameters, each a symbol, (a, a0) with the start value a0, or (a, a0, lo, hi) with bounds. Sample: `[a, b]`.
 - `vars` — The variables, a symbol or a list of symbols. Sample: `[x]`.
 - `options` — The options of the fit. Sample: `{global: {a: [0, 5]}}`.
   - `global` (`dictionary<list<real>>`) — The parameters (at most two) searched over a range [lo, hi] or [lo, hi, step] for the lowest sum of squared residuals, instead of the local minimum nearest the start. Sample: `{a: [0, 5]}`.
 
-Nonlinear least-squares fit of a model to data. FindFit(data, model, params, vars): fit `model` (an expression in `vars` and the parameters) to `data`, a list of (x…, y) tuples or a plain list of y values. Each parameter spec is a bare symbol, (a, a0), or (a, a0, lo, hi) with box constraints. Returns a record &#123;parameters, converged, residualNorm, iterations, standardErrors, covariance, rSquared&#125;. `covariance` is the covariance matrix of the parameters, in the order of `params`: `s² (JᵀJ)⁻¹`, with `J` the Jacobian of the residuals at the returned point, `s² = Σr² / (n − p)`, `n` the number of data rows and `p` the number of free parameters. `standardErrors` has the square root of each diagonal entry, keyed by parameter name as `parameters`. `rSquared` is `1 − Σr² / Σ(y − ȳ)²`, with one mean `ȳ` over every row. A parameter held fixed by its bounds (lo = hi) has a standard error of 0; the linear approximation ignores the bounds of the other parameters, also of one at its bound. The values are computed at the returned point when the fit did not converge. The entries of `standardErrors` and `covariance` are NaN when they are not defined: when n ≤ p, when `J` is numerically rank deficient (for example, with a parameter that the model does not mention), when the fit timed out or has no residual. `rSquared` is NaN when the fit has no residual or every y is the same. `converged` is true at a stationary point of the sum of squared residuals (a minimum of the misfit, which is not zero for noisy data), and at an exact fit: every residual within the engine's tolerance of the terms its own row computes. The joint form takes a list of models and matching datasets sharing parameters. An optional fifth argument is a dictionary of options: `{global: {b: [lo, hi]}}` searches the named parameters (at most two) over the given range for the lowest sum of squared residuals instead of returning the local minimum nearest the start; `iterations` is then the total over every solver run. The search samples each parameter on a grid: a parameter that scales the phase of a periodic function of a variable (`b` in `cos(b x + c)`) gets a point in every basin of the residual, about `π / (span of x)` apart; `{global: {b: [lo, hi, step]}}` sets the step of the grid instead (when the model is linear in the other parameters; otherwise the solver runs from each point of a coarse grid of 24 points, or 6 × 6). A step on the phase `c` of `a cos(b x + c)` keeps it on the grid; without a step the phase is solved by least squares. With more than 300 data rows the grid is scanned on a stratified sample of 300 rows, and the best grid points are then solved again and refined on every row. With a kernel pool on the engine (`ce.workers`), `evaluateAsync()` scans the grid on the workers and gives the record of `evaluate()`; the solver runs stay on the calling thread. The record of `evaluateAsync()` also has `route`: "pool" when the workers scanned the grid, or "calling-thread" with a `reason` ("no-pool", "pool-unusable", "no-global-search", "not-separable", "not-compilable", "pool-declined", "no-points-to-ship", "step-budget", "setup-timeout"). On the calling thread `evaluateAsync()` gives the event loop a turn about every 8 ms, and it keeps the limit of a `withTimeLimit` span that encloses the call.
+Nonlinear least-squares fit of a model to data. FindFit(data, model, params, vars): fit `model` (an expression in `vars` and the parameters) to `data`, a list of (x…, y) tuples or a plain list of y values. Each parameter spec is a bare symbol, (a, a0), or (a, a0, lo, hi) with box constraints. A model given as a bare name supplies its value; use `evaluate(M)` for a stored model inside a larger expression or a list, and `evaluate(ps)` for stored parameters or variables. Returns a record &#123;parameters, converged, residualNorm, iterations, standardErrors, covariance, rSquared&#125;. `covariance` is the covariance matrix of the parameters, in the order of `params`: `s² (JᵀJ)⁻¹`, with `J` the Jacobian of the residuals at the returned point, `s² = Σr² / (n − p)`, `n` the number of data rows and `p` the number of free parameters. `standardErrors` has the square root of each diagonal entry, keyed by parameter name as `parameters`. `rSquared` is `1 − Σr² / Σ(y − ȳ)²`, with one mean `ȳ` over every row. A parameter held fixed by its bounds (lo = hi) has a standard error of 0; the linear approximation ignores the bounds of the other parameters, also of one at its bound. The values are computed at the returned point when the fit did not converge. The entries of `standardErrors` and `covariance` are NaN when they are not defined: when n ≤ p, when `J` is numerically rank deficient (for example, with a parameter that the model does not mention), when the fit timed out or has no residual. `rSquared` is NaN when the fit has no residual or every y is the same. `converged` is true at a stationary point of the sum of squared residuals (a minimum of the misfit, which is not zero for noisy data), and at an exact fit: every residual within the engine's tolerance of the terms its own row computes. The joint form takes a list of models and matching datasets sharing parameters. An optional fifth argument is a dictionary of options: `{global: {b: [lo, hi]}}` searches the named parameters (at most two) over the given range for the lowest sum of squared residuals instead of returning the local minimum nearest the start; `iterations` is then the total over every solver run. The search samples each parameter on a grid: a parameter that scales the phase of a periodic function of a variable (`b` in `cos(b x + c)`) gets a point in every basin of the residual, about `π / (span of x)` apart; `{global: {b: [lo, hi, step]}}` sets the step of the grid instead (when the model is linear in the other parameters; otherwise the solver runs from each point of a coarse grid of 24 points, or 6 × 6). A step on the phase `c` of `a cos(b x + c)` keeps it on the grid; without a step the phase is solved by least squares. With more than 300 data rows the grid is scanned on a stratified sample of 300 rows, and the best grid points are then solved again and refined on every row. With a kernel pool on the engine (`ce.workers`), `evaluateAsync()` scans the grid on the workers and gives the record of `evaluate()`; the solver runs stay on the calling thread. The record of `evaluateAsync()` also has `route`: "pool" when the workers scanned the grid, or "calling-thread" with a `reason` ("no-pool", "pool-unusable", "no-global-search", "not-separable", "not-compilable", "pool-declined", "no-points-to-ship", "step-budget", "setup-timeout"). On the calling thread `evaluateAsync()` gives the event loop a turn about every 8 ms, and it keeps the limit of a `withTimeLimit` span that encloses the call.
 
 ```epsil
 findFit([(0, 1), (1, 3), (2, 5)], a * x + b, [a, b], [x])
