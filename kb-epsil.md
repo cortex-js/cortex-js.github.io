@@ -1764,6 +1764,13 @@ The target of `ReplaceAll` also accepts an explicit request. With
 gives 25. Wrapping the target in `['Evaluate', ['Power', 'x', 2]]`
 gives 9 because the rule sees the value of the power.
 
+A `Pipe` stage known to supply a rule or a collection of rules follows the
+same convention for compound formulas. With `x` still assigned 3,
+`['Pipe', ['Power', 'x', 2], ['Rule', 'x', 5]]` gives 25. A bare name
+or a previous pipe supplies its value, so `['Pipe', 'x', ['Rule', 'x', 5]]`
+gives 3. If the stage can be either a rule or a function, the input is
+evaluated before the stage and a returned rule matches that value.
+
 Escapes work inside the target and the pattern, before canonicalization.
 `Evaluate` inserts a value. `ReleaseHold` splices one layer of syntax.
 For example, with `x` still assigned 3, a target of
@@ -8533,8 +8540,8 @@ ce.parse('v_{n+1}');  // → ["At", "v", ["Add", "n", 1]]
 ce.parse('v_{i,j}');  // → ["At", "v", ["Tuple", "i", "j"]]
 ```
 
-The type of the resulting `At()` expression is inferred from the collection's
-element type. For example, if `v` is declared as `list<number>`, then `v_n`
+For a single numeric index, the type of the resulting `At()` expression
+is inferred from the collection's element type. For example, if `v` is declared as `list<number>`, then `v_n`
 has type `number` and can be used in arithmetic:
 
 ```javascript
@@ -8543,8 +8550,17 @@ ce.parse('v_n + 1');      // → ["Add", ["At", "v", "n"], 1]
 ce.parse('2 * v_{n+1}');  // → ["Multiply", 2, ["At", "v", ...]]
 ```
 
-This behavior allows natural mathematical notation for sequences and arrays
-while maintaining type safety.
+In MathJSON, `At` also accepts a unary predicate or a set. For a list,
+these selectors return a list of the matching elements in input order.
+For example, with the declaration above, `ce.box(['At', 'v', 'IsPrime'])`
+has type `list<number>` and canonicalizes to `Filter(v, IsPrime)`.
+See [selection in Epsil](/reference/collections/#selecting-elements)
+for the bracket syntax.
+
+An ordering built with [`By`](/reference/collections/#by) also works in
+`At`. It sorts the elements as `Sort` does. Use `Ordering` for the original
+positions and `Reverse` on the ordering to change direction while preserving
+ties. See [Pipelines](/pipelines/) for examples in Epsil.
 
 #### Custom Subscript Evaluation
 
@@ -8752,8 +8768,13 @@ A matrix element is `M[j, i] \coloneq v` or `M[j][i] \coloneq v`, which is
 `Assign(M, ReplaceAt(M, j, i, v))`. Lists have value semantics: after
 `A \coloneq L`, the assignment `L[1] \coloneq 5` does not change `A`. A string
 index (`d["x"] \coloneq 5`) is the syntax error `assignment-to-list-element`,
-because `ReplaceAt` refuses a string index, and a list that is a function of a
+because a list needs a position, and a list that is a function of a
 library (`N[1] \coloneq 5`) is the syntax error `assignment-to-library-function`.
+
+MathJSON also supports [selection writes](/reference/collections/#updating-a-selection).
+For example, `ce.box(["ReplaceAt", ["List", 1, 2, 3], ["List", 1, 3], 9]).evaluate()`
+gives the list `[9, 2, 9]`. Each selected position must exist and appear
+only once.
 
 A write that cannot give a list is an error, and the variable keeps its value.
 An index that is zero, not an integer or past the end is the error
@@ -16398,7 +16419,14 @@ also read a list such as `D := WithRandomSeed(7, RandomChoice([0, 1), N))`
 where `N` is an input. The first read at each site draws the list, and
 later iterations reuse it while the count stays the same. The seed must be
 constant and the count must have no side effects for this optimization.
-An unseeded draw in a comprehension still declines.
+
+For a simulation, you can draw pairs in a local Epsil declaration
+such as `let pairs = [(random(), random()) for k in 1..n]`. JavaScript
+draws both numbers at each step, even if you never read the list.
+Reading it twice reuses the same samples. Use one range with no side
+effects or guard, and keep the local unchanged after declaration.
+An inline comprehension of draws can be lazy and still declines.
+Seeded code retains the `seeded-draw-order` warning.
 
 A `vars` entry that is not a read of the inputs object (for
 example `vars: { c: 'Math.PI' }`) is copied into the code as text, so the
@@ -16452,14 +16480,22 @@ wave.broadcast({ x, t: 0 });           // Float64Array [0, 1, 2]
 wave.broadcast({ x, t: Math.PI / 2 }); // Float64Array [1, 2, 3]
 ```
 
+You can pass the same list of slider names to every formula. The compiler
+ignores unused names and names read only through `vars`. For example,
+`frameInputs: ['t', 'unused']` works like `frameInputs: ['t']` above.
+
 This is a performance hint. You can still supply a column or grid index
 for `t`, in which case it varies as usual. In a sum, a term such as
 `sin(k t)` can be stored once for each index `k` and reused at every
 point. Use `frameInputs: []` to request tables that need only the index
 and constants. The first matching batch can take longer to compile.
+The same hint works with `broadcastAsync()`. Each chunk prepares its own
+values on the calling thread or on a worker. Smaller chunks can repeat
+more work. Use the same compiled result for both batch methods so that
+the worker pool receives the hint too.
+
 The hint applies to supported strict-mode JavaScript expressions.
-It leaves `run()`, `broadcastAsync()`, reloaded code and other targets
-unchanged.
+It leaves `run()`, reloaded code and other targets unchanged.
 
 **Index axes** (`grid` layout only). A variable that `options.indexes` names
 is an axis whose value at each cell is the cell's position along that axis.
@@ -17156,6 +17192,12 @@ Cover every case unconditionally or end with a wildcard. Fields can hold
 real numbers, integers, booleans, strings, other declared sums and flat
 lists of these values. Numeric batches, GLSL, interval JavaScript and
 bigint mode decline declared sums.
+
+If a pattern reads a field declared `number`, JavaScript can treat it
+as real when the compiled expression has no inputs or host calls.
+In that case the compiler checks each constructor. If you supply the
+variant as an input, declare the field `real` when you know it cannot
+be complex.
 
 **JavaScript can build a tree in a typed fold.** A zero in the traversal
 word pushes a leaf. A positive integer `d` groups the first `d` trees
@@ -19007,15 +19049,24 @@ compile(ce.parse("p'(u)")).run({ u: 2 });                    // ➔ 12
 
 On JavaScript, a user function can call a known callback. For example,
 the Epsil function `function invoke(f, x) { f(x) }` accepts
-`invoke(t => t*t, 3)` and returns `9`. The callback can be a literal or a
-named user function with an inferred signature, one unannotated parameter
-per argument and no declared result type. Its body can use its parameters
-and built-in operations. It can also read a constant that stores a finite
+`invoke(t => t*t, 3)` and returns `9`. The callback can be a literal with no
+declared result type, a user function or a library function such as `sin`.
+The parameter that receives it can have a function type, as in
+`function invoke(f: (real) -> real, x) { f(x) }`. The compiler must then prove
+that each argument of the callback has the stated type: a `real` argument of
+an `(integer) -> real` parameter causes a decline.
+
+The body of a literal can use its parameters and built-in operations, and it
+can call user functions. It can also read a constant that stores a finite
 real number. For example, with `const gain = 2`, the callback in
 `invoke(x => gain * x, 3)` reads `gain` from its defining scope.
-The compiler records the numeric constants and any named callback
-in `symbolDeps`. Mutable variables, constants local to a call and
-symbolic values still cause a decline.
+A literal can also read the locals and the parameters of the function
+that contains it. For example, `function root(c: real) { invoke(t => t - c, 10) }`
+returns `7` for `root(3)`. The compiler records the numeric constants and
+any named callback in `symbolDeps`. A literal that assigns a local of the
+function that contains it, or that reads a mutable variable of the program,
+still causes a decline. So does a callback given by its name that reads or
+writes a variable that the compiled program assigns.
 
 You can use a known callback parameter in `map` over a list of real
 numbers or integers. The callback must be pure and take one plain
@@ -19037,15 +19088,16 @@ const shifted = ce.function('shifted', [ce.number(4)]);
 compile(shifted, { fallback: false }).run(); // ➔ [6, 7, 8]
 ```
 
-Call the helper directly with one argument per parameter. Use a pure
-function literal with plain parameters and no return annotation. It
-can read numeric parameters of the enclosing function and earlier
-real or integer locals in the same block. The helper
-and the locals it reads must keep their initial values. The helper can
-initialize its own locals once per call with pure expressions. It can
-also use a nested predicate such as `v => v <= t` in `count(s, v => v <= t)`.
-The predicate binds `v` and reads `t` from the helper. Returning the
-helper itself or passing it to another function still declines.
+The helper can also be written `function shift(x) { x + offset }`. You can
+call it, pass it to another function or to `map`, and call it from another
+helper. It can read the parameters and the locals of the enclosing function,
+including lists, strings and tuples. Each call reads their current values:
+after `let d = 1`, `let f = t => t + d` and `d = 5`, `f(1)` returns `6`.
+
+These cause a decline: a helper that calls itself, that assigns a name of the
+enclosing function, that has a result annotation or a default value, or that
+is read as a value, as in `let g = f`. So does a helper that reads a list
+whose elements the function writes.
 
 A callback can also be a field of a named record supplied when you
 compile the call. Here the compiler can see the spring's force law.
@@ -19062,16 +19114,37 @@ const call = ce.function('sample', [spring, ce.number(3)]);
 compile(call, { fallback: false }).run(); // ➔ -6
 ```
 
-The field must hold a pure function literal with plain parameters
-and no result annotation. It can read its parameters, built-ins and
+The field must hold a pure function literal with no result annotation. It can read its parameters, built-ins and
 the same finite real constants as a callback passed directly. Here
 `stiffness` is a constant. Changing its declaration to `let` would
 make the compiler decline.
 The receiving function can read other fields, but it must call the
 function field directly with the right number of arguments. Returning
-the callback, passing the whole record on, or supplying the record only
+the callback or the record, or supplying the record only
 at run time still declines. A record type alone does not identify the
 function to call.
+
+A list of records can hold a different function in each record. The compiled code chooses the function by its position in the
+list. A constructor function must make the records:
+
+```js
+executeEpsil(ce, `
+type channel = record{rate: (real) -> number, weight: integer}
+function channel(rate: (real) -> number, weight: integer) { {rate, weight} }
+function total(cs: list<channel>, x: real) {
+  let s = 0
+  for c in cs { s = s + c.weight * c.rate(x) }
+  s
+}
+function example(x: real) {
+  total([channel(t => t + 1, 1), channel(t => t^2, 2)], x)
+}
+`);
+compile(ce.function('example', [ce.number(3)]), { fallback: false }).run(); // ➔ 22
+```
+
+Each function can read only its parameters, built-ins and constants. A
+list with more than 16 different functions declines.
 
 A function that builds a trajectory can store pairs of numeric
 vectors in a list. The position and momentum in the Kepler example
@@ -19645,11 +19718,68 @@ function example(n: integer) {
 ```
 
 Each call creates a fresh counter. Use a named, non-generic object with
-stored fields of type `integer`, `array<integer>` or `array<number>`.
-You can assign a proven integer to an integer field or update an array
-cell in place. Replacing the array field declines. The object must stay
-inside the compiled call. Passing an object from the host, putting it in
-a container or returning it to the host declines.
+stored fields of type `integer`, `real`, `number`, `array<integer>` or
+`array<number>`. An integer field needs a proven integer. A controller
+or filter can use a `real` field for its running total, even if the
+initial value is an integer. Initializing or updating a `real` field
+with a non-finite value throws a `TypeError`. A `number` field accepts
+infinities and `NaN`. Reading a complex or symbolic value in either
+field throws a `TypeError`.
+
+You can update a cell in place. An assignment statement can also
+replace an `array<number>` field with a fresh array built from a list.
+For example, a ring buffer can copy its cells in logical order and
+append zeros to double its capacity. Any reference saved before the
+assignment still points to the old array.
+
+When a comprehension reads the cells, use one unguarded range and
+consume the local list in the very next statement, either directly
+in `arrayFrom` or as the first list in a concatenation passed to
+`arrayFrom`. An index helper can read the current front and length.
+Writing to the buffer during indexing or using the local again later
+prevents compilation of this copy.
+
+You can also compile a call that already contains an engine object
+as a direct argument. The compiled call keeps the same object across
+runs. If two arguments refer to it, a write through either is visible
+through both. A later run sees changes made by the interpreter, including
+a replacement array. The call can leave fields of other types untouched.
+
+A user procedure that returns `Nothing` can be the entire call when
+one argument is an engine object. For example, if `h` is a live binary
+heap, compiling `heapPush(h, 2)` leaves the heap untouched until you run
+the code. Each run inserts another 2 and returns JavaScript `NaN` for
+`Nothing`. Inspect the heap to see the change. Using the procedure's
+return value as a list element still declines.
+
+For a direct object argument, a string or character key can read a
+`dictionary<integer>` field. A named function can take a boxed character
+at an unannotated parameter used only in string interpolation or as
+a key in such a field. Forwarding the character to a host function
+still declines. For example, a trie can use
+`t.edges["{node}:{c}"] ?? 0` to get a child or zero when the key is
+absent. The compiled call sees the current dictionary on every run.
+The values must be numeric integers. A symbolic entry throws a
+`TypeError`. JavaScript reads the integers as doubles, so use string
+keys directly for identifiers that exceed the safe integer range.
+
+Creating an object with a dictionary field inside compiled code,
+returning the dictionary and replacing it in compiled code still decline.
+
+A cursor passed directly to a compiled call can keep its text in a
+`list<character>` field. For example, `length(c.cs)` counts the stored
+characters and `c.cs[c.pos]` reads one. A negative position counts from
+the end. A missing character gives JavaScript `undefined`. You can also
+join a range with `stringJoin(c.cs[c.pos..(c.pos + n - 1)])`. The join
+throws if a position is missing. Each run reads the current list.
+
+The field must contain a concrete list of characters. Passing a character
+read this way to a host function, returning the whole list or replacing
+it in compiled code still declines.
+
+An object supplied through a free name or a parameter of the compiled
+entry function still declines. So do ordinary JavaScript objects, objects
+inside containers and objects returned to the host.
 
 ### Mutable Arrays
 
@@ -19966,10 +20096,14 @@ returns `["z", "a"]`. JavaScript enumerates array index keys first in
 ascending order, then other keys in insertion order.
 
 A loop `for k in keys(d)` can read `d[k]` because the compiler knows the key
-on each pass. A loop with `break` or `continue` can iterate over the string
-list, but a lookup with a key known only at run time still declines.
-A missing key, a numeric index such as `d[1]` and arithmetic on a dictionary
-also decline. A function
+on each pass. With `break` or `continue`, the key is known only at run time.
+
+JavaScript can use a computed string key when a nonempty dictionary
+literal holds only strings or only integers and reals. For example,
+with `let d = {I: 1, V: 5}`, the expression `d[k] ?? -1` gives 5 for
+`"V"` and -1 for an unknown key. Only the dictionary's own keys count.
+A missing constant key, a numeric index such as `d[1]` and arithmetic
+on a dictionary still decline. A function
 declared by the host with `evaluate` receives the dictionary of the engine,
 with each value that is a `List` or a `Tuple` literal
 (`{"p": (t, 1)}`); a value that can be a lazy collection, such as a
@@ -20243,16 +20377,26 @@ console.log(sum.success, sum.run());
 ```
 
 On JavaScript, a block local that holds a list of reals, integers or booleans
-can be changed element by element, with `xs = ReplaceAt(xs, i, v)` or
-`xs[i] += v` (`AddTo(At(xs, i), v)`). The declaration copies the value, so an
-input is never changed, and each update then writes the element in place. A
-negative index counts from the end; an index that is 0, not an integer or out
-of range throws `out-of-range` when the code runs. The compilation declines when
-the list has another name or is used in a way that could see a write (`ys = xs`,
-a function literal that reads `xs`, `f(xs)`), when an update writes a value of
-another type (`0.5` into a list of integers), and when the local is a constant.
-The other reads of the list are `xs[i]`, `Length(xs)` and the result of the
-block. On `glsl` and `interval-js` such a local declines.
+can be changed element by element with `xs[i] = v`, `xs = ReplaceAt(xs, i, v)`
+or `xs[i] += v`. The declaration copies the list, so updating `xs` leaves
+the input unchanged. A negative index counts from the end. An index of zero,
+a fractional index or one outside the list throws `out-of-range` at run time.
+
+A list of positions in `ReplaceAt` needs the interpreter. For example,
+`ReplaceAt([1, 2, 3], [1, 3], 9)` gives `[9, 2, 9]` in the interpreter.
+The JavaScript compiler declines this call because it expects one scalar
+position.
+
+For example, a solver can start with `let xs = c` and use
+`sum([2 * xs[j] for j in 1..i - 1])` to compute the contribution from earlier
+entries. The call can supply the list type of `c`. The sum reads the entries
+before the next update. Saving that comprehension for later declines because
+the interpreter may read it after an update.
+
+A second local initialized with `let ys = xs` keeps a copy. A function literal
+that captures the changing list still declines, as does writing to a constant.
+An inferred integer list can widen to reals. A declared `list<integer>`
+declines a real assignment. On `glsl` and `interval-js` such updates decline.
 
 ```live
 // import { compile } from '@cortex-js/compute-engine';
@@ -31570,9 +31714,9 @@ ask whether an operand may hold a list read it.
 settledLocal?: true;
 ```
 
-Present (`true`) beside `local` when the statement that gives the
-local its value has fixed its type. No use infers the type of such a
-local, so one typed `unknown` can hold a list.
+Present beside `local` when initialization has fixed its type,
+or alone for an iteration variable of unknown element type.
+A use cannot infer a scalar type for either binding.
 
 #### OperandStructure.assignedParameter?
 
@@ -52040,6 +52184,10 @@ calls and indexing.
 signatures, summaries, and executable examples.
 </ReadMore>
 
+<ReadMore path="/pipelines/">
+**Pipelines** — transform data, select elements and rewrite formulas with `|>`.
+</ReadMore>
+
 <ReadMore path="/control-flow/">
 **Control flow** — `if`/`else`, `match`, loops, blocks, and functions.
 </ReadMore>
@@ -52467,7 +52615,7 @@ endpoints. Use a pipeline when data goes through several transformations:
 // ➔ 220
 ```
 
-Pipelines read from input to result, rather than inside out. A stage can also
+[Pipelines](/pipelines/) read from input to result, rather than inside out. A stage can also
 be a call, such as `filter(n => n % 2 == 0)` or `take(_, 3)`: the `_` marks
 the argument position filled by the piped value.
 
@@ -54123,7 +54271,7 @@ variables at that moment. A collection literal snapshots its elements at
 once. When a later step will change a variable the pipeline reads, aggregate
 or index first.
 
-See [Pipelines](/control-flow/#pipelines) and
+See [Pipelines](/pipelines/) and
 [Collections: literals are values, pipelines are generators](/evaluation/#collections-literals-are-values-pipelines-are-generators).
 
 ## Building a list one element at a time
@@ -57529,6 +57677,10 @@ above.
 
 ## Compound assignment {#compound-assignment}
 
+Use `xs[_ < 0] += 10` to add ten to every negative element of a mutable
+list. A [selection write](/reference/collections/#updating-a-selection)
+can also supply one increment per selected element.
+
 `s += e` adds `e` to the variable `s`: it is `s = s + e`. `L[i] += e` adds `e`
 to an element of a list: it is `L[i] = L[i] + e`, with the positions that
 `L[i] = v` accepts (`m[j, i] += e`, `m[j][i] += e`). Each position is
@@ -57722,6 +57874,8 @@ precedence is that of the spaced form: `2^-x^2` is `2 ^ -(x^2)`.
 
 ## Pipe: `|>` and `~>` {#pipe}
 
+For a worked introduction, start with [Pipelines](/pipelines/).
+
 `x |> f` gives the value `x` to the function `f`: `16 |> sqrt` is `sqrt(16)`.
 Chained, it lets a sequence of transformations be read in the order they
 happen instead of inside-out:
@@ -57730,6 +57884,56 @@ happen instead of inside-out:
 [3, 1, 2] |> sort |> reverse
 // ➔ [3, 2, 1]
 ```
+
+The value on the right determines what the stage does.
+
+| Stage | What it does |
+| --- | --- |
+| `f` or `x => expression` | Call a function on the whole input or on each element |
+| `take(_, 2)` | Put the whole input in the indicated position |
+| `x -> 1` or a list of rules | Rewrite the formula |
+| `by(_.age)` | Sort by a key, preserving ties |
+| `set(2, 3, 5)` | Test a scalar for membership or filter a sequence |
+| `{pear: 2, apple: 3}` | Look up a key or each key of a sequence |
+| `(min, max)` or `{low: min, high: max}` | Call each function with the whole input |
+| `inches` or `km/h` | Convert a compatible quantity if no binding shadows the unit |
+
+A nonempty dictionary whose values are all functions runs those functions.
+To retrieve a function instead, use brackets. In `by`, each key binds its
+own element slot. A local function named `by` follows normal call rules.
+
+A **rule stage** rewrites the whole formula. Write `->` to replace
+matches and `=>` to apply a function. A list of rules makes one pass,
+in order. Each new pipe starts another pass.
+
+```epsil-live
+x^2 + 2x + 1 |> x -> 1
+// ➔ 4
+```
+
+```epsil-live
+[x, y] |> [x -> y, y -> 2]
+// ➔ [y, 2]
+```
+
+```epsil-live
+[x, y] |> x -> y |> y -> 2
+// ➔ [2, 2]
+```
+
+Use `Rule(pattern, replacement, guard)` for a condition, or store
+`Rule(pattern, replacement)` in a variable. A finite collection of rules
+also works. An empty list typed `list<expression<Rule>>` leaves the input
+unchanged. A stored key-value pair cannot stand in for a rule.
+
+```epsil-live
+let sines = sin(1) + sin(2) + sin(3)
+sines |> Rule(sin(_x), 0, x => x > 1)
+// ➔ sin(1)
+```
+
+See [evaluation](/evaluation/) for when the stage sees the formula
+and when it sees its value.
 
 A stage that takes more than one argument is written as a call, with `_` in the
 slot the piped value fills:
@@ -57801,7 +58005,7 @@ function is used the same way:
 // ➔ [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]
 ```
 
-A tuple, a string, a set and a dictionary are always one value: only a list,
+For a **function stage**, a tuple, a string, a set and a dictionary are each one value. Only a list,
 a range or another indexed collection is taken one element at a time. When
 the type of the piped value is not known before the program runs (a
 parameter with no declared type), its value decides when the pipe is
@@ -57821,11 +58025,36 @@ A declared parameter type says the same thing in the function itself:
 `(l: list) => (l, l)` takes the whole list, and `(s: string) => length(s)`
 takes one string of a list of strings.
 
-Note the two readings of `_`: in a **call** stage it is the piped value
-(`take(_, 10)`); in an **operator-written** stage (`_^2`, `_ + 1`) it is the
-parameter of the function literal.
+In an ordinary **call** stage, `_` is the piped value (`take(_, 10)`).
+In an **operator-written** stage (`_^2`, `_ + 1`) it is the parameter of
+the function literal. In a **rule** pattern, `_` matches anything and
+`_x` names a capture.
 
-A pipe hands its stage exactly **one** value, so a stage that declares more
+In a [selector](/reference/collections/#selecting-elements), a compound
+test binds its own `_`. In the next example the first `_` is the list
+and the second is one element.
+
+```epsil-live
+[1, 2, 3, 4] |> _[_ > 2]
+// ➔ [3, 4]
+```
+
+A lone `_` in brackets still takes the piped value when a pipe binds it,
+even inside a call. Outside a pipe, `flags[_]` keeps the true elements
+of a boolean collection. Write `flags[x => x]` for that test inside a pipe.
+
+```epsil-live
+2 |> abs([-4, -9][_])
+// ➔ 9
+```
+
+An explicit `At` call introduces no placeholder scope. In
+`xs |> At(_, length(_))` both slots refer to the list. To read its last
+element with brackets, write `xs |> x => x[length(x)]`. Earlier versions
+also accepted `xs |> _[length(_)]` for this purpose. Now the inner
+expression is a predicate and a length is not a boolean.
+
+A pipe hands a function stage exactly **one** value, so a stage that declares more
 than one parameter is a `pipe-stage-arity` error rather than a partial
 application — a leftover function is never what a pipeline was written to
 produce:
@@ -58123,6 +58352,10 @@ A `->` whose left side is shaped like a parameter list — `(x, y) -> x + y`,
 `(n: integer) -> n^2`, `f = x -> x + 1` — is diagnosed as a wrong-arrow typo
 (with a fixit) and recovered as the intended function: `->` builds a
 `key -> value` pair, and none of those shapes is a valid key.
+
+In a pipe stage, `x -> x^2` is a replacement rule. If a literal input
+cannot contain `x`, Epsil warns and suggests `=>`. The rule still runs.
+A parameter list or typed parameter before `->` remains an error.
 
 A bare name before `->` in a call argument is the key of a rule argument, in
 every argument position: `f(GridLines -> 1, Axes -> 2)` passes two
@@ -58969,6 +59202,27 @@ let p = Hold(x^2)
 // ➔ (25, 9)
 ```
 
+A [rule stage](/operators/#pipe) matches a compound formula as
+written, including calls, member access and indexing. A bare name supplies
+its value if bound, including a function parameter. An unbound name
+supplies the symbol. A previous pipe supplies its result. Parentheses
+around the input or stage make no difference.
+
+```epsil-live
+let x = 5
+let r = Rule(x, 3)
+(x^2 + 1 |> r, Evaluate(x^2 + 1) |> r)
+// ➔ (10, 26)
+```
+
+This holds for a literal rule, the built-in `Rule`, a nonempty list of
+known rules and a stage whose type guarantees a rule or a collection of
+rules. A stage of type `expression<Rule> | function` is dynamic. Epsil
+evaluates the input first, then the stage, and applies a returned rule
+to that value. To match the formula even with a dynamic stage, write
+`replaceAll(formula, stage)`. To match a bound name itself, use
+`replaceAll(name, rule)`.
+
 Building a rule prepares its pattern once. Storing it copies the values
 its right side reads. A wildcard such as `_x` takes its value from the match.
 
@@ -59027,6 +59281,8 @@ In `solve` and `nSolve`, a bare first name supplies its value. With
 
 Inside a written equation or list, names are literal. With `let a = 5`,
 `solve(x-a, x)` gives `[a]` and `solve(x-evaluate(a), x)` gives `[5]`.
+After `let a: real`, with no value, `solve(x-a, x)` is the error
+`read-before-initialization`.
 To keep an equation intact when `x` has a value, store
 `let h = Hold(x^2 == 4)` and use `solve(ReleaseHold(h), x)`.
 
@@ -59101,7 +59357,11 @@ xs = filter(xs, c => c > 2)
 // ➔ ([3], [2, 3])
 ```
 
-A field of an object stores a snapshot in the same way, so a field can be
+A collection inside a list, a tuple, a set or a dictionary is stored in the
+same way: after `let k = 3`, `let d = {a: filter(1..oo, c => c > k)}` and
+`k = 10`, `first(d.a)` is `4`.
+
+An assignment to a field of an object stores a snapshot too, so a field can be
 computed from its own elements:
 
 ```epsil
@@ -59125,6 +59385,19 @@ let big = filter(1..oo, c => c > k)
 k = 10
 first(big)
 // ➔ 4
+```
+
+The variable that the statement initializes has no value yet, so an element
+that reads it is the error `read-before-initialization`, for a short
+collection as for one with no last element. In a collection with no last
+element, this includes a read in a function that is itself an element. Define
+a recursive sequence with a function:
+
+```epsil
+function fib(n) { if n < 3 { 1 } else { fib(n - 1) + fib(n - 2) } }
+let fibs = map(fib, 1..oo)
+fibs[6]
+// ➔ 8
 ```
 
 A function that a `let` gives a name is a variable too, and is saved with the
@@ -59160,8 +59433,8 @@ A lazy collection that is not assigned (an argument, an operand) still reads
 program state **at materialization time**, like a generator in Python.
 
 A finite lazy collection **with an effect** is listed when it is assigned
-and when it is passed to a function of the program or to `print`, which
-writes its elements. It has an effect when
+and when it is passed to a function of the program, to `print`, which
+writes its elements, or to `dedup`, which compares them. It has an effect when
 its function assigns a variable outside itself, prints, draws a random
 number, or calls a function that does; here a named function counts. Its
 effects happen once, in the order of the elements, at the statement or at
@@ -59769,8 +60042,9 @@ comprehension. A list supplied by the host with only that annotation
 still declines. A parameter declared simply `list` can also receive
 integer pairs and preserve their integer components when unpacked.
 
-A local helper called directly with plain parameters can initialize
-its own locals once per call. Its initializers and result must be pure.
+A local helper, `let f = x => …` or a `function f(x) { … }` inside a
+function, can read the names around it and can be passed to another function.
+Compiled code declines a helper that calls itself or assigns a name around it.
 In `let ecdf = (s, t) => count(s, v => v <= t) / length(s)`, each
 invocation of the predicate binds its own `v` and reads the current
 helper argument `t`.
@@ -59861,6 +60135,12 @@ runs.
 A default fills an argument that the call leaves out, and nothing else: an
 argument that the call supplies is passed to the body as it is, also when it
 is `missing` or `NaN`. Write `f(x ?? 2)` to replace an absent argument.
+
+`missing` and `nothing` are not default values. For a parameter that a call
+can leave out, write a constant that the body can test: with
+`f(n: integer, start: list = []) = [n] if start == [] else start`, `f(2)` is
+`[2]` and `f(2, [5])` is `[5]`. When the constant is also a useful argument,
+define a second function without the parameter.
 
 Any other default is the diagnostic `default-value-invalid`, and so is a
 default that names a parameter of the same list (`(x, k = x) => …`), a
@@ -61286,6 +61566,21 @@ L
 // ➔ [9, 5, 7]
 ```
 
+Contributions to the same element from different passes add up.
+Here each middle position receives one contribution from each of two passes.
+
+```epsil-live
+let xs = [0, 0, 0, 0]
+parallel for i in 1..3 { xs[[i, i + 1]] += [1, 1] }
+xs
+// ➔ [1, 2, 2, 1]
+```
+
+Use positions, spans or masks for `+=` and `-=`. Each update must name
+distinct destinations and supply a scalar or a matching shape. A predicate
+or set would read the accumulator to decide which elements to change,
+so the checker reports `parallel-accumulator-read`.
+
 To make the result the same for any order of the passes, the body follows
 these rules. `epsil check` reports each one with its own code:
 
@@ -61435,6 +61730,9 @@ See the
 [compile guide](/compute-engine/guides/compiling/#parallel-loops-runasync).
 
 ## Pipelines
+
+See [Pipelines](/pipelines/) for a tour of function stages, bracket
+selectors and symbolic replacement rules.
 
 `x |> f` gives the value `x` to the function `f`: `2 |> sqrt` is `sqrt(2)`.
 For a single call that is a wash — `sqrt(2)` says it better than
@@ -61688,6 +61986,251 @@ a value, a block's value is its last expression) doesn't need an explicit
 claim later, but nothing claims it today — so `return` is an ordinary
 identifier and carries no control-flow meaning at all, rather than producing a
 diagnostic. Prefer not to use it as a name.
+
+---
+
+# Epsil Pipelines
+
+Source: https://epsil.dev/pipelines/
+
+# Pipelines
+
+Five sensors report a reading. Two readings fall outside the valid range
+of 0 through 100. What is the average of the rest?
+
+```epsil-live
+[12, 250, 18, -4, 15]
+  |> x => x >= 0 and x <= 100
+  |> mean
+// ➔ 15
+```
+
+Read from the top. The first stage keeps 12, 18 and 15. The second stage
+receives all three readings together. Each `|>` passes one result to the
+next stage. A name for an intermediate result is useful when you want to
+inspect it or use it twice.
+
+## What does a function receive?
+
+Start with the parameter of the function. If it accepts the whole value,
+as `mean` does above, it gets that value. Otherwise a list or a range can
+supply one element at a time. A predicate keeps the elements for which it
+returns true. A transformation supplies a new value for each element.
+
+```epsil-live
+1..5 |> isPrime
+// ➔ [2, 3, 5]
+```
+
+To get the verdicts themselves, ask for a map explicitly.
+
+```epsil-live
+1..5 |> map(isPrime)
+// ➔ [false, true, true, false, true]
+```
+
+Here the square is computed once per number, then `sum` consumes the squares.
+
+```epsil-live
+1..5 |> _^2 |> sum
+// ➔ 55
+```
+
+Use `filter(p)` or `map(f)` to state the traversal explicitly. A call
+`f(_)` always passes the entire value to `f`. The
+[operator reference](/operators/#pipe) gives the exact type rules.
+
+## Where does the input go?
+
+In a call, write `_` where the result of the previous stage belongs.
+Here `take` receives the sorted list first and the count second.
+
+```epsil-live
+[3, 1, 4, 2] |> sort |> take(_, 2)
+// ➔ [1, 2]
+```
+
+For a built-in like `map`, the pipe can fill a missing argument when
+the types fit. With several possible positions, the last fitting one wins.
+Write the slot explicitly when the choice matters. A call to a user-defined
+function without a slot must itself produce a stage.
+
+## Select by value or by position
+
+Brackets let you ask a question about each element. In the next example,
+the first `_` is the entire list. The second `_` belongs to the test inside
+the brackets. It stands for one number.
+
+```epsil-live
+[3, 1, 4, 2] |> _[_ > 2]
+// ➔ [3, 4]
+```
+
+You can write the same test as `filter(x => x > 2)`. A set in brackets
+keeps its members in input order.
+
+```epsil-live
+[3, 1, 4, 2][set(1, 4)]
+// ➔ [1, 4]
+```
+
+A set can also be a stage. Give it one reading and it tests membership,
+so `250 |> interval(0, 100)` gives `false`. Give it a list and it keeps
+the members. Here is the sensor example again with the valid range named.
+
+```epsil-live
+let valid = interval(0, 100)
+[12, 250, 18, -4, 15] |> valid |> mean
+// ➔ 15
+```
+
+A lone `_` in brackets can take the piped index. Here the input is 2,
+so the result is the **second** number.
+
+```epsil-live
+2 |> [3, 1, 4, 2][_]
+// ➔ 1
+```
+
+A list of positions can reorder and repeat values. A boolean mask keeps
+positions in their original order.
+
+```epsil-live
+[10, 20, 30][[3, 1, 3]]
+// ➔ [30, 10, 30]
+```
+
+```epsil-live
+[10, 20, 30][[true, false, true]]
+// ➔ [10, 30]
+```
+
+If a test needs both the list and an element, give the list a name.
+For the last element use `xs |> x => x[length(x)]`. In
+`xs |> _[length(_)]`, the inner slot introduces a predicate and
+`length` returns a number. See [Selecting elements](/reference/collections/#selecting-elements).
+
+## Sort, then select a field
+
+Each key of `by` describes one element. Here `_.age` asks for a person's
+age. The next stage takes the names of the sorted people.
+
+```epsil-live
+let people = [{name: "Ada", age: 36}, {name: "Alan", age: 41}]
+people |> by(_.age) |> _["name"]
+// ➔ ["Ada", "Alan"]
+```
+
+To put the largest value first and preserve ties, reverse the **ordering**.
+Alice and Carol have the same score and keep their original order.
+
+```epsil-live
+let rows = [("Alice", 2), ("Bob", 1), ("Carol", 2)]
+rows |> reverse(by(_[2]))
+// ➔ [("Alice", 2), ("Carol", 2), ("Bob", 1)]
+```
+
+Reversing the **result** also reverses the ties.
+
+```epsil-live
+let rows = [("Alice", 2), ("Bob", 1), ("Carol", 2)]
+rows |> by(_[2]) |> reverse
+// ➔ [("Carol", 2), ("Alice", 2), ("Bob", 1)]
+```
+
+See [reusable orderings](/reference/collections/#reusable-orderings)
+for multiple keys and custom comparisons. Use [spans](/reference/collections/#spans)
+to take a prefix, a suffix or every other element.
+To change several values in place, see
+[Updating a selection](/reference/collections/#updating-a-selection).
+
+## Look up keys and convert measurements
+
+A dictionary maps each key to its value. A missing price keeps its position
+in the result, so the second entry still refers to the kiwi.
+
+```epsil-live
+let prices = {pear: 2, apple: 3}
+["pear", "kiwi"] |> prices
+// ➔ [2, NaN]
+```
+
+A unit after the pipe converts a quantity. To give a number its first
+unit, write the unit directly after the number.
+
+```epsil-live
+2 feet |> inches
+// ➔ 24 in
+```
+
+## Ask several questions of one input
+
+What are the lowest, highest and average readings? A tuple of functions
+gives the whole input to each function, from left to right.
+
+```epsil-live
+[12, 18, 15] |> (min, max, mean)
+// ➔ (12, 18, 15)
+```
+
+Give each result a name with a dictionary of functions.
+
+```epsil-live
+[12, 18, 15] |> {low: min, high: max}
+// ➔ {"low": 12, "high": 18}
+```
+
+Each branch must be a function. To take a prefix, write `xs => take(xs, 3)`.
+The input is evaluated once. A finite lazy input that fits the
+[materialization cap](/reference/collections/#the-materialization-cap)
+is listed once and shared. A larger pure input can be read again by each
+branch. If a branch fails, the later branches do not run.
+
+## Rewrite a formula
+
+The two arrows answer different questions. Use `=>` to name a function
+parameter, as in the sensor example. Use `->` to replace a matching part
+of a formula.
+
+```epsil-live
+x^2 + 2x + 1 |> x -> 1
+// ➔ 4
+```
+
+A list of rules makes one pass. The new `y` produced by the first rule
+survives that pass.
+
+```epsil-live
+[x, y] |> [x -> y, y -> 2]
+// ➔ [y, 2]
+```
+
+Two stages make two passes. The second visits both occurrences of `y`.
+
+```epsil-live
+[x, y] |> x -> y |> y -> 2
+// ➔ [2, 2]
+```
+
+In a rule pattern, `_` is a wildcard and `_x` captures a match.
+See [Rule](/reference/core/#rule) for conditions and
+[evaluation](/evaluation/) for when a stage sees a formula before
+it evaluates.
+
+## How much work runs?
+
+A range and the views produced by `map` and `filter` can supply values on
+demand. You can start with an infinite range if the consumer stops.
+
+```epsil-live
+1..oo |> isPrime |> take(_, 4)
+// ➔ [2, 3, 5, 7]
+```
+
+Keep callbacks pure when possible. A lazy view can read a variable when
+you consume it, and another traversal can run the callback again. To
+keep a finite result before changing a variable, use `listFrom`. Bound
+an infinite input before trying to sort it or compute its total.
 
 ---
 
@@ -63663,6 +64206,11 @@ collection may use an earlier binding:
 // ➔ [3]
 ```
 
+If the element type is unknown, the body can still operate on rows.
+For example, `[x^2 for x in s]` squares each entry of each row when
+`s` contains lists. You can index a row of the result, or a coordinate
+of a sum of rows, without declaring the row type.
+
 The binding is a name or a tuple destructuring pattern, with the same grammar
 as the `for` statement. The bound names are visible in the guard, in the later
 clauses and in the body, and nowhere outside the brackets. An element is kept
@@ -63831,6 +64379,18 @@ A few operators read the callback's arity as a choice between two modes and acce
 
 A pipe stage is checked on the same grounds but reports `pipe-stage-arity`, because the remedy there is different.
 
+## `invalid-projection`
+
+A projection takes different field names in the requested order. Write `people[["age", "name"]]` for two fields or `people[[2, 1]]` for two positions.
+
+## `invalid-pipe-branch`
+
+Each branch takes the whole input. Write `xs |> (sum, ys => take(ys, 3))`. Materialize a bounded input first if it has effects.
+
+## `unitless-pipe`
+
+A unit after a pipe converts a quantity. Attach a unit to a number with a space, as in `2 feet`. Then convert it with `2 feet |> inches`.
+
 ## `pipe-stage-arity`
 
 A pipe stage declares a number of parameters it can never be called with — `[100, 200] |> (x, y, z) => x + y + z`. A pipe passes its stage exactly one value, so only a stage that accepts one argument can be applied.
@@ -63892,7 +64452,7 @@ The message gives the reason:
 - A symbol that names a variable (`k = n`, `k = weights`), or that is not declared and is not listed by a `symbol<…>` parameter type, is refused: a default is a constant, and such a symbol would be read when the call runs. Write a constant, or pass the argument.
 - A default that names a parameter of the same list (`(x, k = x) => …`) is refused.
 - A function with a rest parameter (`(x, k = 2, ...rest) => …`) has no defaults: drop the default or the rest parameter.
-- `Nothing` and `Missing` are refused: `Nothing` is the value of an empty block, not an argument value, and `Missing` is a result only, not a value that a call supplies.
+- `Nothing` and `Missing` are refused: `Nothing` is the value of an empty block, not an argument value, and `Missing` is a result only, not a value that a call supplies. Write a constant that the body can test (`f(n: integer, start: list = []) = [n] if start == [] else start`), or define a second function without the parameter (`run(n)` and `runFrom(n, start)`).
 - A `bind` parameter of a `hold` definition cannot have a default: it names a variable that the caller writes.
 - A default beside a literal parameter (`function f(0, k = 2)`) is refused: a literal parameter makes the definition a clause of a multi-clause function, and a default in a multi-clause function is not supported yet, because the clause that receives a call is not always known when the call is completed with the default. For the same reason, adding a second clause to a function with a default (or a clause with a default to a function that has several) is refused when the definition runs.
 
@@ -63901,6 +64461,10 @@ The message gives the reason:
 Indexing is 1-based: `xs[1]` is the first element of a collection and `xs[n]` the n-th, so the literal index 0 never names an element (it yields NaN).
 
 The last element is `xs[-1]` — negative indices count from the end, which is usually what a 0-index habit is reaching for.
+
+## `unmatched-pipe-rule`
+
+A pipe stage written with `->` replaces matches in the whole formula. To square each number, write `[1, 2, 3] |> x => x^2`.
 
 ## `mapsto-arrow-expected`
 
@@ -64072,6 +64636,18 @@ An operator was written with whitespace on one side only — `a+ b`. An operator
 
 The spacing rule is what lets line breaks alone separate statements: the parser decides where an expression ends from the spacing, so a program without semicolons still parses exactly one way. The same abutment idea splits postfix from prefix `!`: `x!` (abutting) is Factorial, while `x !y` ends the expression `x` and starts the prefix Not `!y`.
 
+## `infinite-span`
+
+Use `drop` for a suffix of an infinite sequence or write a bounded prefix such as `xs[..10]`.
+
+## `span-in-expression`
+
+Only a selector can omit a bound or use a stride. Use `Range(start, end, step)` to construct a range anywhere.
+
+## `invalid-span`
+
+Bounds are integer positions. A stride advances by a nonzero integer, for example `xs[..1 by -1]` reads the elements in reverse order.
+
 ## `range-empty`
 
 A range written with `..` has two literal bounds, and the first is greater than the second: `5..1`. The range `a..b` counts up from `a` by 1, so this one has no element: a `for` loop over it does not run, and a slice with it is the empty list.
@@ -64155,6 +64731,10 @@ A definition in math style, `Sin(x) := 5` or `Sin(x) = 5`, has the name of a fun
 To define a function of your own, give it another name: `mySin(x) := 5`. A name with an initial lowercase letter, `sin(x) := 5`, is a name of the program: it hides the library function `Sin` only where the program writes `sin`. To replace the library function on purpose, write a `function` statement: `function Sin(x) { 5 }`. A math-style definition after that statement in the same block adds to that function: `function Sin(x) { 5 }` then `Sin(0) := 7`. In a block inside it, the definition is accepted too, and defines a local function that hides it.
 
 `At(xs, k) := v` is not a definition: it assigns to the element `k` of the list `xs`, as `xs[k] := v` does.
+
+## `selection-write`
+
+A selection can update several elements of a list or matrix. Give all positions in the last bracket. Each destination must exist and occur only once, including positions counted from the end. Supply a scalar or a replacement with the same shape as the selection. The target must stay unchanged while the assignment runs.
 
 ## `assignment-to-list-element`
 
@@ -64532,7 +65112,7 @@ Source: https://epsil.dev/library/
 
 # Epsil Standard Library
 
-The 776 functions and constants of the standard library, by category.
+The 777 functions and constants of the standard library, by category.
 Each row gives a name, its signature (for a function) or its kind and type
 (for a constant or variable), and the first sentence of its description —
 the same description `epsil doc <name>` prints in full and the editor
@@ -64546,7 +65126,7 @@ To search the library by concept rather than by name, use
 - [Core](#core) — 121 definitions · [full reference](/reference/core/)
 - [Control structures](#control-structures) — 16 definitions · [full reference](/reference/control-structures/)
 - [Logic](#logic) — 28 definitions · [full reference](/reference/logic/)
-- [Collections](#collections) — 129 definitions · [full reference](/reference/collections/)
+- [Collections](#collections) — 130 definitions · [full reference](/reference/collections/)
 - [Colors](#colors) — 23 definitions · [full reference](/reference/colors/)
 - [Regular expressions](#regular-expressions) — 4 definitions · [full reference](/reference/regexp/)
 - [Relations](#relations) — 30 definitions · [full reference](/reference/relop/)
@@ -64638,7 +65218,7 @@ The [Core reference](/reference/core/) has the full description and the examples
 | `parallel` | `Parallel` | `(any, any) -> expression` | Parallelism relation (`AB \parallel CD`) — opaque typed head; not evaluated. |
 | `parse` | `Parse` | `(string) any -> any` | Parse a LaTeX string and evaluate to a corresponding expression |
 | `perpendicular` | `Perpendicular` | `(any, any) -> expression` | Perpendicularity relation (`AB \perp CD`) — opaque typed head; not evaluated. |
-| — | `Pipe` | `(value, function) -> unknown` | Give a value to a function: `Pipe(x, f)` is `f(x)`. |
+| — | `Pipe` | `(value, collection<expression<Rule>> \| dictionary \| expression<By> \| expression<Rule> \| function \| set \| tuple) -> unknown` | Pass a value to a function or rewrite a formula with rules. |
 | `prescript` | `Prescript` | `(T, any, any) -> T where T` | Scripts on the left of a base (`{}_{n}C_k`, `{}^{14}_{6}C`) — opaque typed head; not evaluated. |
 | `prime` | `Prime` | `(T, integer?) -> T where T` | Derivative or prime notation (`f'`, `f^{(n)}`) — opaque typed head until a derivative library handler runs. |
 | `print` | `Print` | `(any*) console -> nothing` | Print the operands to the host console, separated by spaces and followed by a newline. |
@@ -64762,7 +65342,8 @@ The [Collections reference](/reference/collections/) has the full description an
 | `argMax` | `ArgMax` | `(xs: indexed_collection<T>, key: ((T) any -> unknown)?) -> integer where T` | Return the 1-based index of the element that maximizes the given key function (or of the largest element when no key is given); of several such elements, the first. |
 | `argMin` | `ArgMin` | `(xs: indexed_collection<T>, key: ((T) any -> unknown)?) -> integer where T` | Return the 1-based index of the element that minimizes the given key function (or of the smallest element when no key is given); of several such elements, the first. |
 | `arrayFrom` | `ArrayFrom` | `(value, string?) state -> array` | Make a new mutable array from the elements of a finite collection, or from the cells of an array, in order. |
-| — | `At` | `(value: any, index: (boolean \| character \| indexed_collection<any> \| number \| string)+) -> unknown` | Access an element of an indexed collection. |
+| — | `At` | `(value: any, index: (boolean \| character \| expression<By> \| function \| indexed_collection<any> \| number \| set \| string)+) -> unknown` | Read an element by index, select elements with a predicate or set, or sort with an ordering from `by`. |
+| `by` | `By` | `((expression<By> \| function)+) -> expression<By>` | Build a reusable ordering from keys, orderings or one two-argument comparison. |
 | `chunk` | `Chunk` | `((xs: S, count: integer) -> list<string> where S: string) & ((xs: indexed_collection, count: integer) -> list<list>)` | Return the collection split into `count` groups of consecutive elements. |
 | `chunkBy` | `ChunkBy` | `((xs: S, key: (character) any -> unknown) -> list<string> where S: string) & ((xs: indexed_collection<T>, key: (T) any -> unknown) -> list<list<T>> where T: any)` | Split the collection into maximal runs of consecutive elements over which the key function yields the same value. |
 | `closed` | `Closed` | `(number) -> number` | Closed(x): the endpoint x of an Interval, marked as included. |
@@ -64830,7 +65411,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | — | `NotSupersetEqual` | `(lhs: any, rhs: any) -> boolean` | Test whether the first collection is not a superset (possibly equal) of the second. |
 | `numbers` | `Numbers` | constant `set<number>` | The set of all numbers. |
 | `open` | `Open` | `(number) -> number` | Open(x): the endpoint x of an Interval, marked as excluded. |
-| `ordering` | `Ordering` | `(xs: indexed_collection<T>, order: (((T) any -> unknown) \| ((any, any) any -> boolean \| number))?) -> list<integer> where T: any` | Return the indexes that would sort the collection. |
+| `ordering` | `Ordering` | `((xs: indexed_collection<T>, order: (((T) any -> unknown) \| ((any, any) any -> boolean \| number))?) -> list<integer> where T: any) & ((xs: indexed_collection<T>, order: expression<By>) -> list<integer> where T: any)` | Return the one-based positions in sorted order. |
 | — | `Pair` | `(first: T, second: U) -> tuple<T, U> where T, U` | A tuple of two elements |
 | `partition` | `Partition` | `(xs: indexed_collection<T>, count: ((T) any -> boolean) \| integer, step: integer?) -> list<list<T>> where T: any` | Partition a collection into consecutive chunks each of size `count`; the trailing chunk may be shorter when `count` does not divide the length. |
 | `pointList` | `PointList` | `(any+) -> any` | A list of points: zips list components into a List of point-tuples (Desmos point-list idiom); the plain tuple of the components when no component is a list. |
@@ -64849,10 +65430,10 @@ The [Collections reference](/reference/collections/) has the full description an
 | `realNumbers` | `RealNumbers` | constant `set<real>` | The set of all finite real numbers. |
 | `reduce` | `Reduce` | `(xs: collection<T>, reducer: (unknown, T) any -> unknown, initial: value?) -> value where T` | Reduce (fold) a collection to a single value by repeatedly applying a binary function, with an optional initial value. |
 | `repeat` | `Repeat` | `(value: any, count: integer?) -> list` | Produce a sequence by repeating a single value. |
-| `replaceAt` | `ReplaceAt` | `((xs: indexed_collection<T>, index: integer, element: T) -> list<T> where T: any) & ((xs: indexed_collection<any>, index: integer, integer, any+) -> list<any>) & ((xs: dictionary<any>, key: string, element: any) -> dictionary<any>)` | Return a copy of the indexed collection with the element at the 1-based `index` replaced by `element`. |
+| `replaceAt` | `ReplaceAt` | `((xs: indexed_collection<T>, index: integer, element: T) -> list<T> where T: any) & ((xs: indexed_collection<any>, index: integer, integer, any+) -> list<any>) & ((xs: dictionary<any>, key: string, element: any) -> dictionary<any>) & ((xs: list<any>, index: function \| list<any> \| set, any+) -> list<any>) & ((xs: list<any>, index: integer, function \| list<any> \| set, any+) -> list<any>)` | Return a copy of the indexed collection with the element at the 1-based `index` replaced by `element`. |
 | `residueClass` | `ResidueClass` | `(k: any, n: any) -> residue` | An element of ℤ/nℤ: the class of the integer `k` modulo `n`. |
 | `rest` | `Rest` | `((T) -> T where T: string) & ((indexed_collection<T>) -> list<T> where T: any)` | Return the collection without the first element. |
-| `reverse` | `Reverse` | `((T) -> T where T: string) & ((T) -> T where T: list) & ((indexed_collection<T>) -> list<T> where T: any)` | Reverse the order of the elements of an indexed collection. |
+| `reverse` | `Reverse` | `((T) -> T where T: string) & ((T) -> T where T: list) & ((indexed_collection<T>) -> list<T> where T: any) & ((O) -> O where O: expression<By>)` | Reverse a sequence, or reverse an ordering while preserving ties and keeping absent values last. |
 | `rotateLeft` | `RotateLeft` | `((xs: T, n: integer?) -> T where T: string) & ((xs: T, n: integer?) -> T where T: list) & ((xs: indexed_collection<T>, n: integer?) -> list<T> where T: any)` | Rotate the elements of the collection to the left by n positions. |
 | `rotateRight` | `RotateRight` | `((xs: T, n: integer?) -> T where T: string) & ((xs: T, n: integer?) -> T where T: list) & ((xs: indexed_collection<T>, n: integer?) -> list<T> where T: any)` | Rotate the elements of the collection to the right by n positions. |
 | `scan` | `Scan` | `(xs: indexed_collection<T>, reducer: (unknown, T) any -> unknown, initial: value?) -> indexed_collection where T` | Return the cumulative fold of a collection: a same-length collection whose k-th element is the running result of applying a binary function left to right (optionally seeded by an initial value). |
@@ -64862,7 +65443,7 @@ The [Collections reference](/reference/collections/) has the full description an
 | `setMinus` | `SetMinus` | `(set<any>, value*) -> set` | Return the set difference between the first set and subsequent values. |
 | — | `Single` | `(value: T) -> tuple<T> where T` | A tuple with a single element |
 | `slice` | `Slice` | `((value: T, span: range) -> T where T: string) & ((value: T, start: number, end: number) -> T where T: string) & ((value: indexed_collection<T>, span: range) -> list<T> where T: any) & ((value: indexed_collection<T>, start: number, end: number) -> list<T> where T: any)` | Return a contiguous run of elements from an indexed collection. |
-| `sort` | `Sort` | `((T, order: (((character) any -> unknown) \| ((character, character) any -> boolean \| number))?) -> T where T: string) & ((indexed_collection<T>, order: (((T) any -> unknown) \| ((any, any) any -> boolean \| number))?) -> list<T> where T: any)` | Return the elements of the collection sorted according to the given comparison function. |
+| `sort` | `Sort` | `((T, order: (((character) any -> unknown) \| ((character, character) any -> boolean \| number))?) -> T where T: string) & ((indexed_collection<T>, order: (((T) any -> unknown) \| ((any, any) any -> boolean \| number))?) -> list<T> where T: any) & ((T, order: expression<By>) -> T where T: string) & ((indexed_collection<T>, order: expression<By>) -> list<T> where T: any)` | Sort the collection by a key, a comparison function or a reusable ordering from `by`. |
 | `startsWith` | `StartsWith` | `(xs: indexed_collection<T>, prefix: indexed_collection<T>) -> boolean where T` | Return `True` when the indexed collection begins with `prefix` as a contiguous subsequence. |
 | `subset` | `Subset` | `(any, any*) -> boolean` | Test whether the first collection is a strict subset of the second. |
 | `subsetEqual` | `SubsetEqual` | `(any, any*) -> boolean` | Test whether the first collection is a subset (possibly equal) of the second. |
@@ -69040,9 +69621,19 @@ perpendicular(l, m)
 
 ### Pipe
 
-`(value, function) -> unknown`
+`(value, collection<expression<Rule>> | dictionary | expression<By> | expression<Rule> | function | set | tuple) -> unknown`
 
-Give a value to a function: `Pipe(x, f)` is `f(x)`. When `x` is a list and `f` takes one of its elements, `f` is applied to each element: `filter(x, f)` when `f` returns a boolean, `map(f, x)` otherwise.
+Pass a value to a function or rewrite a formula with rules.
+
+A set tests membership or filters a sequence. A dictionary looks up one or more keys.
+
+A tuple or nonempty dictionary of functions passes the whole input to each in order.
+
+An unbound unit expression converts a quantity to that unit.
+
+`Pipe(x, f)` calls `f(x)`. When `x` is a list and `f` takes one of its elements, the pipe applies `filter(x, f)` when `f` returns a boolean and `map(f, x)` otherwise.
+
+A known rule stage matches the written formula, taking the value of a bare name or a preceding pipe. A dynamic stage takes the evaluated input.
 
 ```epsil
 Pipe([3, 1, 2], sort)
@@ -69469,7 +70060,11 @@ MathJSON `ReplaceAll` · `(any, (collection<expression<Rule> | nothing> | expres
 
 ReplaceAll(expr, rules): apply one or more replacement rules to `expr`, then evaluate the result (Mathematica `expr /. rules`).
 
-A rule is `Rule(lhs, rhs)`, or `lhs -> rhs` in LaTeX (parsed as `to`; in Epsil `->` builds a dictionary entry, which is not a rule). Several rules may be given as extra arguments or as a `List`/`set` of rules; they are applied simultaneously in a single pass.
+Write `Rule(lhs, rhs)` here. LaTeX also accepts `lhs -> rhs` (parsed as `to`).
+
+In Epsil, `->` builds a rule only as a pipe stage or in its rule list.
+
+A stored key-value pair cannot supply a rule. Several rules may be given as extra arguments or as a `List`/`set` of rules; they are applied simultaneously in a single pass.
 
 A rule whose left side is a sum or a product, with no term or factor that is a wildcard, also replaces some of the terms of a longer sum, or some of the factors of a longer product, and keeps the others, so `replaceAll(a*b*c, Rule(a*b, z))` is `c*z`. Each call replaces one group of terms or factors of a sum or product. A product that has a matrix factor keeps the order of its factors, so it is replaced whole only.
 
@@ -69492,6 +70087,10 @@ replaceAll(a*b*c, Rule(a*b, z))
 `(match: expression, replace: expression, predicate: function?) -> expression<Rule>`
 
 Rule(match, replace, predicate): a pattern replacement rule.
+
+In Epsil, `expr |> lhs -> rhs` means `expr |> Rule(lhs, rhs)`.
+
+Use the call form for a guard or to store a rule.
 
 Inside the pattern, `evaluate` inserts a value and `ReleaseHold` splices syntax once when the rule is built. The replacement waits for a match.
 
@@ -73473,6 +74072,238 @@ Membership works on every collection:
 // ➔ true
 ```
 
+### Selecting elements
+
+Use a predicate in brackets to keep the elements that pass a test. Each
+`_` in the test denotes the same element. A named predicate or an explicit
+function of one argument works too.
+
+```epsil
+[10, 20, 30, 40][_ > 20]
+// ➔ [30, 40]
+```
+
+```epsil
+(1..10)[isPrime]
+// ➔ [2, 3, 5, 7]
+```
+
+A set tests membership. The input determines the order and duplicates.
+An integer range still selects positions, and a list of booleans is a mask.
+
+```epsil
+[3, 4, 3][set(3, 5)]
+// ➔ [3, 3]
+```
+
+Predicates and sets use [filter](#filter) on lists, ranges, strings and
+sets. Filtering an infinite range stays lazy. A string yields a string.
+Tuples, dictionaries and records do not accept these selectors.
+
+```epsil
+"banana"[_ != "a"]
+// ➔ "bnn"
+```
+
+A comma applies the next selector to each retained row. A second pair
+of brackets applies it to the result as a whole.
+
+```epsil
+let m = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+m[1..3, _ > 5]
+// ➔ [[], [6], [7, 8, 9]]
+```
+
+### Spans
+
+Omit the first position to start at the beginning, the last to continue
+to the end, or both to keep every position. A negative bound counts
+from the end. The last position is `-1`.
+
+```epsil
+let xs = [10, 20, 30, 40, 50, 60]
+xs[-2..]
+// ➔ [50, 60]
+```
+
+Write `by` after the endpoint to choose a nonzero integer step. The walk
+includes the endpoint if it lands on it. A negative step with an omitted
+start begins at the last position.
+
+```epsil
+let xs = [10, 20, 30, 40, 50, 60]
+xs[2..6 by 2]
+// ➔ [20, 40, 60]
+```
+
+```epsil
+let xs = [10, 20, 30, 40, 50, 60]
+xs[..1 by -1]
+// ➔ [60, 50, 40, 30, 20, 10]
+```
+
+With **both bounds and no stride**, the expression inside the brackets
+is an ordinary ascending range. So `xs[2..-1]` is empty, while
+`xs[2..-1 by 1]` counts from the second position to the last, like
+`xs[2..]`. To store a range with a step, write `Range(2, 6, 2)`.
+
+A span keeps out-of-range positions as absent values. Use [slice](#slice)
+to clip the selection instead. For an infinite input choose a bounded
+prefix such as `(1..oo)[..4]` or use [drop](#drop) for a suffix.
+
+```epsil
+[10, 20, 30][..4]
+// ➔ [10, 20, 30, NaN]
+```
+
+A comma selects within each retained row. Each row supplies its own
+length when a bound counts from the end.
+
+```epsil
+let m = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+m[.., 2]
+// ➔ [2, 5, 8]
+```
+
+### Fields and projections
+
+One string reads a field. On a sequence of records or dictionaries, the
+same selector reads that field from every row in order.
+
+```epsil-live
+let rows = [{name: "Ada", age: 36}, {name: "Grace", age: 85}]
+rows["name"]
+// ➔ ["Ada", "Grace"]
+```
+
+A list of field names builds a dictionary in the requested order. On a
+sequence the result has one dictionary per row.
+
+```epsil-live
+let rows = [{name: "Ada", age: 36}, {name: "Grace", age: 85}]
+rows[["age", "name"]]
+// ➔ [{"age": 36, "name": "Ada"}, {"age": 85, "name": "Grace"}]
+```
+
+Use distinct names. Keep positions and names in separate selectors.
+A plain `[]` gathers zero positions. An empty `list<string>` selects no
+fields and gives an empty dictionary for each row. A dictionary of
+records is a dictionary, so a single string looks up a key in it.
+A missing field keeps its place, with `NaN` for a numeric field and
+`missing` otherwise.
+
+### Collections as pipe stages
+
+A set tests a single value for membership. On a sequence it filters,
+keeping repetitions and input order. A dictionary looks up a key or
+a sequence of keys. Each string is one key.
+
+```epsil-live
+[3, 4, 3] |> set(3, 5)
+// ➔ [3, 3]
+```
+
+```epsil-live
+let prices = {pear: 2, apple: 3}
+["pear", "kiwi"] |> prices
+// ➔ [2, NaN]
+```
+
+A nonempty dictionary of functions or a tuple of functions sends the
+whole input to each branch. Write an explicit function such as
+`xs => take(xs, 3)` when a branch needs more arguments. To look up a
+function by its key, use `d[k]`.
+
+```epsil-live
+1..10 |> {low: min, high: max, total: sum}
+// ➔ {"low": 1, "high": 10, "total": 55}
+```
+
+Branches run in order and stop at the first propagated error. A bounded
+lazy input within the [materialization cap](#the-materialization-cap)
+is listed once for all branches. A larger pure input can be read again
+by each branch. For a source with effects, bound it and use `listFrom`
+first if its size cannot be established.
+
+### Reusable orderings
+
+`by` describes how to order elements. Use the same ordering in a pipe,
+in brackets, or as the second argument of `sort` or `ordering`. The
+`ordering` function returns the original positions in sorted order.
+
+```epsil
+ordering([3, 1, 2], by(_))
+// ➔ [2, 3, 1]
+```
+
+Each key has its own `_` for the current element. Epsil computes all
+keys once per present element, left to right, in input order. The first
+key that differs decides the order. Reverse one key with
+`by(_.department, reverse(by(_.name)))` or reverse the whole ordering.
+
+Reversing an ordering keeps ties in input order. Reversing the sorted
+list also reverses the ties.
+
+```epsil
+let rows = [("Alice", 2), ("Bob", 1), ("Carol", 2)]
+rows |> reverse(by(_[2]))
+// ➔ [("Alice", 2), ("Carol", 2), ("Bob", 1)]
+```
+
+```epsil
+let rows = [("Alice", 2), ("Bob", 1), ("Carol", 2)]
+rows |> by(_[2]) |> reverse
+// ➔ [("Carol", 2), ("Alice", 2), ("Bob", 1)]
+```
+
+A single two-argument function compares elements. A true result or a
+negative number puts the first element first. To break ties with another
+key, wrap the comparison in its own `by`. Missing elements always come
+last. A `NaN` key also goes last in either direction.
+
+```epsil
+[3, NaN, 1] |> reverse(by(_))
+// ➔ [3, 1, NaN]
+```
+
+### Updating a selection
+
+A selection in the last bracket can update a mutable list or matrix.
+Use a scalar to give every selected element the same value. Use a list
+to give them different values in selection order.
+
+```epsil-live
+let xs = [3, -1, 4, -1, 5, -9]
+xs[_ < 0] = 0
+xs[[1, 3, 5]] = [10, 20, 30]
+xs
+// ➔ [10, 0, 20, 0, 30, 0]
+```
+
+An integer removes one level of nesting. A span, a list of positions,
+a mask, a set or a predicate retains one. Match the replacement to
+each retained level, including empty or uneven rows.
+
+```epsil-live
+let m = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+m[.., 2] = 0
+m[1..2, 1..2] = [[1, 0], [0, 1]]
+m
+// ➔ [[1, 0, 3], [0, 1, 6], [7, 0, 9]]
+```
+
+Choose each destination once. On a three-element list, positions 1 and
+-3 name the same element. Reading both is legal, writing both is an error.
+The selectors run before the right-hand side, so `xs[[1, 2]] = xs[[2, 1]]`
+swaps two old values. With `+=` or `-=` each predicate sees the old value
+once. If a position, shape or value fails validation, no selected element
+changes. If a callback or another task writes the target during the update,
+that write stands and the selection update fails.
+
+Earlier brackets must select one position each. Use `m[.., 2]` to update
+a column. A sorted value and a field projection are read-only.
+See [parallel loops](/control-flow/#parallel-loops) for accumulation.
+
 ## Nested collections
 
 The elements of a collection are its **top-level** elements. A matrix (a list
@@ -73933,9 +74764,17 @@ arrayFrom(repeat(0, 4), "integer<0..255>")
 
 ### At
 
-`(value: any, index: (boolean | character | indexed_collection<any> | number | string)+) -> unknown`
+`(value: any, index: (boolean | character | expression<By> | function | indexed_collection<any> | number | set | string)+) -> unknown`
 
-Access an element of an indexed collection.
+Read an element by index, select elements with a predicate or set, or sort with an ordering from `by`.
+
+A list of distinct field names projects a dictionary. On a sequence of rows, a field name or projection applies to each row.
+
+A unary boolean function keeps the elements for which it returns True. A set keeps its members in input order, including duplicates. Both use Filter on sequences, strings and sets. A tuple, dictionary or record accepts neither selector.
+
+In brackets, `xs[2..]` reads a suffix and `xs[..1 by -1]` counts down from the end. A span retains out-of-range positions.
+
+In Epsil, `xs[_ > 2]` tests each element. An explicit At call introduces no placeholder scope.
 
 If the index is negative, it is counted from the end.
 
@@ -74155,6 +74994,17 @@ symbol, such as `k`.
 In LaTeX, `\mathbf{A}\lbrack 2, 3\rbrack` is `["At", "A_bold", 2, 3]`.
 
 </MathJson>
+
+### by
+
+MathJSON `By` · `((expression<By> | function)+) -> expression<By>`
+
+Build a reusable ordering from keys, orderings or one two-argument comparison.
+
+```epsil
+by(length)
+// ➔ By(length)
+```
 
 ### chunk
 
@@ -76414,12 +77264,12 @@ Open(x): the endpoint x of an Interval, marked as excluded. A marker with no val
 
 ### ordering
 
-`(xs: indexed_collection<T>, order: (((T) any -> unknown) | ((any, any) any -> boolean | number))?) -> list<integer> where T: any`
+`((xs: indexed_collection<T>, order: (((T) any -> unknown) | ((any, any) any -> boolean | number))?) -> list<integer> where T: any) & ((xs: indexed_collection<T>, order: expression<By>) -> list<integer> where T: any)`
 
 - `xs` — The collection to sort. Sample: `[30, 10, 20]`.
-- `order` — A key function of one element, or a comparison of two elements (true or a negative number when the first comes first); by default the elements in ascending order. Sample: `x => -x`.
+- `order` — An ordering built with `by`, a key function of one element, or a comparison of two elements (true or a negative number when the first comes first). The default is ascending order. Sample: `x => -x`.
 
-Return the indexes that would sort the collection.
+Return the one-based positions in sorted order. A reusable ordering from `by` preserves input order for ties.
 
 ```epsil
 ordering([30, 10, 20])
@@ -77134,7 +77984,7 @@ take(repeat(7), 3) == take(cycle([7]), 3)
 
 ### replaceAt
 
-`((xs: indexed_collection<T>, index: integer, element: T) -> list<T> where T: any) & ((xs: indexed_collection<any>, index: integer, integer, any+) -> list<any>) & ((xs: dictionary<any>, key: string, element: any) -> dictionary<any>)`
+`((xs: indexed_collection<T>, index: integer, element: T) -> list<T> where T: any) & ((xs: indexed_collection<any>, index: integer, integer, any+) -> list<any>) & ((xs: dictionary<any>, key: string, element: any) -> dictionary<any>) & ((xs: list<any>, index: function | list<any> | set, any+) -> list<any>) & ((xs: list<any>, index: integer, function | list<any> | set, any+) -> list<any>)`
 
 - `xs` — The collection; a string gives a list of its characters. A dictionary or a record gives a dictionary. Sample: `[1, 2, 3]`.
 - `index` — The 1-based position of the element to replace; a negative index counts from the end. With more positions, the position in the outermost level. Sample: `2`.
@@ -77142,6 +77992,8 @@ take(repeat(7), 3) == take(cycle([7]), 3)
 - `key` — The key of the entry to write in a dictionary or a record; an entry is added when there is none. Sample: `"b"`.
 
 Return a copy of the indexed collection with the element at the 1-based `index` replaced by `element`.
+
+On a list or matrix, a list of positions, a mask, a set or a predicate can select multiple elements. Supply a scalar or match the shape at every retained level. Repeated or absent destinations are errors.
 
 A negative index counts from the end. An out-of-range, zero, or non-integer index leaves the expression unevaluated.
 
@@ -77386,11 +78238,11 @@ take(rest(1..oo), 3)
 
 ### reverse
 
-`((T) -> T where T: string) & ((T) -> T where T: list) & ((indexed_collection<T>) -> list<T> where T: any)`
+`((T) -> T where T: string) & ((T) -> T where T: list) & ((indexed_collection<T>) -> list<T> where T: any) & ((O) -> O where O: expression<By>)`
 
-- argument 1 — The collection to reverse; a string gives the string of its characters in reverse order. Sample: `[1, 2, 3]`.
+- argument 1 — The ordering or sequence to reverse. A string gives its characters in reverse order. Sample: `[1, 2, 3]`.
 
-Reverse the order of the elements of an indexed collection.
+Reverse a sequence, or reverse an ordering while preserving ties and keeping absent values last.
 
 ```epsil
 reverse([1, 2, 3])
@@ -77747,12 +78599,12 @@ slice([9, 7, 5, 3], rangeOf([9, 7, 5, 3], [1, 2]))
 
 ### sort
 
-`((T, order: (((character) any -> unknown) | ((character, character) any -> boolean | number))?) -> T where T: string) & ((indexed_collection<T>, order: (((T) any -> unknown) | ((any, any) any -> boolean | number))?) -> list<T> where T: any)`
+`((T, order: (((character) any -> unknown) | ((character, character) any -> boolean | number))?) -> T where T: string) & ((indexed_collection<T>, order: (((T) any -> unknown) | ((any, any) any -> boolean | number))?) -> list<T> where T: any) & ((T, order: expression<By>) -> T where T: string) & ((indexed_collection<T>, order: expression<By>) -> list<T> where T: any)`
 
 - argument 1 — The collection to sort; a string gives the string of its characters in order. Sample: `[3, 1, 2]`.
-- `order` — A key function of one element, whose values are sorted in ascending order, or a comparison of two elements that returns `True` or a negative number when the first goes first; by default, ascending order, with tuples ordered by their first components that differ. Sample: `x => -x`.
+- `order` — An ordering built with `by`, a key function of one element, or a comparison of two elements that returns `True` or a negative number when the first goes first. The default is ascending order, with tuples ordered by their first components that differ. Sample: `x => -x`.
 
-Return the elements of the collection sorted according to the given comparison function.
+Sort the collection by a key, a comparison function or a reusable ordering from `by`.
 
 ```epsil
 sort([3, 1, 2])
@@ -103705,7 +104557,7 @@ anchors and sends each one to its new place: see reference-details/README.md.
 <ReferenceMoved
   to="/reference/collections/"
   names={[
-    "All", "Any", "Append", "ArgMax", "ArgMin", "At", "Chunk", "ChunkBy",
+    "All", "Any", "Append", "ArgMax", "ArgMin", "At", "By", "Chunk", "ChunkBy",
     "Comprehension", "Contains", "ContainsSequence", "Count", "CountIf",
     "Cycle", "Dedup", "DeleteAt", "Differences", "Drop", "DropWhile",
     "Exists", "Field", "Fill", "Filter", "Find", "First", "FlatMap", "Fold",
