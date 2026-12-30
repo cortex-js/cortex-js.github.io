@@ -24386,7 +24386,7 @@ forms); load them with `loadIdentities(ce, { solve: true })` to solve, e.g.,
 
 Source: https://epsil.dev/compute-engine/guides/identities/
 
-The **Identities Library** is an optional add-on with 1,500 core rules.
+The **Identities Library** is an optional add-on with 1,499 core rules.
 It provides special values and identities for the
 gamma function, the Riemann zeta function, inverse trigonometric functions,
 the Lambert W function, Jacobi theta functions, modular functions, and many
@@ -50149,7 +50149,7 @@ Source: https://epsil.dev/compute-engine/reference/fungrim/
 
 The Compute Engine ships a library of **special-function identities** derived from the [Fungrim](https://fungrim.org/) "Mathematical Functions Grimoire". These identities drive symbolic simplification, expansion, and equation solving for functions such as the elliptic integrals, Jacobi theta functions, Bessel functions, the Riemann zeta function, and many more.
 
-This reference catalogues the **1490 identities** behind the engine's **1500 Fungrim rules** (a few identities back both a simplification and a solving rule), organized into the areas below. Each identity shows the formula, the conditions under which it holds, the symbols it involves, how the engine uses it, and a link to the authoritative upstream Fungrim entry (whose page carries the full prose description, proof sketch, and references).
+This reference catalogues the **1489 identities** behind the engine's **1499 Fungrim rules** (a few identities back both a simplification and a solving rule), organized into the areas below. Each identity shows the formula, the conditions under which it holds, the symbols it involves, how the engine uses it, and a link to the authoritative upstream Fungrim entry (whose page carries the full prose description, proof sketch, and references).
 
 **Generated reference**
 
@@ -50157,9 +50157,9 @@ This page is generated from the compiled Fungrim artifact by `scripts/fungrim/ge
 
 ## Areas
 
-### [Elementary functions](https://epsil.dev/compute-engine/reference/fungrim-elementary/) (231)
+### [Elementary functions](https://epsil.dev/compute-engine/reference/fungrim-elementary/) (230)
 
-Exponential function (16) · Golden ratio (5) · Inverse tangent (54) · Lambert W-function (20) · Natural logarithm (11) · Pi (4) · Powers (7) · Sinc function (25) · Sine (61) · Square roots (28)
+Exponential function (16) · Golden ratio (5) · Inverse tangent (54) · Lambert W-function (20) · Natural logarithm (11) · Pi (4) · Powers (6) · Sinc function (25) · Sine (61) · Square roots (28)
 
 ### [Complex numbers](https://epsil.dev/compute-engine/reference/fungrim-complex/) (36)
 
@@ -105523,7 +105523,7 @@ Used by the Compute Engine for simplification.
 
 Source: https://epsil.dev/compute-engine/reference/fungrim-elementary/
 
-Part of the [Fungrim Identities](https://epsil.dev/compute-engine/reference/fungrim/) reference — **231 identities** for elementary functions.
+Part of the [Fungrim Identities](https://epsil.dev/compute-engine/reference/fungrim/) reference — **230 identities** for elementary functions.
 
 **Generated reference**
 
@@ -105537,7 +105537,7 @@ This page is generated from the compiled Fungrim artifact by `scripts/fungrim/ge
 - [Lambert W-function](https://epsil.dev/compute-engine/reference/fungrim-elementary/#lambert-w-function) (20)
 - [Natural logarithm](https://epsil.dev/compute-engine/reference/fungrim-elementary/#natural-logarithm) (11)
 - [Pi](https://epsil.dev/compute-engine/reference/fungrim-elementary/#pi) (4)
-- [Powers](https://epsil.dev/compute-engine/reference/fungrim-elementary/#powers) (7)
+- [Powers](https://epsil.dev/compute-engine/reference/fungrim-elementary/#powers) (6)
 - [Sinc function](https://epsil.dev/compute-engine/reference/fungrim-elementary/#sinc-function) (25)
 - [Sine](https://epsil.dev/compute-engine/reference/fungrim-elementary/#sine) (61)
 - [Square roots](https://epsil.dev/compute-engine/reference/fungrim-elementary/#square-roots) (28)
@@ -106432,14 +106432,6 @@ $$(xy)^{a}=x^{a}y^{a}\exponentialE^{2\pi\imaginaryI a\lfloor\frac{\pi-\arg(x)-\a
 **Holds when** $x\in\mathbb{C}\setminus\lbrace0\rbrace\land y\in\mathbb{C}\setminus\lbrace0\rbrace\land a\in\mathbb{C}$.
 Used by the Compute Engine for simplification.
 [`2090c3` · Fungrim entry ↗](https://fungrim.org/entry/2090c3)
-
----
-
-$$a^{b}=\exponentialE^{b\ln(a)}$$
-
-**Holds when** $a\in\mathbb{C}\setminus\lbrace0\rbrace\land b\in\mathbb{C}$.
-Used by the Compute Engine for simplification.
-[`4d6416` · Fungrim entry ↗](https://fungrim.org/entry/4d6416)
 
 ---
 
