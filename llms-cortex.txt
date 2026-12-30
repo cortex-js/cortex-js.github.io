@@ -27859,7 +27859,7 @@ A lightweight data interchange format for mathematical notation.
 | Math                      | MathJSON                                                                 |
 | :------------------------ | :----------------------------------------------------------------------- |
 | $$\displaystyle\frac{n}{1+n}$$       | `["Divide", "n", ["Add", 1, "n"]]`                           |
-| $$\sin^{-1}^\prime(x)$$ | `["Apply", ["Derivative", ["InverseFunction", "Sin"], 1], "x"]` |
+| $${\sin^{-1}}^\prime(x)$$ | `["Apply", ["Derivative", ["InverseFunction", "Sin"], 1], "x"]` |
 
 MathJSON uses ordinary [JSON](https://www.json.org/) values to exchange
 mathematical expressions between programs. In an array such as
