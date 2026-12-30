@@ -14,20 +14,20 @@ Every page below is also available as HTML at the same URL without the `.md` suf
 - [Matrix Editor](https://mathlive.io/mathfield/matrix.md): A matrix is a useful way to represent and manipulate linear transformations. They are also used to represent systems of linear equations and many
 - [LaTeX Commands](https://mathlive.io/mathfield/reference/commands.md): Mathfields support over 800 LaTeX commands.
 - [Keyboard Shortcuts](https://mathlive.io/mathfield/reference/keybindings.md): // Substitute a text label for the glyphs
-- [Getting Started](https://mathlive.io/mathfield/guides/getting-started.md): Let's add an editable mathfield to a web page.
-- [Add A Mathfield to Your Project](https://mathlive.io/mathfield/guides/integration.md): As discussed in Getting Started the
-- [Using A Mathfield with React](https://mathlive.io/mathfield/guides/react.md): Add an editable mathfield to a React application: render the <math-field> tag in JSX, get a reference with useRef, and customize it on mount.
-- [Using a Mathfield with Svelte](https://mathlive.io/mathfield/guides/svelte.md): Use a mathfield in a Svelte application with a wrapper component that forwards all attributes to the underlying <math-field> web component.
-- [Interacting with a Mathfield](https://mathlive.io/mathfield/guides/interacting.md): Changing the Content of a Mathfield
+- [Getting Started](https://mathlive.io/mathfield/guides/getting-started.md): Add an editable mathfield to a web page and read the LaTeX as the user types.
+- [Add a Mathfield to Your Project](https://mathlive.io/mathfield/guides/integration.md): Load MathLive from a CDN or npm, configure fonts and sounds, and create a mathfield in JavaScript.
+- [Using a Mathfield with React](https://mathlive.io/mathfield/guides/react.md): Use MathLive in React, read LaTeX on input, reset a mathfield with a ref, and type the element in TypeScript.
+- [Using a Mathfield with Svelte](https://mathlive.io/mathfield/guides/svelte.md): Wrap a MathLive mathfield in a Svelte 5 component and bind its LaTeX value to application state.
+- [Interacting with a Mathfield](https://mathlive.io/mathfield/guides/interacting.md): Read mf.value for LaTeX, use mf.getValue(format) for other text formats,
 - [Customizing a Mathfield](https://mathlive.io/mathfield/guides/customizing.md): The appearance and behavior of the mathfield is highly customizable.
 - [Menu](https://mathlive.io/mathfield/guides/menu.md): The Mathfield Context Menu provides a set of commands to perform common
 - [Virtual Keyboard](https://mathlive.io/mathfield/guides/virtual-keyboard.md): The Mathfield virtual keyboard is a keyboard displayed on screen that gives
 - [Keybindings and Inline Shortcuts](https://mathlive.io/mathfield/guides/shortcuts.md): Customize mathfield input: override or extend the default keybindings, and define inline shortcuts that expand a typed sequence into a math expression.
-- [Fill-in-the-Blank](https://mathlive.io/mathfield/guides/fill-in-the-blank.md): To have one or more portions of a mathfield editable, while the rest is
+- [Fill-in-the-Blank](https://mathlive.io/mathfield/guides/fill-in-the-blank.md): Turn part of a formula into an editable prompt. A student can fill in
 - [Commands](https://mathlive.io/mathfield/guides/commands.md): You can perform editing operations on the mathfield programmatically.
 - [Macros](https://mathlive.io/mathfield/guides/macros.md): Define your own LaTeX macros in a mathfield, override or remove the predefined ones, and control which of the 800+ built-in commands stay available.
 - [Speech](https://mathlive.io/mathfield/guides/speech.md): Speech output for mathfields: keyboard shortcuts to speak a formula or the selection, the speak command, and how to configure the speech engine.
-- [Static Math Formulas](https://mathlive.io/mathfield/guides/static.md): Converting LaTeX to Various Formats
+- [Static Math Formulas](https://mathlive.io/mathfield/guides/static.md)
 - [Web Component Lifecycle](https://mathlive.io/mathfield/lifecycle.md): A mathfield web component goes through various stages during its lifecycle.
 - [Security](https://mathlive.io/mathfield/guides/security.md): Deploy mathfields safely: the Content Security Policy directives MathLive needs, Trusted Types support, and disabling commands that can modify the DOM.
 - [Mathfield API Reference](https://mathlive.io/mathfield/api.md): Complete API reference for MathLive: the MathfieldElement class, its properties, methods and events, and the options that configure a mathfield.
@@ -35,7 +35,7 @@ Every page below is also available as HTML at the same URL without the `.md` suf
 ## Tutorials
 
 - [All Tutorials documentation, concatenated](https://mathlive.io/llms-tutorials.txt)
-- [Tutorial: Simple Quiz](https://mathlive.io/tutorials/simple-quiz.md): In this tutorial, we'll create a web-based quiz application that allows
+- [Tutorial: Simple Quiz](https://mathlive.io/tutorials/simple-quiz.md): Build an algebra quiz with MathLive and the Compute Engine. Check an expanded polynomial, give feedback, and generate a new question.
 
 ## Additional Resources
 

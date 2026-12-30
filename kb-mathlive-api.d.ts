@@ -1,4 +1,4 @@
-/* 0.111.4 */import type { Keys } from './types-utils';
+/* 0.112.1 */import type { Keys } from './types-utils';
 import type { InsertOptions, ParseMode, Style, TabularEnvironment } from './core-types';
 import type { Mathfield, Model } from './mathfield';
 /**
@@ -331,7 +331,7 @@ export interface Commands {
 }
 /**  @category Editing Commands */
 export type Selector = Keys<Commands>;
-/* 0.111.4 *//** @category Styles */
+/* 0.112.1 *//** @category Styles */
 export type MathstyleName = 'displaystyle' | 'textstyle' | 'scriptstyle' | 'scriptscriptstyle';
 /** @internal  */
 export type ArgumentType = ParseMode | ('bbox' | 'colspec' | 'delim' | 'value' | 'rest' | 'string' | 'balanced-string' | 'expression' | 'auto');
@@ -588,7 +588,7 @@ export type MatrixEnvironment = 'matrix' | 'matrix*' | 'pmatrix' | 'pmatrix*' | 
 /** @internal */
 export type CasesEnvironment = 'cases' | 'dcases' | 'rcases';
 /** @internal */
-export type TabularEnvironment = 'array' | 'equation' | 'equation*' | 'subequations' | 'multline' | 'align' | 'align*' | 'aligned' | 'eqnarray' | 'split' | 'gather' | 'gather*' | 'gathered' | 'lines' | 'multline' | 'multline*' | 'cases' | 'dcases' | 'rcases' | 'smallmatrix' | 'smallmatrix*' | CasesEnvironment | MatrixEnvironment;
+export type TabularEnvironment = 'array' | 'equation' | 'equation*' | 'subequations' | 'multline' | 'align' | 'align*' | 'aligned' | 'eqnarray' | 'split' | 'gather' | 'gather*' | 'gathered' | 'lines' | 'multline' | 'multline*' | 'cases' | 'dcases' | 'rcases' | 'smallmatrix' | 'smallmatrix*' | 'subarray' | 'substack' | CasesEnvironment | MatrixEnvironment;
 /** @internal */
 export type AlignEnvironment = 'align' | 'align*' | 'aligned' | 'gather' | 'gather*' | 'gathered' | 'split' | 'multline';
 /** @internal */
@@ -745,7 +745,7 @@ export type Selection = {
     ranges: Range[];
     direction?: 'forward' | 'backward' | 'none';
 };
-/* 0.111.4 */import type { KeyboardLayoutName } from './options';
+/* 0.112.1 */import type { KeyboardLayoutName } from './options';
 /**
  * Change the current physical keyboard layout.
  *
@@ -758,7 +758,7 @@ export declare function setKeyboardLayout(name: KeyboardLayoutName | 'auto'): vo
  * @category Localization
  */
 export declare function setKeyboardLayoutLocale(locale: string): void;
-/* 0.111.4 *//**
+/* 0.112.1 *//**
  * Raised when LaTeX input exceeds a parser resource budget: the length of
  * the input, the number of tokens, or the nesting depth of the parse.
  *
@@ -770,7 +770,7 @@ export declare function setKeyboardLayoutLocale(locale: string): void;
 export declare class LatexResourceLimitError extends Error {
     constructor(message: string);
 }
-/* 0.111.4 *//**
+/* 0.112.1 *//**
  * Static rendering web components for MathLive.
  *
  * These components provide lightweight rendering of mathematical expressions
@@ -793,6 +793,9 @@ declare abstract class MathStaticElement extends HTMLElement {
     private _mathMLContainer?;
     private _observer?;
     private _hasRendered;
+    private _autoLabel;
+    private _writingLabel;
+    private _contentObserver;
     constructor();
     /**
      * Get the default mathstyle for this element type
@@ -855,6 +858,8 @@ declare abstract class MathStaticElement extends HTMLElement {
      * Add hidden MathML for screen readers (accessibility enhancement)
      */
     private _addMathML;
+    private _removeAutoLabel;
+    private _setAutoLabel;
     /**
      * Remove MathML container
      */
@@ -905,7 +910,7 @@ declare global {
     }
 }
 export {};
-/* 0.111.4 */import type { Selector } from './commands';
+/* 0.112.1 */import type { Selector } from './commands';
 import type { LatexSyntaxError, MacroDictionary, Offset, ParseMode, Registers, Style, Selection, Range, OutputFormat, ElementInfo, InsertOptions } from './core-types';
 import type { InsertStyleHook, Mathfield } from './mathfield';
 import type { InlineShortcutDefinitions, Keybinding, MathfieldOptions } from './options';
@@ -1558,7 +1563,8 @@ export declare class MathfieldElement extends HTMLElement implements Mathfield {
     set strings(_val: unknown);
     /**
      * When switching from a tab to one that contains a mathfield that was
-     * previously focused, restore the focus to the mathfield.
+     * previously focused, restore the focus to the mathfield. Calling
+     * `blur()` explicitly prevents it from regaining focus on return.
      *
      * This is behavior consistent with `<textarea>`, however it can be
      * disabled if it is not desired.
@@ -2338,7 +2344,7 @@ declare global {
         MathfieldElement: typeof MathfieldElement;
     }
 }
-/* 0.111.4 */import type { Selector } from './commands';
+/* 0.112.1 */import type { Selector } from './commands';
 import type { ApplyStyleOptions, InsertOptions, Offset, OutputFormat, Style, Range, Selection } from './core-types';
 /** @category Styles */
 export type InsertStyleHook = (sender: Mathfield, at: Offset, info: {
@@ -2373,117 +2379,7 @@ export interface Mathfield {
 export interface Model {
     readonly mathfield: Mathfield;
 }
-/* 0.111.4 *//**
- * Server-side rendering exports.
- *
- * These functions do not require a DOM environment and can
- * be used from a server-side environment.
- *
- */
-export { LatexResourceLimitError } from './latex-errors';
-import type { LatexSyntaxError, ParseMode } from './core-types';
-import { LayoutOptions } from './options';
-/**
- * Convert a LaTeX string to a string of HTML markup.
- *
- * :::info[Note]
- *
- * This function does not interact with the DOM. It does not load fonts or
- * inject stylesheets in the document. It can safely be used on the server side.
- * :::
- *
- * To get the output of this function to correctly display
- * in a document, use the mathlive static style sheet by adding the following
- * to the `<head>` of the document:
- *
- * ```html
- * <link
- *  rel="stylesheet"
- *  href="https://cdn.jsdelivr.net/npm/mathlive/mathlive-static.css"
- * />
- * ```
- *
- * or
- *
- * ```html
- * <link
- *  rel="stylesheet"
- *  href="https://unpkg.com/mathlive/mathlive-static.css"
- * />
- * ```
- *
- *
- *
- * @param text A string of valid LaTeX. It does not have to start
- * with a mode token such as `$$` or `\(`.
- *
- * @param options.defaultMode If `"displaystyle"` the "display" mode of TeX
- * is used to typeset the formula, which is most appropriate for formulas that are
- * displayed in a standalone block.
- *
- * If `"textstyle"` is used, the "text" mode of TeX is used, which is most
- * appropriate when displaying math "inline" with other text (on the same line).
- *
- * @category Conversion
- * @keywords convert, latex, markup
- */
-export declare function convertLatexToMarkup(text: string, options?: Partial<LayoutOptions>): string;
-/**
- * Check if a string of LaTeX is valid and return an array of syntax errors.
- *
- * @param options.macros Custom macro definitions to recognize during validation.
- * @category Conversion
- */
-export declare function validateLatex(s: string, options?: Pick<LayoutOptions, 'macros'>): LatexSyntaxError[];
-/**
- * Convert a LaTeX string to a string of MathML markup.
- *
- * @param latex A string of valid LaTeX. It does not have to start
- * with a mode token such as a `$$` or `\(`.
- *
- * @param options.generateID If true, add an `"extid"` attribute
- * to the MathML nodes with a value matching the `atomID`. This can be used
- * to map items on the screen with their MathML representation or vice-versa.
- *
- * @category Conversion
- */
-export declare function convertLatexToMathMl(latex: string, options?: {
-    generateID?: boolean;
-}): string;
-/**
- * Convert a LaTeX string to a textual representation ready to be spoken
- *
- * @param latex A string of valid LaTeX. It does not have to start
- * with a mode token such as a `$$` or `\(`.
- *
- * @return The spoken representation of the input LaTeX.
- * @example
- * console.log(convertLatexToSpeakableText('\\frac{1}{2}'));
- * // 'half'
- * @category Conversion
- * @keywords convert, latex, speech, speakable, text, speakable text
- */
-export declare function convertLatexToSpeakableText(latex: string): string;
-/** Convert a LaTeX string to a string of AsciiMath.
- *
- * ```js
- * convertLatexToAsciiMath("\\frac{1}{2}");
- * // -> "1/2"
- * ```
- * @category Conversion
- */
-export declare function convertLatexToAsciiMath(latex: string, parseMode?: ParseMode): string;
-/**
- * Convert an AsciiMath string to a LaTeX string.
- *
- * ```js
- * convertAsciiMathToLatex("1/2");
- * // -> "\\frac{1}{2}"
- * ```
- * @category Conversion
- */
-export declare function convertAsciiMathToLatex(ascii: string): string;
-/* 0.111.4 *//**
+/* 0.112.1 *//**
  *
  * Importing this package in a web page will make the `<math-field>` custom
  * element available. Use it as a drop-in replacement for `<textarea>` or
@@ -2512,7 +2408,7 @@ export declare function convertAsciiMathToLatex(ascii: string): string;
  *
  *
  * @packageDocumentation Mathfield API Reference
- * @version 0.111.4
+ * @version 0.112.1
  *
  */
 import type { VirtualKeyboardInterface } from './virtual-keyboard';
@@ -2523,7 +2419,7 @@ export * from './core-types';
 export * from './options';
 export * from './mathfield';
 export * from './mathfield-element';
-export * from './mathlive-ssr';
+export { LatexResourceLimitError } from './latex-errors';
 export * from './virtual-keyboard';
 export * from './math-static-elements';
 export declare function renderMathInDocument(options?: StaticRenderOptions): void;
@@ -2537,7 +2433,7 @@ declare global {
         mathVirtualKeyboard: VirtualKeyboardInterface & EventTarget;
     }
 }
-/* 0.111.4 */import type { Mathfield, InsertStyleHook } from './mathfield';
+/* 0.112.1 */import type { Mathfield, InsertStyleHook } from './mathfield';
 import type { Selector } from './commands';
 import type { ParseMode, MacroDictionary, Registers, Range } from './core-types';
 /**
@@ -2922,7 +2818,7 @@ export type StaticRenderOptions = Partial<LayoutOptions> & {
         };
     };
 };
-/* 0.111.4 *//**
+/* 0.112.1 *//**
  * @internal
  */
 type Filter<T, Cond, U extends keyof T = keyof T> = {
@@ -2933,13 +2829,13 @@ type Filter<T, Cond, U extends keyof T = keyof T> = {
  */
 export type Keys<T> = Filter<T, (...args: any[]) => any> & string;
 export {};
-/* 0.111.4 */export type KeyboardModifiers = {
+/* 0.112.1 */export type KeyboardModifiers = {
     alt: boolean;
     control: boolean;
     shift: boolean;
     meta: boolean;
 };
-/* 0.111.4 */import type { KeyboardModifiers } from './ui-events-types';
+/* 0.112.1 */import type { KeyboardModifiers } from './ui-events-types';
 /**
  * The type of a menu item:
  * - `command`: a command that can be selected and executed
@@ -3063,7 +2959,7 @@ export declare function isHeading(item: MenuItem): item is MenuItemHeading;
  * @category Menu
  */
 export type MenuItem<T = unknown> = MenuItemDivider | MenuItemHeading | MenuItemSubmenu | MenuItemCommand<T>;
-/* 0.111.4 */import type { Selector } from './commands';
+/* 0.112.1 */import type { Selector } from './commands';
 import type { ParseMode, Style } from './core-types';
 import type { OriginValidator } from './options';
 /**

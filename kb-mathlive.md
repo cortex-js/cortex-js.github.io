@@ -550,9 +550,13 @@ div.figure {
 
 </div>
 
+<ReadMore path="/mathfield/guides/getting-started/">
+**Add a mathfield to your page** and read the LaTeX as you type <Icon name="chevron-right-bold" />
+</ReadMore>
+
 <GraphPaperBanner />
 
-<h2>Why MathField?</h2>
+<h2>Why MathLive?</h2>
 
 <div id="features-section">
 
@@ -561,7 +565,7 @@ div.figure {
     <div className="figure" style={{marginBottom: "2em"}}>
       <img src="/img/mathfield/loop-eqn.png"/>
     </div>
-    <p>The gold standard, for beautiful math typesetting.</p>
+    <p>Enter formulas with familiar LaTeX commands.</p>
     <p>Mathfields support <strong>800 LaTeX commands</strong>.</p>
     <div><a href="/mathfield/reference/commands/"><button>Learn More</button></a></div>
   </div>
@@ -572,7 +576,7 @@ div.figure {
     <div className="figure" style={{marginBottom: "2em"}}>
       <img src="/img/mathfield/virtualKeyboard.png"/>
     </div>
-    <p>Fully <strong>customizable</strong> and makes math input easy on <strong>desktop and mobile</strong>.</p>
+    <p><strong>Customize</strong> the keys for your students on <strong>desktop and mobile</strong>.</p>
     <div><a href="/mathfield/virtual-keyboard/"><button>Learn More</button></a></div>
   </div>
 
@@ -582,7 +586,7 @@ div.figure {
     <div>
       <svg style={{width:"8rem", height: "8rem", marginBottom: "2rem"}} ><use role="none" xlinkHref="/icons.svg#github"></use></svg>
     </div>
-    <p>MathField is an <strong>open source</strong> project available on GitHub. Contributions are welcome.</p>
+    <p>MathLive is an <strong>open source</strong> project available on GitHub. Contributions are welcome.</p>
     <div><a href="https://github.com/arnog/mathlive"><button>View on GitHub</button></a></div>
     <p>Individuals and commercial partners are encouraged to <a href="https://paypal.me/arnogourdol">support financially</a> the project.</p>
     <div><a href="https://paypal.me/arnogourdol"><button>Donate with PayPal</button></a></div>
@@ -592,7 +596,7 @@ div.figure {
 
 </div>
 
-<h2>What Can You Do with MathField?</h2>
+<h2>What Can You Do with MathLive?</h2>
 
 <div id="use-cases-section">
   <div className="use-case">
@@ -602,7 +606,7 @@ div.figure {
 
       ### E-Learning Made Engaging
 
-      Enable interactive math quizzes, exercises, and problem-solving tools that check answers in real-time
+      Build math quizzes and exercises that check answers as students type.
       
       <ReadMore path="/tutorials/simple-quiz/">
       Read this step-by-step tutorial to build a **simple quiz** <Icon name="chevron-right-bold" />
@@ -637,7 +641,7 @@ div.figure {
 
     ### Interactive Online Calculators
 
-    <p>Build real-time calculators that evaluate math expressions dynamically</p>
+    <p>Build calculators that evaluate expressions as you type.</p>
     
     <ReadMore path="https://epsil.dev/compute-engine/guides/numeric-evaluation/" >
     Use the <strong>Compute Engine</strong> to evaluate the user's input<Icon name="chevron-right-bold" />
@@ -652,7 +656,11 @@ div.figure {
 
     ### Beautiful Math Documentation
 
-    Embed math seamlessly in **blogs**, **wikis**, and **papers**, ensuring clarity and readability
+    Display formulas in **blogs**, **wikis**, and **papers**.
+
+    <ReadMore path="/mathfield/guides/static/">
+    Render **static formulas** <Icon name="chevron-right-bold" />
+    </ReadMore>
   </div>
 </div>
 
@@ -852,6 +860,7 @@ body.glyphs .if-glyphs, body:not(.glyphs) .if-not-glyphs {
   }
 
   #result {
+    display: block;
     margin-left: 8px;
     font-size: 24px;
     overflow-x: auto;
@@ -860,7 +869,7 @@ body.glyphs .if-glyphs, body:not(.glyphs) .if-not-glyphs {
 `}</style>
 
 
-import { useEffect } from 'react';
+import { createElement, useEffect, useRef } from 'react';
 import ErrorBoundary from '@site/src/components/ErrorBoundary';
 
 export function MathfieldDemo({children}) {
@@ -1118,14 +1127,14 @@ export function MathfieldDemo({children}) {
             };
           }
           return {
-            text: `<span class="property">${key}</span><span class='sep'>: </span>${result.text}`,
+            text: `<span class="property">${escapeHTML(key)}</span><span class='sep'>: </span>${result.text}`,
             itemCount: result.itemCount,
             lineCount: result.lineCount,
           };
         }
         if (typeof value[key] === 'function') {
           return {
-            text: `<span class="property">${key}</span><span class='sep'>: </span><span class='function'>ƒ (...)</span>`,
+            text: `<span class="property">${escapeHTML(key)}</span><span class='sep'>: </span><span class='function'>ƒ (...)</span>`,
             itemCount: 1,
             lineCount: 1,
           };
@@ -1134,7 +1143,7 @@ export function MathfieldDemo({children}) {
           ancestors: [...options.ancestors, value],
         });
         return {
-          text: `<span class="property">${key}</span><span class='sep'>: </span>${result.text}`,
+          text: `<span class="property">${escapeHTML(key)}</span><span class='sep'>: </span>${result.text}`,
           itemCount: result.itemCount,
           lineCount: result.lineCount,
         };
@@ -1181,67 +1190,64 @@ export function MathfieldDemo({children}) {
       .replace(/'/g, '&#039;');
   }
 
-  const onMathfieldUpdate = (mf) => {
-    // The ref callback is called with null when the element unmounts
-    if (mf === null) return;
-    const latexField = document.getElementById('latex');
-    if (!latexField) return;
-    latexField.value = mf.value;
-    const expr = mf?.expression;
-    // Output MathJSON representation of the expression
-    document.getElementById('math-json').innerHTML = expr ? asString(0, expr.json).text : '😕 The Compute Engine is not available';
-    if (!expr) return;
-
-    let result = '';
-
-    if (typeof MathfieldElement !== 'undefined' && MathfieldElement.computeEngine) {
-      MathfieldElement.computeEngine.precision = 7;
-    }
-
-    if (expr.head !== 'Equal') {
-      const exprN = expr.N();
-
-      if (!exprN.isSame(expr)) result = exprN.latex;
-    }
-
-    if (!result) {
-      const exprSimplify = expr.simplify();
-      if (!exprSimplify.isSame(expr)) result = exprSimplify.latex;
-    }
-
-    if (expr.head !== 'Equal') {
-      if (!result) {
-        const exprEval = expr.evaluate();
-        if (!exprEval.isSame(expr)) result = exprEval.latex;
-      }
-    }
-
-    if (result) {
-      const markup = window.MathLive?.convertLatexToMarkup?.('= ' + result);
-      if (markup) {
-        document.getElementById('result').innerHTML = markup;
-        document.getElementById('result-section').classList.add('is-visible');
-      } else {
-        document.getElementById('result-section').classList.remove('is-visible');
-      }
-    } else {
-      document.getElementById('result-section').classList.remove('is-visible');
-    }
-  };
-
-  const onInput = (evt) => onMathfieldUpdate(evt.target);
-
+  const field = useRef(null);
   useEffect(() => {
-    const latexField = document.getElementById('latex');
-    latexField.value = children;
-  }, [])
+    const mf = field.current;
+    const latex = document.getElementById('latex');
+    const json = document.getElementById('math-json');
+    const section = document.getElementById('result-section');
+    const output = document.getElementById('result');
+    let ce;
+    function update() {
+      section.classList.remove('is-visible');
+      if (!window.ComputeEngine?.ComputeEngine) {
+        json.textContent = 'The Compute Engine is not available.';
+        return;
+      }
+      // Keep the demo's display precision local to this page.
+      ce ??= new window.ComputeEngine.ComputeEngine({ precision: 7 });
+      const expr = ce.parse(mf.value);
+      json.innerHTML = asString(0, expr.json).text;
+      if (!mf.value || !expr.isValid) return;
 
-  // There's a bug somewhere (React?) where `return <math-field/>` doesn't work
-  // (the JSX code produced is invalid). Calling the _jsx function directly
-  // works around the issue.
-  return _jsx('math-field', {
-    onInput,
-    ref: (node) => onMathfieldUpdate(node),
+      // Compare what the reader would see. Two expressions can be the
+      // same value but have different exact and decimal representations.
+      const original = expr.latex;
+      let result = expr.operator === 'Equal' ? original : expr.N().latex;
+      if (result === original) result = expr.simplify().latex;
+      if (result === original && expr.operator !== 'Equal') result = expr.evaluate().latex;
+      // Canonicalization alone can calculate a sum such as 1+2.
+      if (result === original && ce.parse(mf.value, { form: 'raw' }).latex === original) return;
+      output.textContent = '= ' + result;
+      section.classList.add('is-visible');
+    }
+    function fromMathfield() {
+      latex.value = mf.value;
+      update();
+    }
+    function fromLatex() {
+      mf.setValue(latex.value, { silenceNotifications: true });
+      update();
+    }
+    // The scripts may still be loading when React mounts the demo.
+    function initialize() {
+      if (!customElements.get('math-field')) return;
+      fromMathfield();
+      mf.addEventListener('input', fromMathfield);
+      latex.addEventListener('input', fromLatex);
+    }
+    if (document.readyState === 'complete') initialize();
+    else window.addEventListener('load', initialize, { once: true });
+    return () => {
+      window.removeEventListener('load', initialize);
+      mf.removeEventListener('input', fromMathfield);
+      latex.removeEventListener('input', fromLatex);
+    };
+  }, []);
+
+  return createElement('math-field', {
+    ref: field,
+    'aria-label': 'Formula',
     value: children
   });
 }
@@ -1252,25 +1258,22 @@ export function MathfieldDemo({children}) {
 </ErrorBoundary>
 
 <div style={{marginLeft: "auto", paddingTop: ".5em", textAlign: "right"}}>
-  <a href="#shortcuts">Keyboard Shortcuts</a>
+  <a href="#keyboard-shortcuts">Keyboard Shortcuts</a>
 </div>
 
 <section id='result-section'>
-<div id='result'></div>
+<math-div id='result'></math-div>
 
 
 <ReadMore path="https://epsil.dev/compute-engine/" >
-Read more about using the **Compute Engine** to evaluate and simplify expression.<Icon name="chevron-right-bold" />
+Read more about using the **Compute Engine** to evaluate and simplify expressions.<Icon name="chevron-right-bold" />
 </ReadMore>
 
 
 </section>
 
 <h4>LaTeX</h4>
-<textarea id="latex" onInput={() => {
-  const mf = document.querySelector('math-field');
-  mf.value = document.getElementById('latex').value;
-}}></textarea>
+<textarea id="latex" aria-label="LaTeX" spellCheck={false}></textarea>
 
 
 <ReadMore path="/mathfield/reference/commands/" >
@@ -1358,7 +1361,7 @@ Learn more about MathJSON and try a demo of the **Compute Engine**.<Icon name="c
 
   <div className="cell">
   <div className="result">{`$$ \\mathbb{R}$$`}</div>
-  <div className="label">Blakckboard R</div>
+  <div className="label">Blackboard bold R</div>
   <div className="shortcut if-glyphs"><kbd>⇧</kbd>+<kbd>R</kbd><kbd>⇧</kbd>+<kbd>R</kbd></div>
   <div className="shortcut if-not-glyphs"><kbd>SHIFT</kbd>+<kbd>R</kbd><kbd>SHIFT</kbd>+<kbd>R</kbd></div>
   </div>
@@ -4786,785 +4789,476 @@ If the conversion was not desired, for example you actually meant "pi", type <kb
 
 Source: https://mathlive.io/mathfield/guides/getting-started/
 
-# Getting Started
+<Intro>
+Add a `<math-field>` element to your page, give it a formula, and read the
+edited formula as a LaTeX string. You only need MathLive for this example.
+</Intro>
 
-Let's add an editable mathfield to a web page.
+## Try it Out
 
-**1. Load the Mathfield library from a CDN with a `<script>` tag.**
+Change the denominator in the mathfield below. The line underneath shows
+the LaTeX you can save or send to your application.
+
+```live show-line-numbers
+:::html
+<math-field id="formula" aria-label="Formula">f(x)=\frac{x}{2}</math-field>
+<p>LaTeX: <code id="latex"></code></p>
+:::js
+const mf = document.getElementById("formula");
+const latex = document.getElementById("latex");
+
+function showLatex() {
+  latex.textContent = mf.value;
+}
+
+mf.addEventListener("input", showLatex);
+showLatex();
+```
+
+You can also edit the playground code. Replace `\frac{x}{2}` in the HTML
+with `\sqrt{x}` to start with a square root. Choose **Reset** to restore
+the original example.
+
+## Vanilla HTML Example
+
+Save this page as `index.html`. The script loads MathLive from a CDN and
+registers the `<math-field>` element. Its content sets the initial formula.
+
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>My first mathfield</title>
+    <script defer src="https://cdn.jsdelivr.net/npm/mathlive"></script>
+  </head>
+  <body>
+    <math-field id="formula" aria-label="Formula">f(x)=\frac{x}{2}</math-field>
+    <p>LaTeX: <code id="latex"></code></p>
+    <script>
+      const mf = document.getElementById("formula");
+      const latex = document.getElementById("latex");
+
+      function showLatex() {
+        latex.textContent = mf.value;
+      }
+
+      mf.addEventListener("input", showLatex);
+      customElements.whenDefined("math-field").then(showLatex);
+    </script>
+  </body>
+</html>
+```
+
+Open the page through a local web server. For example, if you have Python 3,
+run this command in the directory containing `index.html` and visit
+[localhost on port 8000](http://localhost:8000/).
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1
+```
+
+The deferred script can finish loading after the inline script runs.
+`whenDefined()` waits for MathLive to register the element before the first
+read. After that, `input` fires as you edit. To wait until the user commits
+an edit, listen for `change`.
+
+**To replace the formula from JavaScript**, set `mf.value` and refresh the
+preview. Write one backslash in HTML and two in an ordinary JavaScript
+string. A raw template string preserves the backslashes.
+
+```js
+mf.value = "\\frac{1}{2}";
+showLatex();
+
+mf.value = String.raw`\sqrt{x}`;
+showLatex();
+```
+
+<ReadMore path="/mathfield/guides/interacting/">
+Read and write formulas, handle events, and **evaluate input** with the Compute Engine <Icon name="chevron-right-bold" />
+</ReadMore>
+
+## React Example
+
+In a React app, install `mathlive` with npm and import it in your client code.
+
+```jsx
+import "mathlive";
+import "mathlive/fonts.css";
+import { useState } from "react";
+
+const initial = String.raw`f(x)=\frac{x}{2}`;
+
+export default function App() {
+  const [latex, setLatex] = useState(initial);
+  return (
+    <>
+      <math-field onInput={event => setLatex(event.currentTarget.value)}>
+        {initial}
+      </math-field>
+      <p>LaTeX: <code>{latex}</code></p>
+    </>
+  );
+}
+```
+
+For TypeScript and customization, see [Using React](/mathfield/guides/react/).
+For two-way binding, see [Using Svelte](/mathfield/guides/svelte/).
+
+## Troubleshooting {#caution}
+
+| Symptom | What to check |
+| :--- | :--- |
+| The page shows the raw LaTeX. | Check that the MathLive script loaded. After registration, `customElements.get("math-field")` returns the constructor. |
+| A command like `\frac` disappears or looks wrong. | Check the backslashes in your JavaScript string and the [supported LaTeX commands](/mathfield/reference/commands/). |
+| The formula is misaligned or missing symbols. | Include `<!doctype html>` for standards mode. Check the [font paths](/mathfield/guides/integration/#integrating-with-a-bundler-or-an-asset-pipeline) in your build. |
+| The console reports blocked resources. | Serve the page over HTTP instead of opening a `file://` URL. For policy errors, see [Content Security Policy](/mathfield/guides/security/#content-security-policy). |
+
+<ReadMore path="/mathfield/guides/integration/">
+Load MathLive with **npm, modules, or a script tag** <Icon name="chevron-right-bold" />
+</ReadMore>
+
+---
+
+# Add a Mathfield to Your Project
+
+Source: https://mathlive.io/mathfield/guides/integration/
+
+<Intro>
+Choose one way to load MathLive. Each browser build registers the
+`<math-field>` element, so the same markup works with all three options.
+</Intro>
+
+| If you want to… | Start with |
+| :--- | :--- |
+| Add an editor to a plain HTML page | [A script tag](#using-a-script-tag) |
+| Import individual functions directly in the browser | [JavaScript modules](#using-javascript-modules) |
+| Build an app with a bundler or TypeScript | [npm](#using-npm) |
+| Display a formula without an editor | [Static math](#displaying-non-editable-formulas) |
+
+## Using JavaScript Modules
+
+A module script runs after the browser parses the page. Import the functions
+you need from the same URL as the library. This example includes an editable
+formula and renders a separate line of static math.
+
+```html
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>MathLive modules</title>
+  </head>
+  <body>
+    <p>Enter an angle in radians. A right angle is \(\frac{\pi}{2}\).</p>
+    <math-field aria-label="Angle">\frac{\pi}{4}</math-field>
+    <script type="module">
+      import { renderMathInDocument } from "https://esm.run/mathlive";
+      renderMathInDocument();
+    </script>
+  </body>
+</html>
+```
+
+## Using npm
+
+Install MathLive in your application directory.
+
+```bash
+npm install mathlive
+```
+
+For a bundler that handles CSS and font imports, add these lines to your
+browser entry point.
+
+```js
+import "mathlive/fonts.css";
+import "mathlive";
+```
+
+You can now use `<math-field>` in your markup. If you also need the
+constructor, replace `import "mathlive"` with
+`import { MathfieldElement } from "mathlive"`.
+
+See [React](/mathfield/guides/react/) and [Svelte](/mathfield/guides/svelte/)
+for framework examples.
+
+## Using a `<script>` Tag
+
+Add this script to the `<head>` of your page and put the mathfield in the
+`<body>`. The classic script exposes the global `MathLive` object and
+`MathfieldElement` constructor.
 
 ```html
 <script defer src="https://cdn.jsdelivr.net/npm/mathlive"></script>
 ```
 
-
-Alternatively, you can use the **unpkg** CDN to load the module:
-
 ```html
-<script defer src="https://unpkg.com/mathlive"></script>
+<math-field aria-label="Angle">\frac{\pi}{4}</math-field>
 ```
 
-
-
-**2. Add a `<math-field>` tag.** The content of this tag is the initial value 
-of the mathfield, as a LaTeX expression.
-
-```html
-<math-field>f(x) = \sin(x+\pi)</math-field>
-```
-
-:::info[Note]
-<a href="https://en.wikipedia.org/wiki/LaTeX">LaTeX</a> is a plain text markup 
-language for structured documents. Most LaTeX commands start with a `\`, for 
-example `\sqrt`, `\frac` and `\sin`. 
-
-Read more about the 
-<a href="/mathfield/reference/commands/">LaTeX commands available in a mathfield</a>
-:::
-
-
-## Try it Out
-
-**In the code playground below, change the content inside the `<math-field>` tag.**
-
-For example change it to `f(x) = \frac{x}{2}`.
-
-:::info[Note]
-
-The code playground here and in the rest of the documentation are live: when you modify the HTML or JavaScript code the output will update to reflect your changes.
-
-Press **Reset** to bring back the playground to its original state.
-
-:::
-
-
-```live show-line-numbers mark-html-line=2
-:::html
-<math-field>
-    x=\frac{-b\pm \sqrt{b^2-4ac}}{2a}
-</math-field>
-```
-
-## Vanilla HTML Example
-
-Here's a complete web page using a `<math-field>` in vanilla HTML:
-
-```html
-<!doctype html>
-<html>
-
-<head>
-  <meta charset="utf-8" />
-  <title>untitled</title>
-  <script defer src="https://cdn.jsdelivr.net/npm/mathlive"></script>
-</head>
-
-<body>
-  <math-field id="mf">x=\frac{-b\pm \sqrt{b^2-4ac}}{2a}</math-field>
-  <script>
-    mf.addEventListener('input', evt =>
-      console.log('Value:', evt.target.value)
-    );
-  </script>
-</body>
-
-</html>
-```
-
-
-
-## React Example
-
-**To use mathfields in a React project**, use a `<math-field>` tag with JSX:
-
-```js
-import "https://esm.run/mathlive";
-import { useState } from "react";
-
-export View = () => {
-  const [value, setValue] = useState("f(x) = \\frac{x}{2}");
-
-  return (
-    <math-field 
-      onInput={evt => setValue(evt.target.value)}
-    > {value} </math-field>
-    <p>Value: {value}</p>
-  );
-}
-```
-
-<ReadMore path="/mathfield/guides/react/" >
-Read more about using mathfields with **React**<Icon name="chevron-right-bold" />
-</ReadMore>
-
-<ReadMore path="/mathfield/guides/svelte/" >
-Read more about using mathfields with **Svelte**<Icon name="chevron-right-bold" />
-</ReadMore>
-
-
-## Caution
-
-
-:::warning[Caution: HTML quirks mode]
-
-The **HTML quirks mode** is not supported. 
-
-The host page must use the **strict mode** by including a `<!DOCTYPE html>` 
-directive at the top of the page. 
-
-Without it, the layout of the expression inside the mathfield may be incorrect.
-
-:::
-
-:::warning[Caution: `file://` protocol]
-For security reasons there are some restrictions when using the `file://` 
-protocol. This happens if you open a file in the browser from your local file
-storage. You will notice the adress in the browser address bar starts with `file://`.
-
-In this situation, some functionality may not be available and some errors may 
-be displayed in the console.
-
-To prevent this, use a **local file server**. 
-
-With VSCode, the **Live Server** extension can be used to launch a local 
-development server with one click.
-
-:::
-
-
-:::warning[Caution: CSP (Content Security Policy)]
-
-In order to interactively display mathfields, some CSS styles are generated dynamically. If you are using a **Content Security Policy (CSP)**, you may need to adjust it to allow the use of inline styles.
-
-Specifically, you may need to add `'unsafe-inline'` to the `style-src` directive in your CSP.
-
-```html
-<meta http-equiv="Content-Security-Policy" content="style-src 'self' 'unsafe-inline';">
-```
-
-:::
-
-<ReadMore path="/mathfield/guides/integration/" >
-Learn more about other options to <strong>add mathfields to your project</strong><Icon name="chevron-right-bold" />
-</ReadMore>
-
----
-
-# Add A Mathfield to Your Project
-
-Source: https://mathlive.io/mathfield/guides/integration/
-
-As discussed in [Getting Started](/mathfield/guides/getting-started/) the
-simplest way to use mathfields is by loading the library from a CDN.
-
-In this section we'll discuss other options for adding a mathfield to a web page.
-
-## Using JavaScript Modules
-
-In addition to `MathfieldElement`, the Mathfield library provide some functions
-such as [`renderMathInDocument()`](/mathfield/api/#rendermathindocument).
-
-**To access those functions**, import them from the MathLive module.
-
-JavaScript modules offer several benefits (asynchronous, deterministics loading,
-no pollution of the global namespace, etc...). They are the recommended approach
-to use mathfield APIs in your project.
-
-**To use MathLive as a JavaScript module**:
-
-1. Include a `<script>` tag, with a `type="module"` attribute
-2. In the body of this `<script>` tag, use an `import` directive pointing to a
-   CDN URL for MathLive, such as `https://esm.run/mathlive`. If your
-   target browser supports it, you can also use the `import()` function for a
-   dynamic import.
-
-
-3. Invoke a mathfield API, such as `renderMathInDocument()`.
-
-With this setup one or more stylesheets will be dynamically inserted in
-the page, as needed, for example when a mathfield is created. The required 
-fonts will be automatically downloaded from the CDN as well.
-
-```html
-<!DOCTYPE html>
-<html>
-  <body>
-    <p>$$\frac{\pi}{2}$$</p>
-    <script type="module">
-      window.addEventListener("DOMContentLoaded", () =>
-        import("https://esm.run/mathlive").then((mathlive) =>
-          mathlive.renderMathInDocument(),
-        ),
-      );
-    </script>
-  </body>
-</html>
-```
-
-If this option works for you, you can move on to the Mathfield API reference
-to find out how to customize mathfields, receive change notifications, define
-keyboard shortcuts, use custom macros and more.
-
-The section below discuss additional options to load the library for more
-complex configurations.
-
-## Using NPM
-
-If you need...
-
-- to use mathfields with TypeScript
-- to bundle the library with other code
-- to integrate the library with your asset pipeline
-- to support older browsers
-- more control over network caching of the library and its assets
-
-...then you should use a version of the library installed from NPM instead 
-of from a CDN.
-
-**To add a local version of MathLive to your project**, use the following command:
-
-```bash
-$ npm install --save mathlive
-```
-
-After you've completed this step, you can use the library as any other modules
-in your project:
-
-```javascript
-import { MathfieldElement } from "mathlive";
-const mfe = new MathfieldElement();
-```
-
-Your bundler/transpiler (for example `esbuild`, `Rollup`, `WebPack`, `Babel`,
-`TypeScript`) will locate the library in the `node_modules` directory
-and apply the necessary transformations to it, as per the settings in your project.
-
-:::info[Note]
-Make sure the contents of the `/fonts/` and `/sounds/` folder are copied to
-your build output directory.
-:::
-
-## Using a `<script>` Tag
-
-If you need to support browsers that don't support JavaScript modules, you
-can use a `<script>` tag to load a UMD version of the library.
-
-A few things to note:
-
-1. After loading the script, the global `MathLive` object will provide access
-   to the MathLive API. Unlike with modules, you may run into situations where the
-   scripts are loaded out of order therefore the `MathLive` global may be
-   `undefined` by the time your script is run.
-2. Just like with modules, the necessary stylesheets and fonts will be loaded
-   when required.
-
-```html
-<!DOCTYPE html>
-<html>
-  <body>
-    <p>$$\frac{\pi}{2}$$</p>
-    <script src="https://cdn.jsdelivr.net/npm/mathlive"></script>
-    <script>
-      window.addEventListener("DOMContentLoaded", () =>
-        MathLive.renderMathInDocument(),
-      );
-    </script>
-  </body>
-</html>
-```
+If your own script runs before the library loads, wait for
+`customElements.whenDefined("math-field")` before calling the element's
+methods. See the [complete HTML page](/mathfield/guides/getting-started/#vanilla-html-example).
 
 ## Checking the Version of the Library
 
-The version of the library currently loaded can be obtained with:
+When reporting an issue, include the version loaded by the page. Run this
+in the browser console after MathLive loads.
 
-```javascript
+```js
 console.log(MathfieldElement.version);
 ```
 
 ## Library Files
 
-If you need to incorporate the library files directly into your project
-(for example if you are building a standalone application), you can obtain
-those files directly from npm (see above).
+For a self-hosted app, look in `node_modules/mathlive/`. The `.min` builds
+are minified. The other browser builds are easier to debug.
 
-The `.mjs` suffix indicates ESM/module versions. The `.min` tag
-indicates a "minified" version. The ones without `.min` are more legible
-and may be useful for debugging.
+| Files | Purpose |
+| :--- | :--- |
+| `mathlive.min.mjs`, `mathlive.mjs` | Browser ES modules |
+| `mathlive.min.js`, `mathlive.js` | Classic scripts |
+| `fonts/`, `mathlive-fonts.css` | Math fonts and their CSS declarations |
+| `sounds/` | Optional keyboard sounds |
+| `mathlive-static.css` | Styles and font declarations for pre-rendered markup |
+| `types/` | TypeScript declarations |
 
-| File                        | Usage                                                                                                                                                                                                               |
-| :-------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `./fonts/`                | The fonts required to render MathLive content                                                                                                                                                                       |
-| `./sounds/`               | The optional sound files used when typing on the virtual keyboard                                                                                                                                                   |
-| `./mathlive.min.mjs`     | MathLive library, as a JavScript module, minified                                                                                                                                                                   |
-| `./mathlive.mjs`         | MathLive library, as a JavScript module, not minified, useful for debugging                                                                                                                                         |
-| `./mathlive.min.js`      | MathLive library, as a UMD package if your environment doesn't support modules, minified                                                                                                                            |
-| `./mathlive.js`          | MathLive library, as a UMD package if your environment doesn't support modules, not minified, useful for debugging                                                                                                  |
-| `./mathlive-ssr.min.mjs` | A subset of the MathLive library which can be used on the server side or in environments that do not have a DOM. Does not include the MathfieldElement, but does include functions such as `convertLatexToMarkup()` |
-| `./mathlive-static.css`  | A stylesheet which can be used when the MathLive library is not loaded to display markup that has been rendered by the MathLive library previously. Rarely needed.                                                  |
-| `./types/`                | The TypeScript declaration files. Not needed at runtime.                                                                                                                                                            |
+### Controlling the Location of the `fonts` Folder
 
-Controlling the Location of the `fonts` Folder
-
-In order to display mathfields correctly a set of specialized math fonts must
-be available. These fonts are provided as part of the library in a directory called `fonts`.
-
-If the global setup of your project requires a different organization,
-for example locating all the static assets in an `/assets/` directory and all the
-JavaScript code in a `/js/` directory, you can specify where those assets can
-be found using the `fontsDirectory` static property.
+By default, MathLive looks for `fonts/` and `sounds/` next to the library
+script. If you copy those folders there, keep the original filenames.
+If you serve them from another directory, set the paths before creating
+the first mathfield. Root-relative URLs are useful when your JavaScript
+bundle lives in a separate directory.
 
 ```js
-MathfieldElement.fontsDirectory = "../assets/mathlive-fonts";
+import { MathfieldElement } from "mathlive";
+
+MathfieldElement.fontsDirectory = "/assets/mathlive/fonts";
+MathfieldElement.soundsDirectory = "/assets/mathlive/sounds";
+document.body.append(new MathfieldElement());
 ```
-
-:::info[Note]
-The `MathfieldElement` variable is a global variable available after the
-library has been loaded. It is attached to `globalThis`, that is the
-`window` object, and does not need to be imported explicitly.
-:::
-
-The path used by `fontsDirectory` is a path relative to the bundled runtime
-location of the directory containting the MathLive library.
-
-In the example above, if the MathLive library is in a `/js/` directory and the
-MathLive fonts are in a `/assets/mathlive-fonts/` directory, then the relative
-path from the JavaScript directory to the fonts directory is `../assets/mathlive-fonts`.
-
-The [`MathfieldElement.soundsDirectory`](/mathfield/api/#soundsdirectory) property can similarly be set to point
-to the sound file assets.
 
 ## Integrating with a Bundler or an Asset Pipeline
 
-In some cases, simply pointing MathLive to the directory where the fonts can
-be located might not be enough. For example, some bundlers, such as WebPack,
-can modify the names of the files containting assets, including a hash string
-in order to provide more control of the caching of those assets.
+If your bundler adds hashes to asset filenames, use the `mathlive/fonts.css`
+import shown [above](#using-npm). The bundler can then rewrite the font URLs
+in the stylesheet. MathLive detects the stylesheet and skips its own font
+loader. If you use keyboard sounds, copy `sounds/` separately and set
+`MathfieldElement.soundsDirectory`.
 
-In this case, you should include the stylesheet `mathlive-fonts.css` to your
-project. You can find this stylesheet in the
-`mathlive` folder in your `node_modules` directory.
-
-If you import this stylesheet, use `import mathliveStyle from "mathlive/fonts.css"`
-
-This stylesheet will explicitly load the required font files. Because your
-bundler will be able to parse it, it will do the necessary changes to the font
-files such as renaming them with the appropriate hash string and adapting
-the path to reflect their actual location after processing by the asset
-pipeline.
-
-The MathLive library will detect if you include the `mathlive-fonts.css`
-stylesheet in your page and will not attempt to dynamically load the fonts,
-relying instead on the regular process to do so. This may result in some
-redrawing of formulas, or incorrect drawing while the browser completes the
-font loading.
-
-```html
-<!DOCTYPE html>
-<head>
-  <link rel="stylesheet" href="mathlive-fonts.css" />
-</head>
-<html>
-  <body>
-    <math-field>\tan(x) = \frac{\sin \theta}{\cos \theta}</math-field>
-    <script src="./vendor/mathlive.min.js"></script>
-  </body>
-</html>
-```
+**To diagnose missing symbols**, open the browser's Network panel, reload
+the page, and filter for `woff2`. Compare the requested URLs with the files
+in your build output. If a request returns HTML, your server may be sending
+the app's index page for a missing font.
 
 ## Creating Mathfield Elements Programmatically
 
-**To add an editable mathfield to a document** use a `<math-field>` tag:
+Create a `MathfieldElement`, set its initial LaTeX, and append it to a
+container. Use `String.raw` to preserve LaTeX backslashes.
 
-```html
-<math-field>e^{i\pi}</math-field>
+```js
+import { MathfieldElement } from "mathlive";
+
+const mf = new MathfieldElement();
+mf.value = String.raw`\frac{\pi}{2}`;
+mf.addEventListener("input", () => console.log(mf.value));
+document.body.append(mf);
 ```
-
-If you need to add a mathfield to your DOM dynamically, you can create
-new mathfield DOM elements and add them to the DOM.
-
-**To create a mathfield element programatically**, use `new MathfieldElement()`.
-
-```javascript
-const mfe = new MathfieldElement();
-mfe.value = "\\frac{\\pi}{2}";
-document.body.appendChild(mfe);
-```
-
-:::info[Note]
-In JavaScript, the `\` in a string must be escaped and the escape character
-is also `\`. So, in JavaScript strings LaTeX commands start with a `\\`.
-:::
 
 <ReadMore path="/mathfield/api/#mathfieldelement">
-Learn more about the attributes, properties, methods and events <kbd>ENTER</kbd> supported in the **`MathfieldElement`** documentation.
+Explore **MathfieldElement** properties, methods, and events <Icon name="chevron-right-bold" />
 </ReadMore>
 
-<ReadMore path="/mathfield/guides/lifecycle/" >
-Learn more about the <strong>Lifecycle</strong> of the mathfield web component.
+<ReadMore path="/mathfield/lifecycle/">
+Learn when a mathfield is ready in the **web component lifecycle** <Icon name="chevron-right-bold" />
 </ReadMore>
 
 ## Displaying Non-Editable Formulas
 
-While MathLive is primarily a math editor, the same engine that renders
-an interactive math formula can also render "static" formulas in a web page,
-along the lines of what the MathJax or KaTeX libraries provide.
+Use `<math-span>` for an inline formula or `<math-div>` for a block. For
+existing documents with LaTeX delimiters, use `renderMathInDocument()`.
 
-**To render a non-editable formula**, use `renderMathInDocument()`
+MathLive runs only in the browser. In an application with server-rendered
+pages, include these elements in the HTML and load MathLive in code that runs
+only on the client:
 
-The `renderMathInDocument()` will parse the DOM and converts LaTeX or MathASCII
-strings it finds into corresponding HTML markup. The options argument of
-`renderMathInDocument()` can control the delimiters it considers, as well
-as which DOM elements to consider or skip. The necessary stylesheet and
-fonts will be injected in the current page.
-
-**To generate markup for a formula**, use `convertLatexToMarkup()`. You may
-save the output or return it from a server-side process.
-
-To correctly display this markup, import the stylesheet with
-`import "mathlive/static.css"`.
-
-When using this method, the MathLive library is not necessary to render the
-formula once the markup has been generated.
-
-```html
-<!DOCTYPE html>
-<head>
-  <link
-    rel="stylesheet"
-    href="https://cdn.jsdelivr.net/npm/mathlive/mathlive-static.css"
-  />
-</head>
-<html>
-  <body>
-    <div id="formula"></div>
-    <script type="module">
-      window.addEventListener("DOMContentLoaded", () =>
-        import("https://esm.run/mathlive").then((mathlive) => {
-          document.getElementById("formula").innerHTML =
-            mathlive.convertLatexToMarkup(
-              `\\xrightarrow[\\Delta]{\\text{abcd}}`,
-            );
-        }),
-      );
-    </script>
-  </body>
-</html>
+```js
+await import("mathlive");
 ```
 
-<ReadMore path="/mathlive/guides/static/" >
-Learn more about rendering <strong>static</strong> math content.<Icon name="chevron-right-bold" />
+<ReadMore path="/mathfield/guides/static/">
+Learn more about **static math formulas** <Icon name="chevron-right-bold" />
 </ReadMore>
 
 ## Optimizing Load Performance
 
-Loading a page with web components involve a complex set of steps. If there
-are many mathfields in a page, this may result in visible layout shifts as
-the components and their dependencies, the fonts required in particular, get
-fully loaded.
+Reserve space for the editor while the library loads. This keeps the rest of
+the page visible and reduces movement when the mathfield appears. Choose a
+height that fits your initial formula.
 
-In most cases, the impact on loading performance is minimal and it is not
-worth taking steps to reduce it. However, follow the steps below for the
-smoothest loading experience.
-
-First, provide a hint to the browser that a set of fonts will be needed.
-This helps prioritize the order in which they are loaded so that they are ready
-and available by the time the mathfield component is rendered.
-
-**To preload the fonts**, include a series of `<link>` tags in the page
-`<header>` section. The `href` attributes should be modified to point to where
-the fonts are located. You can also use the fonts from a CDN.
-
-Second, include the `"mathlive-fonts.css"` stylesheet. This will instruct the
-browser to make the fonts available for use in the page. Use another `<link>`
-tag in the `<head>` section to do so.
-
-Finally, set the visibility of the `<body>` of the page to `"hidden"` until
-the mathfield custom elements have been connected to the page.
-
-The code snippets below demonstrate how to do this.
-
-```html
-<!-- Before </body> -->
-<script type="module">
-  customElements
-    .whenDefined("math-field")
-    .then(() => document.body.classList.add("ready"));
-</script>
+```css
+math-field {
+  display: block;
+  min-height: 3em;
+}
+math-field:not(:defined) {
+  visibility: hidden;
+}
 ```
 
+For self-hosted fonts, you can preload a frequently used font in the
+`<head>`. Use the same URL as the stylesheet so the browser can reuse
+the download. Preload only the fonts needed for the initial view.
+
 ```html
-<!-- In the <head> section -->
-<style>
-  body {
-    visibility: hidden;
-  }
-  body.ready {
-    visibility: visible;
-  }
-</style>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_AMS-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Caligraphic-Bold.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Caligraphic-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Fraktur-Bold.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Fraktur-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Main-BoldItalic.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Main-Bold.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Main-Italic.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Main-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Math-BoldItalic.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Math-Italic.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_SansSerif-Bold.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_SansSerif-Italic.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_SansSerif-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Script-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Size1-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Size2-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Size3-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Size4-Regular.woff2"
-/>
-<link
-  rel="preload"
-  as="font"
-  crossorigin
-  href="../fonts/KaTeX_Typewriter-Regular.woff2"
-/>
-<link rel="stylesheet" href="../mathlive-fonts.css" />
+<link rel="preload" as="font" type="font/woff2" crossorigin
+      href="/assets/mathlive/fonts/KaTeX_Main-Regular.woff2">
+<link rel="stylesheet" href="/assets/mathlive/mathlive-fonts.css">
 ```
 
 ---
 
-# Using A Mathfield with React
+# Using a Mathfield with React
 
 Source: https://mathlive.io/mathfield/guides/react/
 
-## Theory of Operations
+<Intro>
+Render a `<math-field>` in JSX and listen for `input` to display the edited
+LaTeX. A ref gives you access to the editor when you need to change the
+formula or move focus.
+</Intro>
 
-A mathfield behaves as a regular DOM element:
-- define mathfields using the `<math-field>` tag in JSX
-- get a reference to the corresponding DOM element with the `useRef()` hook
-- customize the mathfield on mount with `useEffect(..., [])` hook
+## Installation {#theory-of-operations}
 
-
-
-# Using A Mathfield with React
-
-**To use a mathfield with React**, import the MathLive library and use a `<math-field>` tag.
-
-```jsx
-import "https://esm.run/mathlive";
-import { useState } from "react";
-
-export default function App() {
-  const [value, setValue] = useState("");
-
-  return (
-    <div>
-      <math-field 
-        onInput={evt => setValue(evt.target.value)}
-      >
-        {value}
-      </math-field>
-      <p>Value: {value}</p>
-    </div>
-  );
-}
-
-export default App;
+```bash
+npm install mathlive
 ```
 
-## Using A Mathfield with React and TypeScript
+Import `mathlive` in a client component so the browser registers the custom
+element. If your bundler processes CSS imports, `mathlive/fonts.css` also
+brings the math fonts into the build.
 
-**To use a mathfield with React and TypeScript**, you need to add TypeScript 
-definitions for mathfield elements.
+## Using a Mathfield with React
 
-```jsx
-declare global {
+In this example the mathfield manages its own edits. React keeps a copy of the
+current LaTeX for the preview. Keeping the initial child constant avoids
+rewriting the editor's content on each keystroke.
+
+```jsx title="App.jsx"
+import "mathlive";
+import "mathlive/fonts.css";
+import { useRef, useState } from "react";
+
+const initial = String.raw`\frac{1}{2}`;
+
+export default function App() {
+  const field = useRef(null);
+  const [latex, setLatex] = useState(initial);
+
+  function reset() {
+    const mf = field.current;
+    if (!mf) return;
+    mf.value = initial;
+    setLatex(mf.value);
+    mf.focus();
+  }
+
+  return (
+    <>
+      <math-field
+        ref={field}
+        aria-label="Fraction"
+        onInput={event => setLatex(event.currentTarget.value)}
+      >
+        {initial}
+      </math-field>
+      <p>LaTeX: <code>{latex}</code></p>
+      <button type="button" onClick={reset}>Reset</button>
+    </>
+  );
+}
+```
+
+Edit the fraction, then choose **Reset**. Assigning `mf.value` is silent by
+default, so `reset()` updates the preview too.
+
+## Using a Mathfield with React and TypeScript
+
+With React 19 types, add the custom tag to React's `JSX.IntrinsicElements`.
+Save this declaration in a file included by your TypeScript project.
+
+```ts title="src/mathlive.d.ts"
+import type { DetailedHTMLProps, HTMLAttributes } from "react";
+import type { MathfieldElement, MathfieldElementAttributes } from "mathlive";
+
+declare module "react" {
   namespace JSX {
     interface IntrinsicElements {
-      'math-field': React.DetailedHTMLProps<React.HTMLAttributes<MathfieldElement>, MathfieldElement>;
+      "math-field": DetailedHTMLProps<
+        HTMLAttributes<MathfieldElement>,
+        MathfieldElement
+      > & Partial<MathfieldElementAttributes>;
     }
   }
 }
+```
 
+Rename `App.jsx` to `App.tsx`, add the type import, and give the ref the
+element type. The inline `onInput` handler can now read
+`event.currentTarget.value` without a cast.
 
-import "https://esm.run/mathlive";
-import { useState } from "react";
+```tsx
+import type { MathfieldElement } from "mathlive";
 
-export default function App({children}) {
-  const [value, setValue] = useState<string>("");
-
-  return (
-    <div>
-      <math-field 
-        onInput={
-          (evt: React.ChangeEvent<HTMLElement>) => 
-            setValue(evt.target.value)
-        }
-      >
-        {children}
-      </math-field>
-      <p>Value: {value}</p>
-    </div>
-  );
-}
+// Inside App, replace useRef(null) with this declaration.
+const field = useRef<MathfieldElement>(null);
 ```
 
 ## Using LaTeX strings with JSX
 
-**To specify the initial value of the mathfield** provide a LaTeX 
-string as a child of the `<math-field>` tag.
-
-However, since both JSX and LaTeX use curly braces, you need to escape the
-LaTeX braces. The easiest way to do this is to use a backtick string.
-The content of the backtick string will be interpreted as a JavaScript string,
-which means that the backslashes will need to be escaped as well.
-
+Put the formula in a JavaScript string so JSX treats the LaTeX braces as
+text. Both of these expressions supply the same initial fraction.
 
 ```jsx
-<math-field>{`
-  \\frac{1}{2}
-`}</math-field>
+<>
+  <math-field>{String.raw`\frac{1}{2}`}</math-field>
+  <math-field>{"\\frac{1}{2}"}</math-field>
+</>
 ```
 
 ## Customization
 
-**To customize a mathfield**, use a `useRef` callback.
-
-With the  `current` property of the ref, you can access and manipulate all the 
-properties and methods that are specific to the mathfield (`value`, `selection`, `insert()`,
-etc...). See [MathfieldElement](/mathfield/api/#mathfieldelement).
+**To show the virtual keyboard whenever the field has focus**, set its policy
+to `manual` and handle focus in JSX. Replace the mathfield in `App` with the
+following element. React manages these handlers when the element unmounts.
 
 ```jsx
-import "./App.css";
-import "https://esm.run/mathlive";
-import { useState, useEffect, useRef } from "react";
-
-export default function App({children}) {
-  const [value, setValue] = useState("");
-
-  return (
-    <div className="App">
-      <math-field 
-        ref={(el) => {
-          if (el === null) {
-            // When el is null, the mathfield is being destroyed
-            // You may want to unsubscribe from events here
-            return;
-          }
-          // Customize the mathfield when it is created
-          mf.current.mathVirtualKeyboardPolicy = "manual";
-          mf.current.addEventListener("focusin", (evt) => 
-            window.mathVirtualKeyboard.show()
-          );
-          mf.current.addEventListener("focusout", (evt) => 
-            window.mathVirtualKeyboard.hide()
-        }} 
-        onInput={evt => setValue(evt.target.value)}
-      >
-        {children}
-      </math-field>
-      <p>Value: {value}</p>
-    </div>
-  );
-}
+<math-field
+  ref={field}
+  aria-label="Fraction"
+  math-virtual-keyboard-policy="manual"
+  onFocus={() => window.mathVirtualKeyboard.show()}
+  onBlur={() => window.mathVirtualKeyboard.hide()}
+  onInput={event => setLatex(event.currentTarget.value)}
+>
+  {initial}
+</math-field>
 ```
 
+For settings that only have a JavaScript property, use `field.current`
+inside `useEffect` after mount. If you attach native listeners there, return
+a cleanup function that removes them.
 
-<ReadMore path="https://github.com/arnog/react-mathlive" >
-A ready-to-run example project is available on **GitHub**<Icon name="chevron-right-bold" />
+<ReadMore path="/mathfield/api/#mathfieldelement">
+Explore the **MathfieldElement API** <Icon name="chevron-right-bold" />
+</ReadMore>
+
+<ReadMore path="https://github.com/arnog/react-mathlive">
+Open the example React project on **GitHub** <Icon name="chevron-right-bold" />
 </ReadMore>
 
 ---
@@ -5573,101 +5267,98 @@ A ready-to-run example project is available on **GitHub**<Icon name="chevron-rig
 
 Source: https://mathlive.io/mathfield/guides/svelte/
 
-## Theory of Operations
+<Intro>
+In Svelte 5.29 or later, bind a LaTeX string to a mathfield. Editing the
+formula updates your app, and changing the string in your app updates
+the editor.
+</Intro>
 
-A Svelte wrapper manages the scaffolding of the web component, allowing it to be used like a standard web component with all attributes forwarded.
-
-## Install Mathlive
+## Install MathLive
 
 ```bash
-$ npm install --save-dev mathlive
+npm install mathlive
 ```
 
 ## Create a Svelte Wrapper Component
 
-```html title="/src/lib/MathLive.svelte"
+Save the component as `src/lib/MathField.svelte`. The attachment receives the
+mathfield when Svelte mounts it. The effect writes only when the value has
+changed, so a keystroke doesn't cause the editor to rewrite its own input.
+An empty string clears the field.
+
+```html title="src/lib/MathField.svelte"
 <script lang="ts">
   import "mathlive";
+  import "mathlive/fonts.css";
   import type { MathfieldElement, MathfieldElementAttributes } from "mathlive";
   import { on } from "svelte/events";
 
   type Props = { value?: string } & Partial<MathfieldElementAttributes>;
+  let { value = $bindable(""), ...rest }: Props = $props();
 
-  let { value = $bindable(), ...rest }: Props = $props();
-
-  const init = (node: MathfieldElement) => {
+  function init(node: MathfieldElement) {
     $effect(() => {
-      if (value) node.value = value;
+      if (node.value !== value) node.value = value;
     });
-    $effect(() => {
-      return on(node, "input", () => {
-        value = node.value;
-      });
+    const remove = on(node, "input", () => {
+      value = node.value;
     });
-  };
+    return remove;
+  }
 </script>
 
-<math-field use:init {...rest}></math-field>
+<math-field {@attach init} {...rest}></math-field>
 ```
 
-Append the following to `src/app.d.ts`. This provides autocomplete for the web component.
+For TypeScript, add the tag to the global `svelteHTML` namespace in
+`src/app.d.ts`. Keep any existing declarations.
 
 ```ts title="src/app.d.ts"
-// ...previous code
+import type { MathfieldElementAttributes } from "mathlive";
 
-import { type MathfieldElementAttributes } from "mathlive";
-
-declare namespace svelteHTML {
-	interface IntrinsicElements {
-    'math-field': MathfieldElementAttributes;
-	}
+declare global {
+  namespace svelteHTML {
+    interface IntrinsicElements {
+      "math-field": Partial<MathfieldElementAttributes>;
+    }
+  }
 }
 ```
 
 ## Usage
 
-```html
-<script>
+This example uses the SvelteKit `$lib` alias. In a plain Svelte project,
+use a relative path to `MathField.svelte`.
+
+```html title="src/routes/+page.svelte"
+<script lang="ts">
   import MathField from "$lib/MathField.svelte";
+
+  const initial = String.raw`\frac{1}{2}`;
+  let value = $state(initial);
 </script>
 
-<MathField />
+<MathField bind:value aria-label="Fraction" />
+<p>LaTeX: <code>{value}</code></p>
+<button onclick={() => { value = ""; }}>Clear</button>
+<button onclick={() => { value = initial; }}>Reset</button>
 ```
+
+Try editing the fraction, clearing the field, and restoring it. Both the
+formula and the LaTeX preview should change each time.
 
 ## Customization
 
+The wrapper forwards the remaining props to the underlying element.
+For example, replace the field above with the following to enable smart mode
+and give the field the full available width.
+
 ```html
-<script>
-  import MathField from "$lib/MathField.svelte";
-  let value = $state("1");
-
-  const config = {
-    "smart-mode": true
-    // ...
-    // see here for the full list of API's
-    // https://mathlive.io/mathfield/api/
-  }
-</script>
-
-<!-- define settings via props -->
-<MathField smart-mode="true" style="width:100%"></MathField>
-
-<!-- define settings via an object -->
-<MathField {...config}></MathField>
-
-<!-- 2-way binding -->
-<MathField bind:value></MathField>
-
-<p>Current value: {value}</p>
-
-<button
-  onclick={() => {value = String.raw`x=\frac{-b\pm \sqrt{b^2-4ac}}{2a}`}}>
-  reset to default
-</button>
+<MathField bind:value smart-mode="on" style="width: 100%" aria-label="Fraction" />
 ```
 
-<ReadMore path="https://www.sveltelab.dev/?files=.%2Fsrc%2Froutes%2F%2Bpage.svelte#code=N4IgdA5glgLlEDsD2AnApiAXKAZlANhtiAMZIIxoUDOWoA1lAgCZYjUBua%2Bl%2BAhgCMAtAFcoADj4gANCAEicONCiwBtACwA2aZvHTxAZmkBOAKz6jARkvbrl6dfUOADPcvOH7z2%2Bcf39sxdjbxc-SwB2Fz1-T3MvdUjjaIiXOOdo3xdpBOzbSzjLDJ9k21dstMj3AtLsyssAJhNE4PdEyucrMvjSty9rDNyXXrC9LWzGrwMjMZjrEcHZ%2Bo9jdpaGqKGs-tTPHsHjNeGXCec06dK88xmbHfcWrvzdpqDPRvUrk88M6s2xg5C5sdbh0FjdrFc8qU0vdej8Vi9rG8Pi4ALoAXwxsjAAAd0DA4MoUCQ6CA8IQSWQKFQYLRiIwWGxONxeIJRBIpLJ5IplGoGp0TNIDE5rHU0vZxE54UlYoKnKY9AYJmDLMKUjF1MLlrKZVVPH4Qe4ivpenVenshdJ5YKlXlVe17BqssELdZbc9dYbbn0QZpTQjnMF4RarYrtYC7HrNhbHV5naqlZqCmFtOJ2mlky4nMGFW9gupRqNNQKXetPSKXJ0kzLs9aTPYSwnNq6nh6Hk53q8NuX3JXIx3wV8m%2BkW2ULcZpkW4wDCk2VZ5E6FZ%2BYa6HjG56kZQy7nCc0kaByvGtG3pdB7Nh82YtGs0fVb0bV6jge5TmHBvaw33XOB7M54ew482zniUUY3m%2By4TPU5jjlsUGohiaKyNifAkPQfAQGgYAAFbUOQJJkkQoCUpQNAkvSrCYOwXA8NwrJiJIMhyAoSgqJgqh8k6AHLKsoGWq%2BY56PCP6nCYU4xlqJb7t%2BgEiRGgL-tGozaPmgzqGJk4AY2HozkJYKji%2BtaXtJ9rZBpJbQWsC6Ii2jz-hxsbFpq%2Bq9AqBlbqq3wjvWJzOYO16cVO0rdrJF6ZApHleuajRBWqIUZB4-kOVO1mOLOnm-lOIa3mesl6d5napb%2B6UPOpAVhqFVbNuFBXfg8kLAr0YEdh2-zuJqAT3JEoZjIlWrJTu06aoGdTaNVKW1WaI5ivOtbNQUlmRVGJ7lQKDRXGZTlpToUknE%2BmS-ss9zTc%2BfGGe%2BSXapoqoFPuF55S4p45EJmS6Q%2Bv7ttBdQjSE1XGHKDrKUp2SuaZZUWldOozsBXkPTKOStItv1yh4YymOcloeKYy7thpU4Qz%2BUNdHdezuI9dTpfd-alnd7S9oCVM3UOIFXm52V-Za6MqWMKm9QKyWlhNNlQrOWas9q7OmADlpS6YCU42D8Yzb%2B9Wto15QFTTFZeijBSM9Dl76ad7kmP9gyy2bougxd5k5cUMNIxz2riXzAEU%2BaYtjnK7aA6pIMOWtVsSaqtj1PevFZeVhyLsFRq8-1vkpQ8%2BoJ7GR1LtqEf2X1kdfqUmoU7HHuSu2QNqcDlrLebceOZDt3M2ULX3O1okuF1RcmxXvtd9uq1wX0ffOOimLsESJLMFA6AkDAqAAJ4knw2LYmAAAWMAALb4PhBCEaQ5AkTSZFMBRVHMrRwj0RyTHcqxqiaAlnRhB1Lahxr%2BVtSO9x6Jonx35mH8bKGT0ul9RGE0PWZu8knDf04r-d%2BMRnoeGgRdWBAZZzaCDNFJuX5rpoJ0OAzw313BIktKNJqkQkHZxQRTfUXUtJEy-vg3UrVrCRgtIA5wqoIEDTAdqAwopbZdnugjbSyl0H8OEpNA8kR4YDV0p5ZhRxrhKhAbwt45DPiBh0PqGETwMGRmejonhkkGqeDWEqNWVUwIKMjAbJ8NwjGqjTu4DM78eHOK2kwnRVMnH7T0pbbq6iwbiMJnbWxrdFozA4ZsBBgp2gCl-jI5uMSKHxOWMkHwfgX7sO4ro6RusBFliEc4NMTwqZ0NCSwmJ-YXrfXhA4v%2BckQkzXBho1J0dcqvgJiHUJZR6nuO0gUE4glKgvwjtY8MQi%2BjKmxjoI8wS64w2EblURJh0nRyyeQlG7R9SMxScEBJiQ1n9Jfikg5DS9Kf1mfBYe%2BAoACDHhPNAU9Z4kgALJ8BgMvAAYlAbgzAwBMholvckxBiLUlpAwI%2BjJqIsnPuyRiXIWJqFgY8ZhVkBajSGV%2BFRfTpmXU%2BFuXcCIBYWJuMbO4ucGkVQEcGe4H4iUUvGqSzFz8w5XkgpuRo4Q2gjk1Ay%2Bhi5NCXPPDoiZykwLcspXAgaqsuyZCFXKnwoqpnaE0D8IyC4YqEIeBBcChkZXSSVR%2BIaUqollg6eHOlhLgRmMGk8QB75AEsPkpBXVRClbOtQeSwCTTCl7BkS5WcLjbJyjpZMI8b0X6J3yuIMId4aq6qMRywyOl2jJBMpoIwmcfVum0ioh1uqDCvljdgqa7phy-0lbpPOQJZXmsQcKomyqMxqqFkrESWrFmPGgaYMNCUI2Kvtcmp1wzBEmVDEmwU6DqGLilBkI06gUYOiais64ECc1nXMBHEthVnUC0TflAweQtJ7qVFcJdlo%2B30pbo0sIPx2GVWWbWSdi6bGet8hHKt2q%2BUmPrToRtRqDqlPyjw6BDr%2BTWsgyTGVMGn7NlfQhkD9gwPJvDdeyD-KB2vu2M9dNvw35TIyb8PIo7CnjsaJOnDaaCGbF7VkDDm7sj2Do2hhjR6hwnF2jem4CGL0TuQwOrO6GB3WsKnVGju7%2B3ThRmER%2B7Tl3Gu1jVb6-lup8YowJs6EGRM6eE4OXDEnRwaZTXJ-pDcSPlrwzEFjUm2OCbguoZjVrdMFqY5e%2Bj9mt10rOQONFXoHwpK8Cg4avL1burraFKT3YZLMZnSIrTqkVlidhM-cw0CfOoOrX-ap-KemIPqEPRCIAj5oAAB7YQhaSbeFI97gsPgySigLYVsgYpyZiPI2I5ByE6rFUodHsP5VJN1Ua920NMdiodNk34hVtY04OKaa27pNFrd%2BTrFtGZMKNUo8jBIsoM0w-hD7WFvTNblN1Bq8siwWIPBCw8UBIBEJQSr49J7TxQHPYgABqfgM8HswABTCneBEatUlInSKFjXAf8Dha1q%2BSK2Ioosu2wZTw9k2pqsyj8eZlK00EQEUjw4-hrHyQYYINmBRdbeAO-GYIRtcfA2%2BIwrVTt7mjoLQEmajb8tm3u%2Bbr7Se1yZvbPMUtDA2NykqLjl4%2B5wW6mozi5rJoM9XFg1s8V21HFc-xj8x6PVsseIh9zQWtkyj89pALnx%2B6gM4UG%2BTzTMFUtZ-09nQXOYXoDu4QrshPvIQwgD0%2BwKd5grB5ChrJ8aLQ5a5fRFHXb53u4%2Bii3Hn9XQgxx6llX7QvhB2UL9xA29cvGNux810FRiREzwbJw2ff2RdBHrAVYTaVZB86iha5vUeW8QR4CvfjpDV4i%2Brp16qo2hWQ4wywPiXFRKtGXLmCo261FmV7kAEB8BIAEHwfAYASDUEq8D0FtWQ8gHItC0%2BkeL4IvazfK0S3pwsqE3mK4%2BSEYtVHczvJf8I7mxUqYUNnE5o6jFLqzSh9bhIdiSxhZmoyR6Bf50qP5hYyQf4gHNBgFXBk6dJQGs4IaFizTz6gzdR5gFixJubk7wEMyoGrLPDv7qzmyZyYEbDYH4FvB4GOgEHlw8zSJOb-5P6AFIFv6dQ0Gxb6o4Keivrf4wHyyhi-6dx8JMGWiRCmCjScFG5agAHCR8FUECHgGNB0EiGE6YwowSFyGmA6FzLGEKH1jKGkHqzkEv6l6aEUFoxc7nJYEGHlzSGsE6GGHEGeEkLlyyGOYqEU48HqEIEkxLClJoHOFwLQHZDeG%2BEcFyFlwQEBFcEORqGIFhFNgRHwZbqYwYF6GjDxFNQsFgS0HLhWFwE2HP5AFUzhEZjgFCHsKFFxEYydxcxlFKHGGmE%2BFpGqEhGZF1FUqAYNxRG6GAFFHZBk4TizSEH%2BHSJlFZqbiVHcEIEVBZHSojEOh5HRH0GiFuEmHsGdE%2BFlE9GpFBFkE1Ef6V5DheJbpNEnAtFiHeGHEJFzGJG%2BHSEpErHpEDHrE5bSZPARwC7hBrBSSKy6Qk55hNSfQ1RYrqjP4jbqpNpyGaDbZKYIyZ7-Bi4NApZhIUr957oNFgQC44lExWCeoxrmDhCbjQm1jiDmKUGNJ5AKahiglviZI%2BCdCKJgTiD2HRbBoLFlS%2BgTbNi6RcLzpyEgk56pR6Ji7ALVh0lbj7LJDxqthSbyl1Dx4C6%2BEglS53RSTCz-B6LhBSTjpKlnqikG41EWIhQ6FVEZH-FpCMliqQFRwTIPGCjBD965SShjaSq3o-QWnEp2J4nrCgHWZhoDzN4mrng556LYYCxcJS7SQ8HjJ3RqzkHM5cI6J0E5JibKEM4OQ36Gp34JYXSOkUHIE3q1FjEFETGtEdG4EnGzHzEkFVGXG8HAH8GOH5HCENmMEJGlGtmKG9EXHBFrFVk9l2HSy7FPHFHNkBFNRk5mGBHWGdmhGv4OEzmHHjHCSTFNndTDlSFuHnHrnVFdlbkRm1mOx7mxGDklEtlSHMFjnnmVkzn4k5E8Z1n9n7mNk4FHlPk6HSIsF9Euzvk3mfkNE7F3muFHGLlClSE%2BxnkdkXmbnInrjQWzmwUMELmAVLm1hfHLHtkK7RlJRHL7RZKobZzplHJzhZmq4onWYYH5m1QKFVEe6ZJpBOgUWcnll9TTlAE9gF4CmLiNwAgZkzTZqkb0U6yTkznVnUGNEkVJTumSWpTSWloIZ-EUFQWRFTEqVagUrikra5R9mAWoxbrckvDWHhZEn6XuoGLAjRCjKdKpozTaXyWQUXZvrKRgUhbGnNr6W0V2qaUmWeW2GQW94iq-BRFrlRlpCFa3ayDUAwAfJQDEjEAvZPJvYfa4B8AcAZXkA4gIAQCB4g77yVYn6Q5n50TwptbXxqAbgtBrgODiDBAlqml95uD8j1A1AeADUOBGA0l94UZ6AMnSCDUozaBTVOyCiTULUeDNUOCtWFAdXmDLUT5uDtVviRCzVTD6Dd4phQLBCzWbWrU7UQxLUC5bVtX7JODXUtXbX3ULXnXPU6APXSBvV3U6DmCPUrXvVXVfU3UXX7J-XA1PU-Wtr-W3VrUfWvUg2A2fUWgSgQ0A0-UpCzV7ophcrjVGAw2g1o2w07XfVw0Qw5Ck07UsYziU3BC01fVcpfXl72CzW2rhCNA7UDiDVzj03c1OD032D03qBWD817WLVE2E0jW6C-X6DCgRH00K2I0-UC2RBC0uUS3vWtXGDaCK2Q1w280a0Y2NC63o361K1w0QEvwm3E0tBGDW2E2WB216D02HEjUHWFT1BHgtBwT23vW%2B0-Xsn%2B362SiQSlB23m0k2C0R0tAwGG1m1607VWDG3jUp2eAUnG1HVx2c0T5Z3e3G3R19652M5F303QIu0h0I0J101brg303iDIYE1%2B0F1B07XC3ZBZqq0F0DhV46Hh1V1fVR390K0jKN0Y0bXN1d31D81d30V92m0k0T39080F3slt0GBuHsk7o5HviSot101d3Dh70l2ljskpBYydzhBuBfWyQGCD3z371L0%2BrT1D0H3j390Krn0C3swRB1DP330D0i1z021F24laxuKPB0YC3vgdhH0C0sJwN33AP03Sjn1UyRCo0NAeB8kl0z3RT50v1L2oJQOIOE2BHS0%2B2L3-2gNC062UPANVx01qiyFH1i5C0oGy7aDs1F2o0GD5IC1CVTKbhQJAOkMiNN0EP-2K1xD9jU2C0535BfxyVH2c4G2zVS3elfzO0F1omba51JVFZNaYSUh4AQAVblUH6g4Hzg5h6GPn71Vw6x6tg86Y6rjbJfgnZqz5634UrKnw0EwLL4nOBkzlqsUeMeWwnRYslelBHxDSJU7PrzagPRr8Wp5Mrp6tEC40714VLQbBNLL3oi6DAimBnhYhRJ26rqDy6pyAldK1jjLej8qcp4L8WrRCVPqZznTZxdZjYxKvRdofRfiEIsJOp7QuUEYFB1CS52pGRuo%2BpbH6p2IUxqnehBUzNyESJLTnIqz7qnTdPhLxbXDZOCL%2BqlApxl5s5wYG48ruJ9P4n0URNqjKjTYul-jRRjYl6QxJZdPSL%2BmdD2a9DLapTsKLNejLPaK25VQMq2TKJllD4SYCwvOJNExRa85nQAs0ZwvKwji3Qoua5vMpoo7wI%2BJEr-DAtvpLM1OoJAbwZgQExOI3DZkpqAtkonbNyuOzqTP9PXbgU-P0nWXspbM2SWkz68v5OlKnhAQN6UynNbQyJybMJXDXM1I1Qkypn6qIv6rumCxHbhg%2BViYhYGwFB4tUF0Uqb4s3Oct3M4KRIuy9OWuTJix2sqtXaG7%2BxkVwTk7eiYVp67r377REzmuxQgQq6UuNMqHL6FWUDb7kAmNmPED75ESH5WOh7Hy2N1Ww4x43xOM%2BvST36OqWmSs5NDglKQt6peOlk%2BNe1%2BM%2BoBNFJ5NtM-DwyEwYXROeszY5vzbK4%2BQcYYm9J%2Bi6thta6cYiVepVuSstsC5tvZFhAaultmY%2BCBvUZzv%2BsLu9vIb9sNPAjTCZL8izaazCV5oyhjJhm1vQYls8YXowT9xXB9FJVAA" >
-A ready-to-run example project is available on **Sveltelab**<Icon name="chevron-right-bold" />
+<ReadMore path="/mathfield/api/#mathfieldelement">
+Explore **mathfield attributes** <Icon name="chevron-right-bold" />
 </ReadMore>
 
 ---
@@ -5676,54 +5367,38 @@ A ready-to-run example project is available on **Sveltelab**<Icon name="chevron-
 
 Source: https://mathlive.io/mathfield/guides/interacting/
 
-# Interacting with a Mathfield
+<Intro>
+Read `mf.value` for LaTeX, use `mf.getValue(format)` for other text formats,
+and parse the LaTeX with the Compute Engine for calculations or MathJSON.
+</Intro>
 
 ## Changing the Content of a Mathfield
 
-**To change the value of a `<math-field>` element programatically** set its `value` 
-property.
-
-In the playground below, the **LaTeX** input field is editable and is reflected 
-in the mathfield, and vice-versa.
-
-:::info[Note]
-
-Note that we use the `silenceNotifications` option when
-changing the content of the mathfield, to prevent an `"input"` event from being 
-triggered and creating an infinite loop.
-
-:::
+**To replace a formula**, assign a LaTeX string to `mf.value`.
+Use `setValue()` when you need options. In this example, editing either
+field updates the other. Passing `silenceNotifications: true` keeps the
+mathfield from sending the programmatic update back to the textarea.
 
 ```live
+:::html
+<label for="formula">Mathfield</label>
+<math-field id="formula">x=\frac{-b\pm\sqrt{b^2-4ac}}{2a}</math-field>
+<label for="latex">LaTeX</label>
+<textarea id="latex" autocapitalize="off" autocomplete="off"
+  autocorrect="off" spellcheck="false"></textarea>
+
 :::js
 const mf = document.getElementById("formula");
 const latex = document.getElementById("latex");
-//
-mf.addEventListener("input",(ev) => latex.value = mf.value);
-//
 latex.value = mf.value;
-//
-// Listen for changes in the "latex" text field, 
-// and reflect its value in the mathfield.
-//
-latex.addEventListener("input", (ev) => 
-    mf.setValue(
-      ev.target.value, 
-      {silenceNotifications: true}
-    )
-);
 
-:::html
-<label>Mathfield</label>
-<math-field id="formula">
-    x=\frac{-b\pm \sqrt{b^2-4ac}}{2a}
-</math-field>          
-<label>Latex</label>
-<textarea id="latex" autocapitalize="off" autocomplete="off"
-  autocorrect="off" spellcheck="false"></textarea>
+mf.addEventListener("input", () => {
+  latex.value = mf.value;
+});
+latex.addEventListener("input", () => {
+  mf.setValue(latex.value, { silenceNotifications: true });
+});
 ```
-
-
 
 ## Reading the Content of a Mathfield
 
@@ -5757,8 +5432,7 @@ no argument.
 
 **To control the format of the result**, pass options to [`getValue()`](/mathfield/api/#getvalue).
 For example to get the content as ASCIIMath, use `mf.getValue('ascii-math')`.
-To get the content as MathJSON, read the `expression` property, described
-below: the `math-json` output format has been removed.
+For MathJSON, use [the Compute Engine](#using-a-mathfield-with-the-compute-engine).
 
 
 **Try:** [Other formats](/mathfield/api/#outputformat) are available: change `"ascii-math"` to `"spoken-text"`.
@@ -5770,7 +5444,6 @@ below: the `math-json` output format has been removed.
 </math-field>
 
 :::js
-import 'compute-engine';
 const mf = document.getElementById('formula');
 
 // `ev.target` is an instance of `MathfieldElement`
@@ -5782,89 +5455,84 @@ mf.addEventListener('input',
 
 ## Using a Mathfield with the Compute Engine
 
-The [MathJSON](https://epsil.dev/math-json/) format is a lightweight mathematical notation interchange format. 
+A mathfield returns LaTeX. **To calculate with the formula**, pass that
+string to `ce.parse()`. The result is a boxed expression, an object with
+methods such as `evaluate()`. Its `json` property contains the plain
+[MathJSON data](https://epsil.dev/math-json/).
 
-The Compute Engine is a JavaScript library that can perform
-mathematical operations on MathJSON expressions.
+For an npm project, install both packages and import them in your browser code.
 
-**To use the Compute Engine**, import the Compute Engine library, e.g. `import "https://esm.run/@cortex-js/compute-engine"` 
-
-
-If the Compute Engine has been loaded in the page, mathfields will automatically
-create an instance of the compute engine when needed. 
-
-**To access that shared Compute Engine instance**, use `MathfieldElement.computeEngine`.
-
-:::info[Note]
-If the value returned is `undefined`, it means that the Compute Engine has not
-been loaded in the page.
-:::
-
-You can also create your own instance of the Compute Engine and pass it to the
-mathfield using the `computeEngine` property.
-
-```js example
-import { ComputeEngine } from 'compute-engine';
-MathfieldElement.computeEngine = new ComputeEngine();
+```bash
+npm install mathlive @cortex-js/compute-engine
 ```
 
-:::info[Note]
-This is usually not necessary and you can rely on the default shared instance 
-of the Compute Engine.
-:::
+```js
+import { MathfieldElement } from "mathlive";
+import { ComputeEngine } from "@cortex-js/compute-engine";
 
+const ce = new ComputeEngine();
+MathfieldElement.computeEngine = ce;
+const mf = document.querySelector("math-field");
+const expr = ce.parse(mf.value);
+console.log(expr.json);
+```
 
+Setting `MathfieldElement.computeEngine` shares your configured engine with
+all mathfields on the page. If you load the main Compute Engine module
+without setting an instance, MathLive creates one on first use. The property
+returns `null` if no engine is available.
 
-**To read the content of a `<math-field>` element as a boxed MathJSON expression** use the mathfield `expression` property.
+| To… | Use |
+| :--- | :--- |
+| Save the user's LaTeX | `mf.value` |
+| Get MathJSON | `ce.parse(mf.value).json` |
+| Evaluate exactly | `expr.evaluate()` |
+| Get a numerical approximation | `expr.N()` |
+| Simplify symbolically | `expr.simplify()` |
+| Put a result back in the editor | `mf.value = expr.evaluate().latex` |
 
-Using `mf.expression` is equivalent to calling `MathfieldElement.computeEngine.parse(mf.value)`.
-
-Once you have a boxed expression, you can perform operations on it using the
-Compute Engine.
-
-For example, you can:
-- [evaluate it](https://epsil.dev/compute-engine/guides/evaluate/) using `mf.expression.evaluate()`
-- simplify it using `mf.expression.simplify()`
-- [compare it to another expression](https://epsil.dev/compute-engine/guides/symbolic-computing/#comparing-expressions) using `mf.expression.isEqual()` and
-   `mf.expression.isSame()`
-- [compile it](https://epsil.dev/compute-engine/guides/compiling/) to JavaScript
-
-:::info[Note]
-
-Note that the expressions are returned by default in a canonical form, which means that
-they may be different from the original input. For example, `x + 1` and `1 + x`
-are considered equal, and will be returned as `1 + x`. If necessary you
-can request non-canonical forms.
-:::
-
-
-<ReadMore path="https://epsil.dev/compute-engine/guides/canonical-form/">
-Learn more about **canonical forms**.<Icon name="chevron-right-bold" />
-</ReadMore>
-
-
-You can also extend the definitions of the Compute Engine [by adding your own](https://epsil.dev/compute-engine/guides/augmenting/).
+**Try it.** Change the fraction below. The preview calculates its value
+only when the field contains a complete expression.
 
 ```live
 :::html
-<math-field id="formula">
-  \mathrm{Expand}((a+b)^6)
-</math-field>
+<math-field id="formula" aria-label="Fraction">\frac{1}{3}+\frac{1}{6}</math-field>
+<p>Result: <output id="result"></output></p>
 
 :::js
-import 'compute-engine';
-const mf = document.getElementById('formula');
-mf.addEventListener('input', () => 
-  console.log(mf.expression.evaluate())
-);
-console.log(mf.expression.evaluate());
+import { ComputeEngine } from "@cortex-js/compute-engine";
+const ce = new ComputeEngine();
+const mf = document.getElementById("formula");
+const result = document.getElementById("result");
+
+function update() {
+  const expr = ce.parse(mf.value);
+  result.textContent = mf.value && expr.isValid
+    ? expr.evaluate().toString()
+    : "Enter a complete expression.";
+}
+
+mf.addEventListener("input", update);
+update();
 ```
 
+By default, parsing puts the expression in
+[canonical form](https://epsil.dev/compute-engine/guides/canonical-form/).
+For example, `1+x` and `x+1` produce the same MathJSON. Keep the LaTeX too
+if you need the student's original term order.
 
-<ReadMore path="https://epsil.dev/compute-engine/guides/symbolic-computing/" >
-Learn more about **symbolic computing** with the Compute Engine<Icon name="chevron-right-bold" />
+:::info[Updating older code]
+Replace `mf.expression` with `ce.parse(mf.value)` and
+`mf.getValue("math-json")` with `ce.parse(mf.value).json`.
+:::
+
+<ReadMore path="/tutorials/simple-quiz/">
+Compare a student's answer with an expected polynomial in the **quiz tutorial** <Icon name="chevron-right-bold" />
 </ReadMore>
 
+<ReadMore path="https://epsil.dev/compute-engine/guides/symbolic-computing/">
+Learn more about **symbolic computing** with the Compute Engine <Icon name="chevron-right-bold" />
+</ReadMore>
 
 ## Listening for Changes to a Mathfield
 
@@ -5878,8 +5546,7 @@ These events are sent before (`beforeinput` event) and after (`input` event) a
 user attempts to edit the mathfield. This includes insertion and deletion of 
 content, and formatting changes.
 
-The events include an `inputType` property that describe what caused the event 
-to be dispatched.
+The `inputType` property describes what triggered the event.
 
 <div className="symbols-table first-column-header" style={{"--first-col-width":"21ch"}}>
 
@@ -5906,7 +5573,8 @@ to be dispatched.
 
 :::warning
 
-On iOS, the `inputType` property is removed. However, its content can also be access as `ev.data`. Until this issue is addressed in iOS, for better compatibility, use `ev.data`.
+Some versions of WebKit strip `inputType`. For the Enter key, check
+`ev.inputType || ev.data` so you can also recognize the fallback MathLive supplies.
 
 :::
 
@@ -5943,17 +5611,18 @@ listen for the `change` event.
 Note that this event is not fired when in LaTeX editing mode, where **Return** 
 or **Enter** is used to exit the mode. 
 
-This event is also fired if the mathfield loses focus, even if the user did not 
-use the keyboard. This behavior matches the `<textarea>` element.
+The mathfield also dispatches `change` when it loses focus after an edit.
 
 **To listen specifically for a press of the <kbd>RETURN</kbd> or <kbd>ENTER</kbd> key on the 
 keyboard** listen for an `input` event with an `inputType` 
 (or `ev.data` on iOS) property of `"insertLineBreak"`.
 
+To override the default behavior, handle the cancelable `beforeinput` event
+instead. This example moves to the next placeholder.
 
 ```js
 mf.addEventListener('beforeinput', (ev) => {
-  if (ev.inputType === 'insertLineBreak') {
+  if ((ev.inputType || ev.data) === 'insertLineBreak') {
     mf.executeCommand("moveToNextPlaceholder");
     ev.preventDefault();
   };
@@ -8096,30 +7765,20 @@ represent mathematical symbols and expressions.
 
 Source: https://mathlive.io/mathfield/guides/fill-in-the-blank/
 
-**To have one or more portions of a mathfield editable, while the rest is 
-read-only**, use a `readonly` mathfield, and the `\placeholder[]{}` command.
+<Intro>
+Turn part of a formula into an editable **prompt**. A student can fill in
+the missing term while the rest of the formula stays fixed.
+</Intro>
+
+Use a `readonly` mathfield and give each `\placeholder` a unique identifier
+in square brackets. The braces hold the starting value. Keep the braces
+even when the prompt starts empty.
 
 ```html
 <math-field readonly>
   x=\placeholder[answer]{}
 </math-field>
 ```
-
-This feature is called **"fill-in-the-blank"**.
-
-It's often used to prompt a student to provide an answer to a quiz by 
-filling in portions of a formula.
-
-The first argument of the `\placeholder` command, i.e. `[answer]` in the
-example above, is the identifier of the placeholder. It can be any string
-that does not contain spaces or special characters. The identifier 
-indicates that the placeholder is editable, and it is used
-to access the value of the placeholder.
-
-
-The main argument of the `\placeholder` command, i.e. the one in `{}` is the 
-value of the prompt. You can leave it blank, but the brackets must be present.
-
 
 ## Example
 
@@ -8139,34 +7798,38 @@ mf.addEventListener('input', (ev) => {
   const num = mf.getPromptValue('numerator');
   const den = mf.getPromptValue('denominator');
 //
-  mf.setPromptState('numerator', num === "5" ? 'correct' : 'incorrect');
-  mf.setPromptState('denominator', den === "4" ? 'correct' : 'incorrect');
-//
+  function mark(id, value, expected) {
+    const state = value === expected ? "correct" : "incorrect";
+    mf.setPromptState(id, value ? state : "undefined");
+  }
+  mark("numerator", num, "5");
+  mark("denominator", den, "4");
   console.clear();
-  if (num === "5" && den === "4") 
-    console.info('Correct!');
-   else 
-    console.info('Incorrect!');
+  if (num && den) {
+    console.info(num === "5" && den === "4" ? "Correct!" : "Try again.");
+  }
 });
 
 :::html
 <math-field readonly id=mf  style="font-size:2em">
   \frac{15}{12}= \frac
-    {\placeholder[numerator]{?}}
-    {\placeholder[denominator]{?}}
+    {\placeholder[numerator]{}}
+    {\placeholder[denominator]{}}
 </math-field>
 ```
 
-The value returned by `mf.getPromptValue()` is a LaTeX string. If you need to
-use the value in a computation, you will need to convert it to a number.
-For example, `parseInt(mf.getPromptValue('numerator'))`.
+`mf.getPromptValue()` returns a LaTeX string. Compare it directly when the
+answer must be a particular numeral. To accept a formula, parse the full
+string with the Compute Engine. For example, `parseInt("5+1")` would read
+only the first digit.
 
-You can also use the Compute Engine to evaluate the value of the prompt.
-This allows you to check the answer using more sophisticated symbolic 
-computation.
+In the next example, expand the product. The checker waits for a two-second
+pause so it doesn't interrupt each keystroke.
 
 ```live
 :::js
+import { ComputeEngine } from "@cortex-js/compute-engine";
+const ce = new ComputeEngine();
 const mf = document.getElementById("mf");
 //
 let typingTimer;  // Timer identifier
@@ -8178,7 +7841,6 @@ mf.addEventListener("input", () => {
 });
 //
 function checkAnswer () {
-  const ce = MathfieldElement.computeEngine;
   const answer = ce.parse(mf.getPromptValue("answer"));
   const correctAnswer = ce.parse("x^2 - 1");
 //
@@ -8189,28 +7851,18 @@ function checkAnswer () {
 
 :::html
 <math-field readonly id=mf  style="font-size:2em">
-  (x+1)(x-1) = \placeholder[answer]{?}
+  (x+1)(x-1) = \placeholder[answer]{}
 </math-field>
 ```
 
-In the example above, we use the Compute Engine to parse the answer provided
-by the student, and compare it to the correct answer. The Compute Engine
-can also be used to evaluate the answer, or to simplify it.
-
-We use a timer to wait for the student to finish typing before checking
-the answer. This avoids checking the answer after every keystroke, which
-would be distracting for the student.
-
-Because we are using `isSame()` to compare the answer, the student can
-provide the answer in a different form, for example `x^2 - 1` or `-1 + x^2`.
-
-If you want a more strict comparison, you can use the non-canonical form
-of the answer, i.e. 
+The checker uses `isSame()` on canonical expressions, so it accepts both
+`x^2-1` and `-1+x^2`. To preserve term order, parse **both** expressions
+in raw form.
 
 ```js example
 const answer = ce.parse(
-    mf.getPromptValue("answer"), { canonical: false });
-const correctAnswer = ce.parse("x^2 - 1", { canonical: false });
+    mf.getPromptValue("answer"), { form: "raw" });
+const correctAnswer = ce.parse("x^2 - 1", { form: "raw" });
 ```
 
 <ReadMore path="https://epsil.dev/compute-engine/guides/symbolic-computing/#comparing-expressions">
@@ -8235,12 +7887,21 @@ argument of `getPromptValue()` is the same as `mf.getValue()` and can be used to
 
 ## Accessing the State of a Prompt
 
-A prompt can be locked or unlocked. When locked, it is not editable.
+`getPromptState(id)` returns a pair containing the correctness mark and a
+boolean indicating whether the prompt is locked. Locking a prompt prevents
+further edits.
 
-A prompt can also be either in a correct or incorrect state.The prompt renders accordingly, which can be used to indicate that a provided answer was correct or incorrect.
+```js
+mf.setPromptState("answer", "correct", true);
+const [mark, locked] = mf.getPromptState("answer");
+// mark is "correct" and locked is true
 
-**To change the lock state of a prompt**, use `mf.setPromptState()` and `mf.getPromptState()` to read the 
-current state of the prompt.
+mf.setPromptState("answer", "incorrect", false); // Allow another attempt
+mf.setPromptState("answer", "undefined", false); // Clear the mark
+```
+
+Use the string `"undefined"` to clear the mark. Pass JavaScript `undefined`
+as the second argument to keep the existing mark while changing the lock.
 
 ---
 
@@ -8564,36 +8225,37 @@ console.log(mf.macros);
 
 Source: https://mathlive.io/mathfield/guides/speech/
 
+<Intro>
+Have MathLive read a formula aloud, speak just the selected part, or
+return a text description for your application.
+</Intro>
+
 ## Using Speech Output
 
-**To speak the formula or a portion of it**, use these keyboard shortcuts:
+Select part of a formula and try the second shortcut to hear just that part.
 
-- <kbd>alt/⌥</kbd> + <kbd>ctrl</kbd> + <kbd>⇡</kbd>: speak the entire formula
-- <kbd>alt/⌥</kbd> + <kbd>ctrl</kbd> + <kbd>⇣</kbd>: speak the selection
+| Shortcut | What you hear |
+| :--- | :--- |
+| <kbd>Alt/⌥</kbd> + <kbd>Ctrl</kbd> + <kbd>↑</kbd> | The entire formula |
+| <kbd>Alt/⌥</kbd> + <kbd>Ctrl</kbd> + <kbd>↓</kbd> | The selection |
 
-**To programatically trigger speech output**, use:
-
-```js
-mf.executeCommand('speak');
-```
-
-The command above will speak the entire formula. To speak a subset of the
-formula use:
+**To start speech from JavaScript**, call `executeCommand()` on the mathfield.
+Pass a scope to choose which part to read.
 
 ```js
-mf.executeCommand(['speak', 'selection');
+mf.executeCommand("speak");                // Entire formula
+mf.executeCommand(["speak", "selection"]); // Selected portion
 ```
-The options to specify the speech "scope" are:
 
 <div className='symbols-table first-column-header'>
 
-| | |
-|---:|:---|
+| Scope | What MathLive reads |
+|:---|:---|
 | `all` | the entire formula |
-| `selection` | the selection portion of the formula |
+| `selection` | the selected portion of the formula |
 | `left` | the element to the left of the selection |
 | `right` | the element to the right of the selection |
-| `group` | the group (numerator, root, etc..) the selection is in |
+| `group` | the group (numerator, root, etc.) the selection is in |
 | `parent` | the parent of the selection |
 
 </div>
@@ -8607,25 +8269,15 @@ mf.getValue('spoken-text');
 
 ## Configuring Speech Options
 
-There are two aspects that can be configured independently:
-
-1. Speech Rules: the set of rules use to produce readable text from a math expression. 
-
-2. Text-to-Speech engine: the software used to transform the readable text 
-   produced by the speech rules into sound. By default, the TTS engine provide 
-   by the operating system will be used, but you can use the Amazon Cloud TTS engine as well.
-
+**Speech rules** produce readable text from a formula. The
+**text-to-speech engine** turns that text into sound. You can configure
+them independently. MathLive uses the operating system's voice by default.
 
 ### Speech Rules
 
-A set of **speech rules** define how a math formula is transformed to speakable
-text.
-
 **To use the built-in speech rules**, set `MathfieldElement.textToSpeechRules` to `"mathlive"`.
 
-Another set of speech rules supported are the SRE speech rules from Volker Sorge
-
-**To use the SRE speech rules**:
+**To use Volker Sorge’s Speech Rule Engine (SRE)**, follow these steps.
 
 1. Include the browser version of the SRE JavaScript file in your project. 
    You can download it on [GitHub](https://github.com/zorkow/speech-rule-engine)
@@ -8699,80 +8351,65 @@ The Amazon TTS engine supports SSML, and it is recommended to use this option fo
 
 Source: https://mathlive.io/mathfield/guides/static/
 
-# Static Math Formulas
+<Intro>
+Use `<math-span>` for an inline formula, `<math-div>` for a block, or
+`renderMathInDocument()` for a document that already contains LaTeX
+delimiters.
+</Intro>
 
 ## Converting LaTeX to Various Formats
 
-The mathfield library includes some utility functions to convert between various
-formats. These utility functions can be used without a mathfield. In fact, they
-do not require a browser environment at all, and can be used in a Node.js
-environment.
+**To convert a formula to MathML, AsciiMath, or spoken text**, call
+[`getValue()`](/mathfield/api/#getvalue) on a mathfield with the name of the
+output format. The mathfield must be attached to the document: before that,
+only its LaTeX value is available.
 
-They are available as a Service Side Render (SSR) package which can be imported
-as follows:
+```html
+<math-field id="formula">\frac{1}{2}</math-field>
+<script type="module">
+  import "https://esm.run/mathlive";
 
-```javascript
-import * from 'mathlive/ssr';
+  const mf = document.getElementById("formula");
+  console.log(mf.getValue("math-ml"));
+  console.log(mf.getValue("ascii-math"));
+  console.log(mf.getValue("spoken-text"));
+</script>
 ```
 
-**To convert LaTeX to HTML**, use the
-[`convertLatexToMarkup()`](/mathfield/api/#convertlatextomarkup) function.
+The spoken text depends on the [speech settings](/mathfield/guides/speech/).
 
-```javascript
-import { convertLatexToMarkup } from 'mathlive';
-console.log(convertLatexToMarkup('x^2 + y^2 = z^2'));
-```
-
-**To convert LaTeX to MathML**, use the
-[`convertLatexToMathMl()`](/mathfield/api/#convertlatextomathml) function.
-
-```javascript
-import { convertLatexToMathMl } from 'mathlive';
-console.log(convertLatexToMathMl('x^2 + y^2 = z^2'));
-```
-
-**To convert LaTeX to spoken text**, use the
-[`convertLatexToSpeakableText()`](/mathfield/api/#convertlatextospeakabletext)
-function.
-
-```javascript
-import { convertLatexToSpeakableText } from 'mathlive';
-console.log(convertLatexToSpeakableText('x^2 + y^2 = z^2'));
-```
-
-**To convert LaTeX to AsciiMath**, use the
-[`convertLatexToAsciiMath()`](/mathfield/api/#convertlatextoasciimath)
-function.
-
-```javascript
-import { convertLatexToAsciiMath } from 'mathlive';
-console.log(convertLatexToAsciiMath('x^2 + y^2 = z^2'));
-```
+MathLive runs only in the browser. If your pages are rendered on a server,
+include `<math-span>` or `<math-div>` elements in the HTML and
+[load MathLive on the client](/mathfield/guides/integration/#displaying-non-editable-formulas).
 
 ## Converting From Various Formats to LaTeX
 
-**To convert MathJSON to LaTeX**, box the expression with the Compute Engine
-and read its `latex` property. The `convertMathJsonToLatex()` function has
-been removed.
+**To convert MathJSON to LaTeX**, install `@cortex-js/compute-engine` and
+read the expression's `latex` property.
 
-```javascript
-import { MathfieldElement } from 'mathlive';
-console.log(MathfieldElement.computeEngine.box(["Add", "x", "y"]).latex);
+```js
+import { ComputeEngine } from "@cortex-js/compute-engine";
+
+const ce = new ComputeEngine();
+console.log(ce.expr(["Add", "x", "y"]).latex);
 ```
 
-**To convert AsciiMath to LaTeX**, use the
-[`convertAsciiMathToLatex()`](/mathfield/api/#convertasciimathtolatex)
-function.
+**To convert AsciiMath to LaTeX**, set the value of a mathfield attached to the
+document with the `ascii-math` format, then read its LaTeX value.
 
-```javascript
-import { asciiMathToLatex } from 'mathlive';
-console.log(convertAsciiMathToLatex('x^2 + y^2 = z^2'));
+```js
+const mf = document.querySelector("math-field");
+mf.setValue("x^2 + y^2 = z^2", { format: "ascii-math" });
+console.log(mf.value);
 ```
+
+**To display AsciiMath without converting it**, use
+`<math-span format="ascii-math">`.
 
 ## Rendering Static Math Formulas
 
-MathLive provides two approaches for rendering static (non-editable) math
-formulas:
+First [load MathLive](/mathfield/guides/integration/) in your page. Choose
+one of two approaches for rendering formulas in the browser.
 
 1. **Web Components** (`<math-span>` and `<math-div>`) - A simple, declarative
    approach using custom HTML elements
@@ -8813,7 +8450,7 @@ capabilities.
 <!-- AsciiMath format -->
 <math-span format="ascii-math">x^2 + y^2</math-span>
 
-<!-- MathJSON format -->
+<!-- MathJSON format requires the Compute Engine -->
 <math-div format="math-json">["Add", "x", "y"]</math-div>
 
 <!-- Override display mode -->
@@ -8825,6 +8462,7 @@ capabilities.
 <!-- Programmatic rendering -->
 <math-div id="formula">x + y</math-div>
 <script type="module">
+  await customElements.whenDefined("math-div");
   const formula = document.getElementById('formula');
   formula.textContent = 'x^2 + y^2 = z^2';
   formula.render(); // Manually trigger re-render
@@ -8889,12 +8527,9 @@ call [`renderMathInDocument()`](/mathfield/api/#rendermathindocument) at the
 end of your document, or in a `DOMContentLoaded` event handler.
 
 ```html
-<script defer type="module">
-  window.addEventListener('DOMContentLoaded', () =>
-    import('https://esm.run/mathlive').then((mathlive) =>
-      mathlive.renderMathInDocument()
-    )
-  );
+<script type="module">
+  import { renderMathInDocument } from "https://esm.run/mathlive";
+  renderMathInDocument();
 </script>
 ```
 
@@ -8907,7 +8542,7 @@ with the following delimiters will be rendered as math:
 ```html
 <h1>Taxicab Number</h1>
 <p>The second taxicab number
-   is \\(1729 = 10^3 + 9^3 = 12^3 + 1^3\\)
+   is \(1729 = 10^3 + 9^3 = 12^3 + 1^3\)
 </p>
 ```
 
@@ -8918,7 +8553,8 @@ screen.
 
 **To render LaTeX code, use `<script type="math/tex">`**
 
-**To render MathJSON, use `<script type="math/json">`**
+**To render MathJSON**, [load the Compute Engine](/mathfield/guides/interacting/#using-a-mathfield-with-the-compute-engine)
+and use `<script type="math/json">`.
 
 **To render the formula inline, append** `; mode=text` **to the type**. If no
 mode is provided, or `mode=display`, the display (block) style is used.
@@ -8926,7 +8562,7 @@ mode is provided, or `mode=display`, the display (block) style is used.
 ```html
 <h1>Quadratic roots</h1>
 <script type="math/json"> ["Add",
-    ["Multiply", "a", ["Square", "x"]]],
+    ["Multiply", "a", ["Square", "x"]],
     ["Multiply", "b", "x"],
     "c"
   ]
@@ -9779,7 +9415,8 @@ static restoreFocusWhenDocumentFocused: boolean = true;
 ```
 
 When switching from a tab to one that contains a mathfield that was
-previously focused, restore the focus to the mathfield.
+previously focused, restore the focus to the mathfield. Calling
+`blur()` explicitly prevents it from regaining focus on return.
 
 This is behavior consistent with `<textarea>`, however it can be
 disabled if it is not desired.
@@ -10940,7 +10577,7 @@ Consider using this option if you are displaying untrusted content. Read more ab
 ##### MathfieldElement.version {#version}
 
 ```ts
-static version: string = '0.111.4';
+static version: string = '0.112.1';
 ```
 
 </MemberCard>
@@ -15554,176 +15191,6 @@ Error codes returned by the `mf.errors` property.
 
 </MemberCard>
 
-<MemberCard>
-
-### convertAsciiMathToLatex() {#convertasciimathtolatex}
-
-```ts
-function convertAsciiMathToLatex(ascii): string
-```
-
-Convert an AsciiMath string to a LaTeX string.
-
-```js
-convertAsciiMathToLatex("1/2");
-// -> "\\frac{1}{2}"
-```
-
-##### ascii
-
-`string`
-
-</MemberCard>
-
-<MemberCard>
-
-### convertLatexToAsciiMath() {#convertlatextoasciimath}
-
-```ts
-function convertLatexToAsciiMath(latex, parseMode): string
-```
-
-Convert a LaTeX string to a string of AsciiMath.
-
-```js
-convertLatexToAsciiMath("\\frac{1}{2}");
-// -> "1/2"
-```
-
-##### latex
-
-`string`
-
-##### parseMode?
-
-`ParseMode` = `'math'`
-
-</MemberCard>
-
-<MemberCard>
-
-### convertLatexToMarkup() {#convertlatextomarkup}
-
-```ts
-function convertLatexToMarkup(text, options?): string
-```
-
-Convert a LaTeX string to a string of HTML markup.
-
-:::info[Note]
-
-This function does not interact with the DOM. It does not load fonts or
-inject stylesheets in the document. It can safely be used on the server side.
-:::
-
-To get the output of this function to correctly display
-in a document, use the mathlive static style sheet by adding the following
-to the `<head>` of the document:
-
-```html
-<link
- rel="stylesheet"
- href="https://cdn.jsdelivr.net/npm/mathlive/mathlive-static.css"
-/>
-```
-
-or
-
-```html
-<link
- rel="stylesheet"
- href="https://unpkg.com/mathlive/mathlive-static.css"
-/>
-```
-
-##### text
-
-`string`
-
-A string of valid LaTeX. It does not have to start
-with a mode token such as `$$` or `\(`.
-
-##### options?
-
-`Partial`\<[`LayoutOptions`](#layoutoptions)\>
-
-</MemberCard>
-
-<MemberCard>
-
-### convertLatexToMathMl() {#convertlatextomathml}
-
-```ts
-function convertLatexToMathMl(latex, options): string
-```
-
-Convert a LaTeX string to a string of MathML markup.
-
-##### latex
-
-`string`
-
-A string of valid LaTeX. It does not have to start
-with a mode token such as a `$$` or `\(`.
-
-##### options?
-
-###### generateID?
-
-`boolean`
-
-If true, add an `"extid"` attribute
-to the MathML nodes with a value matching the `atomID`. This can be used
-to map items on the screen with their MathML representation or vice-versa.
-
-</MemberCard>
-
-<MemberCard>
-
-### convertLatexToSpeakableText() {#convertlatextospeakabletext}
-
-```ts
-function convertLatexToSpeakableText(latex): string
-```
-
-Convert a LaTeX string to a textual representation ready to be spoken
-
-##### latex
-
-`string`
-
-A string of valid LaTeX. It does not have to start
-with a mode token such as a `$$` or `\(`.
-
-#### Example
-
-```ts
-console.log(convertLatexToSpeakableText('\\frac{1}{2}'));
-// 'half'
-```
-
-</MemberCard>
-
-<MemberCard>
-
-### validateLatex() {#validatelatex}
-
-```ts
-function validateLatex(s, options?): LatexSyntaxError[]
-```
-
-Check if a string of LaTeX is valid and return an array of syntax errors.
-
-##### s
-
-`string`
-
-##### options?
-
-`Pick`\<[`LayoutOptions`](#layoutoptions), `"macros"`\>
-
-</MemberCard>
-
 ## MathJSON
 
 <MemberCard>
@@ -16210,7 +15677,7 @@ const version: {
 };
 ```
 
-Current version: `0.111.4`
+Current version: `0.112.1`
 
 The version string of the SDK using the [semver](https://semver.org/) convention:
 

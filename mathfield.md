@@ -548,9 +548,13 @@ div.figure {
 
 </div>
 
+<ReadMore path="/mathfield/guides/getting-started/">
+**Add a mathfield to your page** and read the LaTeX as you type <Icon name="chevron-right-bold" />
+</ReadMore>
+
 <GraphPaperBanner />
 
-<h2>Why MathField?</h2>
+<h2>Why MathLive?</h2>
 
 <div id="features-section">
 
@@ -559,7 +563,7 @@ div.figure {
     <div className="figure" style={{marginBottom: "2em"}}>
       <img src="/img/mathfield/loop-eqn.png"/>
     </div>
-    <p>The gold standard, for beautiful math typesetting.</p>
+    <p>Enter formulas with familiar LaTeX commands.</p>
     <p>Mathfields support <strong>800 LaTeX commands</strong>.</p>
     <div><a href="/mathfield/reference/commands/"><button>Learn More</button></a></div>
   </div>
@@ -570,7 +574,7 @@ div.figure {
     <div className="figure" style={{marginBottom: "2em"}}>
       <img src="/img/mathfield/virtualKeyboard.png"/>
     </div>
-    <p>Fully <strong>customizable</strong> and makes math input easy on <strong>desktop and mobile</strong>.</p>
+    <p><strong>Customize</strong> the keys for your students on <strong>desktop and mobile</strong>.</p>
     <div><a href="/mathfield/virtual-keyboard/"><button>Learn More</button></a></div>
   </div>
 
@@ -580,7 +584,7 @@ div.figure {
     <div>
       <svg style={{width:"8rem", height: "8rem", marginBottom: "2rem"}} ><use role="none" xlinkHref="/icons.svg#github"></use></svg>
     </div>
-    <p>MathField is an <strong>open source</strong> project available on GitHub. Contributions are welcome.</p>
+    <p>MathLive is an <strong>open source</strong> project available on GitHub. Contributions are welcome.</p>
     <div><a href="https://github.com/arnog/mathlive"><button>View on GitHub</button></a></div>
     <p>Individuals and commercial partners are encouraged to <a href="https://paypal.me/arnogourdol">support financially</a> the project.</p>
     <div><a href="https://paypal.me/arnogourdol"><button>Donate with PayPal</button></a></div>
@@ -590,7 +594,7 @@ div.figure {
 
 </div>
 
-<h2>What Can You Do with MathField?</h2>
+<h2>What Can You Do with MathLive?</h2>
 
 <div id="use-cases-section">
   <div className="use-case">
@@ -600,7 +604,7 @@ div.figure {
 
       ### E-Learning Made Engaging
 
-      Enable interactive math quizzes, exercises, and problem-solving tools that check answers in real-time
+      Build math quizzes and exercises that check answers as students type.
       
       <ReadMore path="/tutorials/simple-quiz/">
       Read this step-by-step tutorial to build a **simple quiz** <Icon name="chevron-right-bold" />
@@ -635,7 +639,7 @@ div.figure {
 
     ### Interactive Online Calculators
 
-    <p>Build real-time calculators that evaluate math expressions dynamically</p>
+    <p>Build calculators that evaluate expressions as you type.</p>
     
     <ReadMore path="https://epsil.dev/compute-engine/guides/numeric-evaluation/" >
     Use the <strong>Compute Engine</strong> to evaluate the user's input<Icon name="chevron-right-bold" />
@@ -650,7 +654,11 @@ div.figure {
 
     ### Beautiful Math Documentation
 
-    Embed math seamlessly in **blogs**, **wikis**, and **papers**, ensuring clarity and readability
+    Display formulas in **blogs**, **wikis**, and **papers**.
+
+    <ReadMore path="/mathfield/guides/static/">
+    Render **static formulas** <Icon name="chevron-right-bold" />
+    </ReadMore>
   </div>
 </div>
 
