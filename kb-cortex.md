@@ -54878,9 +54878,10 @@ reversed(f(x, f(y, z)))
 When the body makes the same recursive call twice, as in
 `r(rest(l), x) + g(r(rest(l), x))`, the call runs once and the two places share
 its value. The length of the written value can still double at each level. Equal
-calls are not shared when the body assigns a variable, declares a local or has
-another effect, nor when an argument is a function literal or a dictionary: make
-the call once there, with `let q = r(rest(l), x)`, and use `q` twice.
+calls are not shared when the body changes a variable outside it or has another
+effect, when it makes a function that changes a local, nor when an argument is a
+function literal or a dictionary: make the call once there, with
+`let q = r(rest(l), x)`, and use `q` twice.
 
 A recursion that passes such a symbol on, and only counts down a number, is not
 written out when its value grows at each level: the call stays as written. Give
@@ -71507,6 +71508,8 @@ the order of the unknowns. Linear systems are solved exactly.
 // ➔ [[(2, 1)],[2,-2]]
 ```
 
+[See where the two lines meet at (2, 1).](https://graph-paper.io/new?utm_source=epsil.dev&utm_medium=referral&utm_campaign=docs&utm_content=systems#json=%7B%22title%22%3A%22Where%20the%20two%20lines%20meet%22%2C%22series%22%3A%5B%7B%22type%22%3A%22line%22%2C%22fn%22%3A%223-x%22%7D%2C%7B%22type%22%3A%22line%22%2C%22fn%22%3A%22x-1%22%7D%2C%7B%22type%22%3A%22scatter%22%2C%22x%22%3A%5B2%5D%2C%22y%22%3A%5B1%5D%7D%5D%7D)
+
 **A domain.** An unknown can be restricted to a domain, `x in 1..1000` or
 `x in interval(a, b)`. The equation is solved symbolically, and its solutions
 are filtered to the domain. A periodic family gives every member in the
@@ -71521,6 +71524,8 @@ solve(x^2 - 5x == -6, x in 1..1000)
 solve(x^3 + y^3 == 1729, x in 1..12, y in 1..12)
 // ➔ [(1, 12),(9, 10),(10, 9),(12, 1)]
 ```
+
+[Find the two zeros of the quadratic on the x-axis.](https://graph-paper.io/new?utm_source=epsil.dev&utm_medium=referral&utm_campaign=docs&utm_content=solve#json=%7B%22title%22%3A%22Roots%20of%20a%20quadratic%22%2C%22series%22%3A%5B%7B%22type%22%3A%22line%22%2C%22fn%22%3A%22x%5E2-5x%2B6%22%7D%2C%7B%22type%22%3A%22scatter%22%2C%22x%22%3A%5B2%2C3%5D%2C%22y%22%3A%5B0%2C0%5D%7D%5D%2C%22domain%22%3A%7B%22x%22%3A%7B%22range%22%3A%5B-1%2C6%5D%7D%2C%22y%22%3A%7B%22range%22%3A%5B-1%2C4%5D%7D%7D%7D)
 
 **Integer equations** are solved symbolically when every unknown ranges over
 integers: linear equations in any number of unknowns, Pell equations
@@ -72694,7 +72699,7 @@ Counters are per-frame, so a nested frame does not perturb its parent's subseque
 
 Outside any frame, draws are live (non-deterministic).
 
-A lazy collection (a comprehension, a `map`) draws when it is read, which can be after the frame has ended: read it inside the frame to replay it, `withRandomSeed(42, listFrom([random(1..6) for k in 1..5]))`.
+A finite collection (a comprehension, a `map`) draws inside the frame, so it replays. An endless one draws when it is read, which can be after the frame has ended: take its elements inside the frame, `withRandomSeed(42, take(map(k => random(1..6), 1..oo), 5))`.
 
 ```epsil
 withRandomSeed(42, [random(1..6), random(1..6), random(1..6)])
@@ -82462,6 +82467,8 @@ abs(1 + i) * e^(i * argument(1 + i))
 // ➔ (1 + i)
 ```
 
+[Explore how color shows the argument of a complex number.](https://graph-paper.io/showcase/en/domain-coloring?utm_source=epsil.dev&utm_medium=referral&utm_campaign=docs&utm_content=complex)
+
 ## Definitions
 
 Each definition is listed under its Epsil spelling (the MathJSON name when
@@ -86105,6 +86112,8 @@ simplify(sin(3x) - (3sin(x) - 4sin(x)^3))
 
 ## Trigonometric functions
 
+[Change the amplitude, frequency and phase of a sine wave.](https://graph-paper.io/new?utm_source=epsil.dev&utm_medium=referral&utm_campaign=docs&utm_content=trigonometry#json=%7B%22title%22%3A%22Amplitude%2C%20frequency%20and%20phase%22%2C%22variables%22%3A%5B%7B%22name%22%3A%22a%22%2C%22value%22%3A%221%22%2C%22domain%22%3A%7B%22type%22%3A%22range%22%2C%22min%22%3A%220%22%2C%22max%22%3A%223%22%7D%7D%2C%7B%22name%22%3A%22b%22%2C%22value%22%3A%221%22%2C%22domain%22%3A%7B%22type%22%3A%22range%22%2C%22min%22%3A%220%22%2C%22max%22%3A%225%22%7D%7D%2C%7B%22name%22%3A%22c%22%2C%22value%22%3A%220%22%2C%22domain%22%3A%7B%22type%22%3A%22range%22%2C%22min%22%3A%22-%5C%5Cpi%22%2C%22max%22%3A%22%5C%5Cpi%22%7D%7D%5D%2C%22series%22%3A%5B%7B%22type%22%3A%22line%22%2C%22fn%22%3A%22a%5C%5Csin(bx%2Bc)%22%7D%5D%2C%22domain%22%3A%7B%22x%22%3A%7B%22range%22%3A%5B-7%2C7%5D%7D%2C%22y%22%3A%7B%22range%22%3A%5B-3.5%2C3.5%5D%7D%7D%7D)
+
 ### Complex values
 
 With `N`, an inverse circular or inverse hyperbolic function returns its
@@ -87508,6 +87517,8 @@ D(x^5, [x, -1])
 // ➔ error: Expected positive integer at `-1`
 ```
 
+[Slide a point along the cubic and watch the tangent turn.](https://graph-paper.io/new?utm_source=epsil.dev&utm_medium=referral&utm_campaign=docs&utm_content=derivative#json=%7B%22title%22%3A%22Tangent%20to%20a%20cubic%22%2C%22variables%22%3A%5B%7B%22name%22%3A%22a%22%2C%22value%22%3A%221%22%2C%22domain%22%3A%7B%22type%22%3A%22range%22%2C%22min%22%3A%22-2%22%2C%22max%22%3A%222%22%7D%7D%5D%2C%22series%22%3A%5B%7B%22type%22%3A%22line%22%2C%22fn%22%3A%22x%5E3%22%7D%2C%7B%22type%22%3A%22line%22%2C%22fn%22%3A%22a%5E3%20%2B%203a%5E2(x-a)%22%7D%2C%7B%22type%22%3A%22scatter%22%2C%22fn%22%3A%22(a%2Ca%5E3)%22%7D%5D%7D)
+
 The derivative of a call of an **unknown** function stays symbolic: the
 partial derivative with respect to each argument is a multi-index
 `derivative`.
@@ -87898,6 +87909,8 @@ integrate(x^2 + y^2, (y, 1, 3), (x, 0, 2))
 [integrate(x * y, (y, 0, 1), (x, 0, 2y)), integrate(y^2, y, 0, pi)]
 // ➔ [1/2,1/3 * pi^3]
 ```
+
+[See the shaded area under the parabola from 0 to 2.](https://graph-paper.io/new?utm_source=epsil.dev&utm_medium=referral&utm_campaign=docs&utm_content=integral#json=%7B%22title%22%3A%22Area%20under%20the%20parabola%22%2C%22series%22%3A%5B%7B%22type%22%3A%22line%22%2C%22fn%22%3A%22x%5E2%22%2C%22domain%22%3A%5B0%2C2%5D%2C%22fill%22%3A%7B%22to%22%3A%22zero%22%2C%22opacity%22%3A0.35%7D%7D%5D%2C%22domain%22%3A%7B%22x%22%3A%7B%22range%22%3A%5B-1%2C3%5D%7D%2C%22y%22%3A%7B%22range%22%3A%5B-1%2C5%5D%7D%7D%7D)
 
 A function with no antiderivative in closed form gives an unevaluated
 integral. Use `nIntegrate`, or `N`, for its value.
@@ -97829,12 +97842,12 @@ Nonlinear least-squares fit of a model to data. FindFit(data, model, params, var
 
 ```epsil
 findFit([(0, 1), (1, 3), (2, 5)], a * x + b, [a, b], [x])
-// ➔ {"parameters": {"a": 1.9999999983899441, "b": 1.0000000020700244}, "converged": true, "residualNorm": 2.4123168032968065e-9, "iterations": 3, "standardErrors": {"a": 1.7057655699814258e-9, "b": 2.202133881690689e-9}, "covariance": [[2.9096361797340587e-18,-2.9096361797340587e-18],[-2.9096361797340587e-18,4.849393632890102e-18]], "rSquared": 1}
+// ➔ {"parameters": {"a": 2, "b": 1}, "converged": true, "residualNorm": 0, "iterations": 4, "standardErrors": {"a": 0, "b": 0}, "covariance": [[0,0],[0,0]], "rSquared": 1}
 ```
 
 ```epsil
 findFit([1, 3, 5], a * x + b, [(a, 1), b], [x])
-// ➔ {"parameters": {"a": 1.9999999999572358, "b": -0.9999999999076185}, "converged": true, "residualNorm": 6.163184317732835e-11, "iterations": 4, "standardErrors": {"a": 4.358029424771468e-11, "b": 9.414419552658487e-11}, "covariance": [[1.8992420467173935e-21,-3.798484093434787e-21],[-3.798484093434787e-21,8.863129551347842e-21]], "rSquared": 1}
+// ➔ {"parameters": {"a": 2, "b": -1.0000000000000002}, "converged": true, "residualNorm": 2.220446049250313e-16, "iterations": 5, "standardErrors": {"a": 1.5700924586837734e-16, "b": 3.3917873657517315e-16}, "covariance": [[2.4651903288156567e-32,-4.9303806576313134e-32],[-4.9303806576313134e-32,1.150422153447307e-31]], "rSquared": 1}
 ```
 
 The **nonlinear least-squares fit** of a model to data. The result is a

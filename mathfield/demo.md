@@ -197,8 +197,9 @@ body.glyphs .if-glyphs, body:not(.glyphs) .if-not-glyphs {
 `}</style>
 
 
-import { createElement, useEffect, useRef } from 'react';
+import { createElement, Fragment, useEffect, useRef, useState } from 'react';
 import ErrorBoundary from '@site/src/components/ErrorBoundary';
+import GraphPaperLink from '@site/src/components/GraphPaperLink';
 
 export function MathfieldDemo({children}) {
   const INDENT = '  ';
@@ -519,6 +520,7 @@ export function MathfieldDemo({children}) {
   }
 
   const field = useRef(null);
+  const [formula, setFormula] = useState(children);
   useEffect(() => {
     const mf = field.current;
     const latex = document.getElementById('latex');
@@ -527,6 +529,7 @@ export function MathfieldDemo({children}) {
     const output = document.getElementById('result');
     let ce;
     function update() {
+      setFormula(mf.value);
       section.classList.remove('is-visible');
       if (!window.ComputeEngine?.ComputeEngine) {
         json.textContent = 'The Compute Engine is not available.';
@@ -573,11 +576,14 @@ export function MathfieldDemo({children}) {
     };
   }, []);
 
-  return createElement('math-field', {
-    ref: field,
-    'aria-label': 'Formula',
-    value: children
-  });
+  return createElement(Fragment, null,
+    createElement('math-field', {
+      ref: field,
+      'aria-label': 'Formula',
+      value: children
+    }),
+    createElement(GraphPaperLink, { topic: 'mathfield-demo', latex: formula })
+  );
 }
 
 

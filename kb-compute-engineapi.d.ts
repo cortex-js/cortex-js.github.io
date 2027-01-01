@@ -38370,6 +38370,11 @@ export declare function betaRegularizedOutside(x: number, a: number, b: number):
  * Least Squares Problems"). Box constraints are handled by projection: the
  * trial point `θ+δ` is clamped to `[lo, hi]` and convergence is tested on the
  * PROJECTED gradient, so a minimizer pressed against an active bound converges.
+ *
+ * Where a least-squares fit stops, the undamped step of the linear problem,
+ * from an orthogonal factorization of `J` (`gaussNewtonStep`), decides
+ * whether the point is a minimum: the damped steps and the gradient say
+ * little when the columns of `J` are almost dependent.
  */
 import { type Steps } from '../../common/cooperative-steps.js';
 export interface LMResult {
@@ -38386,7 +38391,8 @@ export interface LMResult {
     /**
      * The solver's own stop test passed at the returned point: the projected
      * gradient is below `gradTol`, or an accepted improving step was negligible
-     * (`stepTol`), or every parameter is blocked at a bound, or the solve was
+     * (`stepTol`), or every parameter is blocked at a bound, or the undamped
+     * step of a fit gains nothing (`NEGLIGIBLE_FIT_GAIN`), or the solve was
      * within its tolerance and an accepted step moved every parameter by less
      * than the precision the tolerance determines it to, with the cost at its
      * rounding floor (`toleranceStalled` in the loop). This is a stationary
@@ -81637,7 +81643,9 @@ export declare function substituteParameters(ce: Expression['engine'], body: Exp
  * - a local name that is still in an expression after the substitution: a
  *   local read before it is assigned, a name read before it is declared,
  *   or a local function called by name (`subs()` replaces symbols, not the
- *   name of a called function);
+ *   name of a called function). The initial value of a local reads the
+ *   enclosing scope, so `Block(Declare(w, {"value" -> w·x}), w)` has the value
+ *   `w·x`, where `w` is the outer variable;
  * - an assigned value that is not pure (`Random()`): substituting it into
  *   each use would evaluate it more than once;
  * - an assigned value other than a literal or a symbol that no later statement
@@ -110383,7 +110391,7 @@ export declare function machineRuntime(math?: Record<string, (...args: unknown[]
     };
     Join: (...xs: unknown[]) => string | unknown[];
     Flatten: (xs: unknown[], depth?: number) => unknown[];
-    Repeat: (value: unknown, count: number) => unknown[];
+    Repeat(value: unknown, count: number, pure?: boolean): unknown[];
     Ordering(xs: string | unknown[], order?: ((xs: unknown) => string | unknown[]) & {
         key: (...args: unknown[]) => unknown;
         descending: boolean;
@@ -110766,7 +110774,7 @@ type Plan = ReturnType<typeof verifyMachinePlan>;
 /** Try the enclosing computation first. Only scalar reads cross its
  * boundary. Every write must target a local declared inside this slice.
  * A refusal leaves the structured walk free to try smaller children. */
-export declare function numericalSlice(engine: () => ComputeEngine, plan: Plan, root: Node, env: ReadonlyMap<string | number, string>, host?: HostPlan, selection?: ReturnType<typeof machineSelection>): string | undefined;
+export declare function numericalSlice(engine: () => ComputeEngine, plan: Plan, root: Node, env: ReadonlyMap<string | number, string>, host?: HostPlan, selection?: ReturnType<typeof machineSelection>, helper?: Node): string | undefined;
 export {};
 import type { MathJsonExpression } from '../math-json/types.js';
 import type { ParsingDiagnostic } from './diagnostics.js';
@@ -110905,9 +110913,11 @@ export declare function rewritePlan(sites: ReadonlyMap<Node, Node>, statements: 
         projections: Map<Node, Node>;
         points: Map<Node, Node[]>;
     };
+    modelHelpers: Map<Node, Node>;
     rewrite?: undefined;
 } | {
     points: Map<Node, Point>;
+    modelHelpers: Map<Node, Node>;
     native: (x: Node) => boolean;
     outputs: Set<Node>;
     recurrences: {
@@ -111302,7 +111312,7 @@ import { type IndexedRules } from './machine-rule-lists.js';
 export type Slice = number | {
     kernel: number;
 } | Slice[];
-export declare function planFormulas(statements: Node[], facts: KernelFacts, layouts: PointLayouts, engine: Expression['engine'], { points: replacements, rewrite, native, outputs, recurrences, }: ReturnType<typeof rewritePlan>): {
+export declare function planFormulas(statements: Node[], facts: KernelFacts, layouts: PointLayouts, engine: Expression['engine'], { points: replacements, modelHelpers, rewrite, native, outputs, recurrences, }: ReturnType<typeof rewritePlan>): {
     outputs: Set<Node>;
     native: (x: Node) => boolean;
     rewrite: {
@@ -112348,7 +112358,7 @@ export declare function lowerMachineProgram(names: string[], plan: ReturnType<ty
         };
         Join: (...xs: unknown[]) => string | unknown[];
         Flatten: (xs: unknown[], depth?: number) => unknown[];
-        Repeat: (value: unknown, count: number) => unknown[];
+        Repeat(value: unknown, count: number, pure?: boolean): unknown[];
         Ordering(xs: string | unknown[], order?: ((xs: unknown) => string | unknown[]) & {
             key: (...args: unknown[]) => unknown;
             descending: boolean;
@@ -112944,6 +112954,7 @@ export declare function polynomialProvider(coordinates: ReadonlyMap<number, stri
     };
 };
 export {};
+export declare const MAX_LISTED_SIZE = 10000;
 type Sequence = unknown[] | string;
 type Callback = (...args: unknown[]) => unknown;
 type Span = {
@@ -113051,7 +113062,7 @@ export declare const ordinaryCollections: {
         };
         Join: (...xs: unknown[]) => string | unknown[];
         Flatten: typeof flatten;
-        Repeat: (value: unknown, count: number) => unknown[];
+        Repeat(value: unknown, count: number, pure?: boolean): unknown[];
         Ordering(xs: Sequence, order?: ((xs: unknown) => Sequence) & {
             key: Callback;
             descending: boolean;
@@ -113127,7 +113138,7 @@ export declare const characterCollections: {
         };
         Join: (...xs: unknown[]) => string | unknown[];
         Flatten: typeof flatten;
-        Repeat: (value: unknown, count: number) => unknown[];
+        Repeat(value: unknown, count: number, pure?: boolean): unknown[];
         Ordering(xs: Sequence, order?: ((xs: unknown) => Sequence) & {
             key: Callback;
             descending: boolean;
@@ -113203,7 +113214,7 @@ export declare const { machineLists, machineGrouping }: {
         };
         Join: (...xs: unknown[]) => string | unknown[];
         Flatten: typeof flatten;
-        Repeat: (value: unknown, count: number) => unknown[];
+        Repeat(value: unknown, count: number, pure?: boolean): unknown[];
         Ordering(xs: Sequence, order?: ((xs: unknown) => Sequence) & {
             key: Callback;
             descending: boolean;
