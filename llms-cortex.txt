@@ -1193,6 +1193,12 @@ ce.box(['D', ['Power', 'x', 2]]).evaluate().print();
 // ➔ (x) => 2x
 ```
 
+A limit at a list of points pairs the points with the entries of a list
+parameter. In Epsil, with `let p = [1, 2]`, the expression
+`limit(p*t, t, [3, 5])` gives `[3, 10]`. A list of formulas written
+explicitly asks for each formula at all the points. For example,
+`limit([t, 2*t], t, [3, 5])` gives `[[3, 5], [6, 10]]`.
+
 The bounds of an integral are not in the scope of its variable. With `x` set to
 `5`, `\int_0^x x \,dx` is `25/2`. In a double integral, the inner bound can contain
 the outer variable, also in the value of a name or in a function:
@@ -1204,6 +1210,12 @@ ce.box(['Integrate', ['Function', 1, 'x', 'y'],
 ]).evaluate().print();
 // ➔ 1/2
 ```
+
+A nested improper integral preserves the direction of divergence. For example,
+integrating `y/x` first over `0 ≤ x ≤ 1` and then over `0 ≤ y ≤ 1` gives
+positive infinity with both `.evaluate()` and `.N()`. Reversing the outer
+bounds gives negative infinity. With outer bounds `−1 ≤ y ≤ 2`, the inner
+integral takes both signs of infinity and the result is `NaN`.
 
 The other names of the formula have their values. With `a := 3`, the derivative of
 `a·x²` with respect to `x` is `6x`.
@@ -2313,7 +2325,7 @@ that require evaluation, such as `\sin(\pi)`.
 
 The argument of the `subs()` function is an object literal. Each key/value 
 pair is a symbol and the value to be substituted with. The value can be either
-a number or a expression.
+a number or an expression.
 
 ```js
 
@@ -2339,6 +2351,19 @@ of a number: `["D", ["Power", "x", 2], "x"]` with `x` replaced by `3` is
 `\left.\left(\frac{d}{dx}x^2\right)\right|_{x=3}` (an `EvaluateAt`
 expression), which evaluates to `6`. The replacement of any other symbol is
 put inside the derivative before it is computed.
+
+Inside a match case, a capture belongs to the case's guard and body. For
+example, replacing `x` with `5` and `y` with `2` in the following expression
+gives `5`, because the pattern captured `3` as `x`.
+
+```js
+const m = ce.expr(["Match", 3, ["MatchCase", "_x", ["Add", "x", "y"]]]);
+m.subs({ x: 5, y: 2 }).evaluate().json; // 5
+```
+
+In a block, an eager initializer reads the enclosing binding before the
+declaration introduces its local. In `{ let x = x + 1; x^2 }`, substituting
+`5` for the free `x` gives `36`.
 
 ## Other Symbolic Manipulation
 
@@ -2523,6 +2548,11 @@ The numeric value of an `Arctan2` with exact operands is the exact angle in the
 unit, rounded once: in degree mode, `\arg(i)` and `\operatorname{Arctan2}(1, 0)`
 give `90` under `N()`. Hyperbolic functions and their inverses are **not** affected: their argument
 is a dimensionless number, not an angle.
+
+The special functions `FresnelS`, `FresnelC`, `SinIntegral` and `CosIntegral`
+use radians in every angular unit. Their symbolic derivatives convert the
+angle passed to sine or cosine so that changing the unit leaves the value
+of the derivative unchanged.
 
 Compiled functions honor the angular unit as well: with
 `ce.angularUnit = "deg"`, `ce.compile("\\sin(x)")` returns a function that
@@ -4919,6 +4949,13 @@ ce.assign("n", 4); // throws TypeCompatibilityError
 
 The failed assignment leaves `n` holding `"abc"`. Evaluating a MathJSON
 `Assign` expression reports an `incompatible-type` error in the result.
+
+Assigning an `Error` value stores the error, including in a typed variable.
+A later assignment of a value of the declared type replaces it. For a list
+or tuple with a failed element, the declared type still checks the shape and
+the successful elements. A packed numeric array reports a failed cell write and
+retains the previous number in its live buffer. An expression-backed array
+can store the error in that cell.
 
 **If both kinds of value are intentional**, declare a union before the first
 assignment. In a fresh scope, write
@@ -9620,6 +9657,7 @@ console.log(parse("3\\frac{1}{4}").toLatex({
 In addition, the keys `applyFunctionStyle`, `groupStyle`, `powerStyle`, 
 `rootStyle`, `fractionStyle`, `logicStyle`, `numericSetStyle`,
 `absoluteValueStyle`, `differentialSpaceStyle`, `openIntervalStyle`,
+`intervalSeparatorStyle`,
 `inequalityStyle`, `emptySetStyle` and `impliesStyle`
 can be used to customize the serialization of specific types of expressions.
 
@@ -9709,11 +9747,16 @@ console.log(parse("\\sqrt{2}").toLatex({
 }));
 ```
 
-|              |     |     |
-| :----------- | :-- | :-- |
-| `"radical"`  |     |     |
-| `"quotient"` |     |     |
-| `"solidus"`  |     |     |
+To serialize the square root of $-4$ before it simplifies to $2i$, keep its
+written form with `ce.box(["Sqrt", -4], { canonical: false })`. Calling
+`.toLatex({ rootStyle: "solidus" })` on that expression gives
+`(-4)^{1/2}`. Both exponent styles enclose the negative base in parentheses.
+
+| `rootStyle`  | LaTeX                  |
+| :----------- | :--------------------- |
+| `"radical"`  | `\sqrt{-4}`            |
+| `"quotient"` | `(-4)^{\frac{1}{2}}`   |
+| `"solidus"`  | `(-4)^{1/2}`           |
 
 #### Fraction
 
@@ -9841,10 +9884,10 @@ console.log(parse("\\int \\sin x\\,dx").toLatex({
 | `"thin-space"` (default) | `\int\!\sin(x)\, \differentialD x` |
 | `"none"`                 | `\int\!\sin(x) \differentialD x`    |
 
-#### Open Interval
+#### Interval
 
-**To write an open interval with reversed brackets** (the ISO 80000-2
-notation), use the `openIntervalStyle` style option handler.
+**To write an open or half-open interval with reversed brackets** (the ISO
+80000-2 notation), use the `openIntervalStyle` style option handler.
 
 ```js
 console.log(parse("x \\in (a, b)").toLatex({
@@ -9852,15 +9895,29 @@ console.log(parse("x \\in (a, b)").toLatex({
 }));
 ```
 
-| Value                     |                           |
-| :------------------------ | :------------------------ |
-| `"parentheses"` (default) | `x\in\lparen a, b\rparen` |
-| `"reversed-brackets"`     | `x\in\rbrack a, b\lbrack` |
+| Value                     |                           |                           |
+| :------------------------ | :------------------------ | :------------------------ |
+| `"parentheses"` (default) | `x\in\lparen a, b\rparen` | `x\in\lbrack a, b\rparen` |
+| `"reversed-brackets"`     | `x\in\rbrack a, b\lbrack` | `x\in\lbrack a, b\lbrack` |
 
-A half-open interval keeps a parenthesis with either value: `(a, b]` is
-written `\lparen a, b\rbrack`. The forms `\rbrack a, b\lbrack` and `]a, b[`
-are read as an open interval. The half-open forms `]a, b]` and `[a, b[` are not
-read as intervals: they would be confused with a list.
+**To separate the bounds with a semicolon**, as is usual where the decimal
+separator is a comma, use the `intervalSeparatorStyle` style option.
+
+```js
+console.log(parse("x \\in [0.5, 1)").toLatex({
+  decimalSeparator: "{,}",
+  openIntervalStyle: "reversed-brackets",
+  intervalSeparatorStyle: "semicolon"
+}));
+```
+
+| Value               |                           |
+| :------------------ | :------------------------ |
+| `"comma"` (default) | `x\in\lbrack a, b\rbrack` |
+| `"semicolon"`       | `x\in\lbrack a; b\rbrack` |
+
+The parser reads all these forms, whatever the value of the options. The
+separator does not follow `decimalSeparator`: set both options.
 
 #### Inequality, Empty Set and Implication
 
@@ -11626,7 +11683,10 @@ ce.box(['Assign', ['At', 'a', 7], 1]).evaluate().json;
 
 ### The Cell Type and the Storage
 
-The cell type selects how the cells are stored.
+The cell type selects how the cells are stored. An expression-backed cell can
+hold an error or a value with a failed component when its successful parts
+fit the declared cell type. Assigning a failed value to a packed numeric
+cell reports the failure and leaves its previous bytes in the buffer.
 
 | Cell type | Storage |
 | :--- | :--- |
@@ -12484,6 +12544,10 @@ evaluated, as an argument of that type is: with `h` declared
 `(record{a: integer}) -> integer` and `y` declared `number`, `h({a: y})` is
 valid, gives `2` when `y` is `2`, and is an `incompatible-type` error when `y`
 is `1.5`.
+
+Collection operators apply the same parameter checks to their callbacks.
+With `function f(x: real) { 7 }`, mapping `f` over `[NaN, Missing]` gives
+`[7, 7]`.
 
 ## Generic Signatures
 
@@ -14563,6 +14627,10 @@ ce.type("meters").matches("number");  // ➔ false
 
 ### Equality of Nominal Values
 
+A constructed value compares unequal to `Nothing`. For example,
+`ce.expr(["Equal", ["point", 1, 2], "Nothing"]).evaluate()` returns
+`False` after the `point` declaration above.
+
 Two values built by the same constructor are equal when their arguments are;
 values built by different constructors — or a constructed value and a plain
 value of the same shape — are not:
@@ -16110,6 +16178,10 @@ expr.simplify().subs({ z: ce.expr(['Complex', 0, 4]) }).N().im;
 // ➔ -2.2831853071795867
 ```
 
+The base matters too. For positive $b$ other than 1, $\log_b(b^3)$
+simplifies to $3$. If you declare $b$ complex or assume $b < 0$, the
+engine preserves the principal value by keeping the power inside the logarithm.
+
 Logarithms are combined or split only when their arguments are known to be
 non-negative, because $\ln(x) + \ln(y)$ and $\ln(xy)$ differ for negative
 values. An argument counts as non-negative when it is a non-negative number, when
@@ -16226,6 +16298,10 @@ box(['Sqrt', ['Root', 'x', 3]]).simplify().latex;
 ```
 
 ## Trigonometric Simplification
+
+Both the default strategy and the Fu algorithm use `ce.angularUnit`.
+For example, $\sin(\pi+x)=-\sin(x)$ holds in radians. In degrees a half
+turn is 180, so the same simplification would change the value.
 
 Trigonometric expressions can be simplified using the Fu algorithm, a systematic
 approach based on the paper "Automated and readable simplification of
@@ -16880,6 +16956,39 @@ A `vars` entry that is not a read of the inputs object (for
 example `vars: { c: 'Math.PI' }`) is copied into the code as text, so the
 name it reads must exist where the code runs.
 
+### Inputs That Change at Each Call: `sampled` and `prepare()`
+
+A plot calls the compiled function at many points, and a slider keeps its value
+for all of them. Name the inputs that change at each call in `sampled`. The
+result then has `prepare()`, which takes the other inputs and gives a function
+of the sampled ones:
+
+```javascript
+const f = compile(ce.parse('y - \\sum_{k=1}^{s} k^2'), { sampled: ['y'] });
+
+const at = f.prepare({ s: 10 }); // when `s` changes
+at({ y: 400 });
+// ➔ 15
+at({ y: 385 });
+// ➔ 0
+```
+
+The function that `prepare()` gives computes the sum once, at its first use.
+`f.run({ s: 10, y: 400 })` gives the same value and computes the sum at each
+call. A part that a condition guards is computed only when the condition needs
+it. A part that draws a random number is computed at each call.
+
+- Call `prepare()` again when an input that is not sampled changes. Do not
+  change a list that you gave to `prepare()` in place.
+- `prepare()` is on the result of an expression, for the targets `javascript`
+  and `interval-js`, also when nothing can be kept or the compilation declined.
+  A compiled function (`calling: 'lambda'`) does not have it.
+- `broadcast()` and `broadcastAsync()` compute such a part once in each batch
+  (or slice of it) when the columns and the index axes are sampled inputs.
+- To run stored code, use `loadPrepared(result)` of `createJavaScriptRuntime()`
+  or `createIntervalRuntime()` in place of `load(result)`, and store the field
+  `sampled` of the result.
+
 ### Evaluating Many Points at Once: `broadcast()`
 
 A plotter samples a function once per pixel column, or once per cell of an
@@ -17277,6 +17386,11 @@ pass on every machine. To get a time limit, measure the cost of a pass.
   the GLSL Target Compiles: `canCompile()`").
 - A `Sum` or `Product` over the budget gives `NaN` and does not throw. On
   `interval-js` it gives the `entire` interval.
+  JavaScript can reuse the previous sum when a list comprehension sums
+  from 1 to each successive index, including through a small user function.
+  The budget still applies to each sum's full range. For example, summing
+  the integers from 1 to each index in `[1, 2, 3, 4]` with a budget of
+  2 gives `[1, 3, NaN, NaN]`.
 - On `interval-js`, a `Loop` over a `Range` of 2^32 elements or more gives the
   `entire` interval before its first pass, whatever the budget.
 
@@ -18257,6 +18371,17 @@ rounding.
 part of its type, for example `list<real^4>`.
 
 ### Densities and Distribution Functions
+
+JavaScript also compiles Student t quantiles. Write the distribution
+constructor in the expression. Both the degrees of freedom and the
+probability can come from inputs.
+
+```js
+ce.declare('nu', 'real');
+ce.declare('p', 'real');
+const quantile = compile(ce.expr(['Quantile', ['StudentTDistribution', 'nu'], 'p']));
+quantile.run({ nu: 3, p: 0.3 }); // approximately -0.584389727439819
+```
 
 `PDF` and `CDF` of a distribution compile to the closed form of the
 distribution. The parameters and the point can be inputs.
@@ -19962,6 +20087,10 @@ total((3,4))
 
 The call gives `7`. The compiler checks the required fields or
 tuple length and element types. The body must satisfy its declared result.
+For a result declared `tuple<integer, number>`, the compiler must establish
+that the first coordinate is an integer. A body that returns its numeric
+argument in that position can receive the exact fraction `3/2`, so the
+compiler declines the call.
 When calling a compiled function from JavaScript, pass each positional
 tuple as one array, such as `[3, 4]`. The caller must supply the declared
 length and element types. A free variable of type `pair` supplied through
@@ -22433,6 +22562,24 @@ A function's declared result is read the same way. A function declared
 its body on the real kernel under `strict`, and gives `NaN` outside the real
 domain. Under `mode: 'complex'` such a function declines, and `run()` uses the
 interpreter.
+
+In JavaScript's `complex` mode, a function whose result is inferred can
+return a point with a complex coordinate. For example, with a parameter
+`p: broadcastable<tuple<number, number, number>>`, the function
+`A(p) = (1, arccos(p.z))` has the inferred result `tuple<integer, number>`.
+At `p.z = 3`, `PointX(A(p))` gives `1`, and `PointY(A(p))` gives the
+complex value of `arccos(3)`. The call can also broadcast over a list of
+points.
+
+You can also declare `-> tuple<integer, number>` for `A`. The compiler
+checks each coordinate against its declared type. Here the first
+coordinate is an integer, and the `number` slot accepts the complex
+result of `arccos(3)`.
+
+For a single point, a fixed coordinate can keep the type proved by the
+function body. If `double(t: real) = 2 * t`, then
+`double(PointX(A(p)))` compiles and gives `2` even when the other
+coordinate is complex.
 
 A function declared to return a `tensor` can compile when its body proves
 that the result is a flat list of real or integer values. A `tensor` input
@@ -26154,6 +26301,11 @@ ce.expr(['Diagonal', ['List', 1, 1, 1]]).evaluate();
 ```
 
 ## Matrix Computations
+
+A determinant, inverse, trace, or matrix rank returns the original error
+when a matrix cell has failed. A transpose moves the failed cell with its
+row and column. An element-wise product keeps the error in that cell and
+computes the other products.
 
 ### Determinant
 
@@ -35264,10 +35416,9 @@ readonly enforcesParameterAnnotations: boolean;
 ```
 
 True for a function literal whose parameter annotations are enforced at
-a call (at least one annotated parameter). Such a function admits an
-argument typed `missing | T` at boxing, and answers an
-`incompatible-type` error when the value is absent at a parameter whose
-annotation has no `missing` member.
+a call (at least one annotated parameter). For an argument typed
+`missing | T`, the annotation constrains T. The function binds
+`Missing` as supplied.
 
 ##### BoxedOperatorDefinition.resolvedPartiality
 
@@ -37607,8 +37758,16 @@ integral: `\int f(x)\, \differentialD x` or `\int f(x) \differentialD x`.
 type OpenIntervalStyle = "parentheses" | "reversed-brackets";
 ```
 
-The brackets of an open interval: parentheses, `(a, b)`, or reversed
-brackets, `]a, b[`. A half-open interval keeps its parenthesis, `(a, b]`.
+The delimiter at an open end of an interval: a parenthesis, `(a, b)` and
+`[a, b)`, or a reversed bracket, `]a, b[` and `[a, b[`.
+
+### IntervalSeparatorStyle
+
+```ts
+type IntervalSeparatorStyle = "comma" | "semicolon";
+```
+
+The separator between the bounds of an interval: `[a, b]` or `[a; b]`.
 
 ### InequalityStyle
 
@@ -37671,6 +37830,7 @@ type SerializeLatexOptions = NumberSerializationFormat & {
   absoluteValueStyle: StyleOption<AbsoluteValueStyle>;
   differentialSpaceStyle: StyleOption<DifferentialSpaceStyle>;
   openIntervalStyle: StyleOption<OpenIntervalStyle>;
+  intervalSeparatorStyle: StyleOption<IntervalSeparatorStyle>;
   inequalityStyle: StyleOption<InequalityStyle>;
   emptySetStyle: StyleOption<EmptySetStyle>;
   impliesStyle: StyleOption<ImpliesStyle>;
@@ -37860,17 +38020,29 @@ integral.
 openIntervalStyle: StyleOption<OpenIntervalStyle>;
 ```
 
-The brackets of an open interval.
+The delimiter at an open end of an interval.
 
-- `'parentheses'` (default): `x\in\lparen a, b\rparen`. An open interval
-  in a position where nothing else marks it as a set is written
-  `\rbrack a, b\lbrack`, since `(a, b)` reads back as a pair.
-- `'reversed-brackets'`: `x\in\rbrack a, b\lbrack` (the ISO 80000-2
-  notation).
+- `'parentheses'` (default): `x\in\lparen a, b\rparen`,
+  `x\in\lbrack a, b\rparen`. An open interval in a position where nothing
+  else marks it as a set is written `\rbrack a, b\lbrack`, since `(a, b)`
+  reads back as a pair.
+- `'reversed-brackets'`: `x\in\rbrack a, b\lbrack`,
+  `x\in\lbrack a, b\lbrack` (the ISO 80000-2 notation).
 
-Only a fully open interval gets reversed brackets. A half-open interval
-keeps its parenthesis with either value, `\lparen a, b\rbrack`:
-`\lbrack a, b\lbrack` would read as the start of a list.
+#### SerializeLatexOptions.intervalSeparatorStyle
+
+```ts
+intervalSeparatorStyle: StyleOption<IntervalSeparatorStyle>;
+```
+
+The separator between the bounds of an interval.
+
+- `'comma'` (default): `x\in\lbrack a, b\rbrack`
+- `'semicolon'`: `x\in\lbrack a; b\rbrack`, the usual notation where the
+  decimal separator is a comma.
+
+The function form `\mathrm{Interval}(a, b)`, used for a closed interval in
+a position where nothing else marks it as a set, keeps its comma.
 
 #### SerializeLatexOptions.inequalityStyle
 
@@ -38087,6 +38259,7 @@ type ResolvedSerializeLatexOptions = Omit<SerializeLatexOptions,
   | "absoluteValueStyle"
   | "differentialSpaceStyle"
   | "openIntervalStyle"
+  | "intervalSeparatorStyle"
   | "inequalityStyle"
   | "emptySetStyle"
   | "impliesStyle"
@@ -38118,6 +38291,7 @@ type ResolvedSerializeLatexOptions = Omit<SerializeLatexOptions,
   absoluteValueStyle: (expr, level) => AbsoluteValueStyle;
   differentialSpaceStyle: (expr, level) => DifferentialSpaceStyle;
   openIntervalStyle: (expr, level) => OpenIntervalStyle;
+  intervalSeparatorStyle: (expr, level) => IntervalSeparatorStyle;
   inequalityStyle: (expr, level) => InequalityStyle;
   emptySetStyle: (expr, level) => EmptySetStyle;
   impliesStyle: (expr, level) => ImpliesStyle;
@@ -49431,8 +49605,21 @@ The Compute Engine supports both American and ISO/European interval notation:
 | $[a, b)$ | `[a, b)` | `["Interval", a, ["Open", b]]` | Half-open (closed-open) |
 | $(a, b]$ | `(a, b]` | `["Interval", ["Open", a], b]` | Half-open (open-closed) |
 | $]a, b[$ | `]a, b[` | `["Interval", ["Open", a], ["Open", b]]` | Open interval (ISO notation) |
+| $[a, b[$ | `[a, b[` | `["Interval", a, ["Open", b]]` | Half-open (closed-open, ISO notation) |
+| $]a, b]$ | `]a, b]` | `["Interval", ["Open", a], b]` | Half-open (open-closed, ISO notation) |
 
 The `Open` wrapper indicates that an endpoint is excluded from the interval.
+
+A semicolon can separate the endpoints, as is usual where the decimal separator
+is a comma. It is accepted with any value of the `decimalSeparator` option:
+
+```js
+ce.parse(']0;1]').json;
+// ➔ ["Interval", ["Open", 0], 1]
+```
+
+After the second endpoint, a `[` that has a matching `]` starts an index or a
+list: `[a, b[1]]` is a list whose last element is `b[1]`.
 
 ### Delimiter Variants
 
@@ -49501,9 +49688,16 @@ ce.parse('x \\in [0, 1]').json;
 ce.parse('[0, 1] \\cup [2, 3]').json;
 // ➔ ["Union", ["Interval", 0, 1], ["Interval", 2, 3]]
 
+ce.parse('x \\in [0; 1]').json;
+// ➔ ["Element", "x", ["Interval", 0, 1]]
+
 // Standalone: [0, 1] remains a List for backward compatibility
 ce.parse('[0, 1]').json;
 // ➔ ["List", 0, 1]
+
+// Standalone: a semicolon separates the rows of a matrix
+ce.parse('[0; 1]').json;
+// ➔ ["List", ["List", 0], ["List", 1]]
 ```
 
 ### Interval Serialization
@@ -50233,7 +50427,7 @@ MCP server instead: `npx epsil --from latex -e '\int_0^1 x^2\,dx'` prints
 ## What the Compute Engine Is
 
 A symbolic and numeric math engine for JavaScript. It parses LaTeX into
-[MathJSON](https://cortexjs.io/math-json/), a JSON representation of math
+[MathJSON](https://epsil.dev/math-json/), a JSON representation of math
 (`["Add", "x", 1]`), and evaluates, simplifies, solves, differentiates,
 integrates and compiles expressions. It serializes back to LaTeX or MathJSON.
 
@@ -50533,7 +50727,7 @@ contract.
 | `@cortex-js/compute-engine/epsil-highlight` | syntax highlighting of Epsil source (a CodeMirror 6 stream parser), with no engine and no parser |
 
 The full API reference is at
-[cortexjs.io/compute-engine](https://cortexjs.io/compute-engine/). The
+[epsil.dev/compute-engine](https://epsil.dev/compute-engine/). The
 library functions and their MathJSON names are the same as in Epsil: the
 `epsil doc <name or keywords>` command, or the MCP `doc` tool, looks them up.
 
@@ -60558,6 +60752,21 @@ let z = "a" + 1
 // ➔ 5, with diagnostics for the invalid statement
 ```
 
+A tuple can hold a failed coordinate. Passing the tuple to a function preserves
+its other coordinates. For example, `(t => t[1])((2, numberFrom("bad")))` gives `2`. An
+operation that needs the failed coordinate, such as adding the tuple to
+`(1, 1)`, gives its error. A parameter type still checks the tuple's length
+and the types of its successful coordinates.
+
+A variable can store an error even when it has a declared type. After
+`let n: number = 4` and `n = numberFrom("bad")`, `isError(n)` gives
+`True` and the assignment reports the invalid number. Assigning a number
+to `n` again replaces the error. A list, tuple or dictionary can keep
+a failed element alongside its successful values. The successful parts
+still have to fit the declared type. Mutable arrays that store their
+cells in a native numeric buffer report a failed cell write and keep the
+previous number.
+
 A nested block or function body stops at its error instead of continuing its
 remaining statements. Cancellation stops the program; it is not an ordinary
 statement failure.
@@ -68631,7 +68840,7 @@ a letter: `["BaseForm", 42, 16]` is `\mathrm{2a}_{16}`.
 
 Evaluate a sequence of expressions in a local scope, **sequentially**. Each operand is evaluated in order; later operands observe side effects (`Assign`, `Declare`) of earlier operands. The block's value is the value of the last expression. Short-circuiting heads (`Return`, `Break`, `Continue`) terminate the sequence early.
 
-IMPORTANT — consumers translating *simultaneous* action tuples (e.g. Desmos `(a → 1, b → a + 1)` where `b` reads the *pre-action* `a`) must rewrite to a snapshot-then-commit Block: bind each RHS to a fresh temp first, then assign the temps to the LHS symbols. See https://cortexjs.io/compute-engine/reference/control-structures/ for the canonical recipe.
+IMPORTANT — consumers translating *simultaneous* action tuples (e.g. Desmos `(a → 1, b → a + 1)` where `b` reads the *pre-action* `a`) must rewrite to a snapshot-then-commit Block: bind each RHS to a fresh temp first, then assign the temps to the LHS symbols.
 
 In Epsil, a block is the `{ … }` after `if`, `else`, `for`, `while` and
 `function`, and `do { … }` in an expression. A block creates a scope: its
@@ -84135,7 +84344,7 @@ Interpret a notational expression as its mathematical meaning. In v1: a continua
 
 ```epsil
 interpret(1 + 2 + ContinuationPlaceholder + n)
-// ➔ sum_(k=1)^(n)(k)
+// ➔ sum(k, Limits(k, 1, n))
 ```
 
 `interpret` gives a meaning to a sum or product written with an ellipsis,
@@ -99863,7 +100072,8 @@ pi * radius^2
 representation of a value. An imaginary number is written with `i` (`2i`), or as
 a call, `complex(0, 2)`, when the program gives `i` another meaning. In the same
 way, a call of a library function is written `max(x, y)`, or `Max(x, y)` when the
-program gives `max` another meaning.
+program gives `max` another meaning. Symbolic sums, products, integrals and
+limits print as calls you can enter again, including their variables and bounds.
 
 ```bash
 $ npx epsil --epsil -e 'Sqrt(2) * x^2'

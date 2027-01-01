@@ -2996,7 +2996,7 @@ export type CallbackIncompatibility = {
  * rule 1 and unfolded here for arm collection; anything opaque (nominal
  * reference, negation, `unknown`, `any`, bare `function`) admits.
  */
-export declare function callbackIncompatibility(supply: Readonly<FunctionSignature>, operand: Readonly<Type>): CallbackIncompatibility | undefined;
+export declare function callbackIncompatibility(supply: Readonly<FunctionSignature>, operand: Readonly<Type>, admitsArgument?: (supplied: Type, parameter: Type) => boolean): CallbackIncompatibility | undefined;
 /**
  * True when the operand's declared arity range provably cannot accept `n`
  * arguments — the decline condition that routes the diagnostic to the
@@ -5461,6 +5461,14 @@ export declare function openDepthScalarArms(t: Type): Type | undefined;
  * a ragged list or a point. (ROADMAP CE-502.)
  */
 export declare function resolveTypeForCompiledLanes(t: Readonly<Type>): Type;
+/**
+ * The arms of the type `t`: the arms of a union, with each transparent
+ * alias unfolded (`resolveTypeAlias`), also an alias that is an arm of a
+ * union. With `U = real | list<real>`, the arms of `U | string` are
+ * `real`, `list<real>` and `string`. A cycle of aliases stops at the
+ * alias it meets again, which is then one arm.
+ */
+export declare function unionArms(t: Type, seen?: Set<Type>): Type[];
 import type { Type } from './types.js';
 type Tri = boolean | undefined;
 /**
@@ -11600,7 +11608,7 @@ export declare function visibleRecords(ce: ScopeHost & {
  * an imported member reaches serves that member only. */
 member?: string): readonly ProtocolRecord[];
 import { MathJsonSymbol } from '../math-json.js';
-import type { DictionaryInterface, BoxedDefinition, BoxedOperatorDefinition, BoxedValueDefinition, EvaluateOptions, Expression, ExpressionInput, IComputeEngine as ComputeEngine, Scope } from './global-types.js';
+import type { BoxedDefinition, BoxedOperatorDefinition, BoxedValueDefinition, EvaluateOptions, Expression, ExpressionInput, IComputeEngine as ComputeEngine, Scope } from './global-types.js';
 import type { EffectHandlers } from './types-effects.js';
 import type { ValueReads } from './boxed-expression/literal-reads.js';
 import type { Type } from '../common/type/types.js';
@@ -11613,10 +11621,6 @@ type ValidateArgumentsFn = (ce: ComputeEngine, ops: ReadonlyArray<Expression>, s
     mapElement?: boolean;
 }) => ReadonlyArray<Expression> | null;
 export declare function _setValidateArguments(fn: ValidateArgumentsFn): void;
-/** `failedDictionaryCouldFit()` of `boxed-expression/validate.ts`, set the
- * same way. */
-type FailedDictionaryCouldFitFn = (x: Expression & DictionaryInterface, param: Type) => boolean;
-export declare function _setFailedDictionaryCouldFit(fn: FailedDictionaryCouldFitFn): void;
 type ArgumentUndecidedFn = (declared: Type, ops: ReadonlyArray<Expression>) => boolean;
 export declare function _setDeclaredArgumentUndecided(fn: ArgumentUndecidedFn): void;
 type FoldReplacedValueFn = (before: Expression, after: Expression) => Expression;
@@ -19432,6 +19436,9 @@ export type OperatorDefinitionFlags = {
      * `Pipe`). Every other operator freezes to its inert self when an operand
      * carries an error, which is what stops an error at the first strict
      * consumer.
+     *
+     * Only the operands that the signature declares are inspected. The error of
+     * a surplus operand is the value of the call.
      *
      * **Default**: `false`
      */
@@ -35988,6 +35995,24 @@ export declare function digitSum(n: bigint, base: bigint, deadline?: number): bi
  *  for a base below 2, a length below 0, and past
  *  `MAX_DIGIT_ITERATION_DIGITS` digits. */
 export declare function digitsOf(n: bigint, base: bigint, length?: bigint, deadline?: number): bigint[] | undefined;
+/**
+ * Knuth's a ↑^k b. For a ≥ 2, the smallest towers past the digit limit
+ * are 2 ↑↑ 6, 2 ↑↑↑ 4 and 2 ↑↑↑↑ 3. With b = 2 the only exception
+ * at high ranks is 2 ↑^k 2 = 4, since 3 ↑↑↑↑ 2 = 3 ↑↑↑ 3.
+ * These bounds leave at most five iterations and two levels of descent.
+ */
+export declare function knuthUpArrow(a: bigint, k: bigint, b: bigint): bigint | undefined;
+/** A Conway chain is one operation on the whole sequence. A 1 ends
+ * the effective prefix, and a chain beginning 2 → 2 always gives 4.
+ * Keep other chains longer than three symbolic, without recursive expansion. */
+export declare function conwayChain(chain: readonly bigint[]): bigint | undefined;
+/**
+ * Ackermann–Péter on nonnegative integers. The defining recursion gives
+ * A(m+1, 0) = A(m, 1) and A(m+1, n+1) = A(m, A(m+1, n)).
+ * Rows 0–2 grow at most linearly in the input. Bound the exponential
+ * row before shifting, even when n itself would not fit a machine word.
+ */
+export declare function ackermann(m: bigint, n: bigint): bigint | undefined;
 /** The Lucas number `L(n)`; `L(−n) = (−1)ⁿ L(n)`. */
 export declare function lucasNumber(n: bigint, deadline?: Deadline): bigint | undefined;
 /** The Catalan number of `n ≥ 0`. */
@@ -43148,6 +43173,9 @@ export declare function rationalGcd(lhs: Rational, rhs: Rational): Rational;
 export declare function reducedRational(r: [SmallInteger, SmallInteger]): [SmallInteger, SmallInteger];
 export declare function reducedRational(r: [bigint, bigint]): [bigint, bigint];
 export declare function reducedRational(r: Rational): Rational;
+/** `r`, with two machine integers when both parts are safe integers. This is
+ * the stored form that `reducedRational()` gives. */
+export declare function smallestStorage(r: Rational): Rational;
 /**
  * Return `value / denom` as an exact reduced machine rational, or `null` if
  * no exact representation is reachable.
@@ -43217,6 +43245,12 @@ export declare function reduceRationalSquareRoot(n: Rational): [factor: Rational
  */
 export declare function reduceRationalRoot(n: Rational, exponent: number): [factor: Rational, radicand: Rational];
 import { BigDecimal } from '../../big-decimal/index.js';
+/** The largest decimal exponent of an integer that `bigint()` expands to its
+ * digits. Above about 3·10^8 digits a bigint cannot hold the integer, and
+ * below that the conversion can take seconds that no time limit can stop. */
+export declare const MAX_EXPANDED_EXPONENT = 1000000;
+/** The integer `a`, or `null` when `a` is not an integer or is too large to
+ * expand (see `MAX_EXPANDED_EXPONENT`). */
 export declare function bigint(a: BigDecimal | number | bigint | string): bigint | null;
 /**
  * The count of decimal digits of the integer part of `|v|`, and `1` for a
@@ -43531,7 +43565,7 @@ export {};
  */
 import type { FitScanProblemOf } from './fit-scan.js';
 import type { FrameSource } from './compilation/broadcast.js';
-import type { StoredBatchBody } from './compilation/types.js';
+import type { StoredBatchBody, StoredSampled } from './compilation/types.js';
 export type KernelKind = 'javascript' | 'interval-js';
 /**
  * The fields of a compilation result that a worker needs to rebuild the
@@ -43559,6 +43593,9 @@ export interface StoredKernel {
     /** The free variables declared `boolean` of an `interval-js` result
      * (`CompilationResult.booleanInputs`). */
     booleanInputs?: string[];
+    /** The option `sampled` of the compilation (`CompilationResult.sampled`):
+     * each task computes the parts that depend on no sampled input once. */
+    sampled?: StoredSampled;
     /** A `javascript` lambda with `preambleOnce`: `code` without the
      * once-only definitions (`CompilationResult.callCode`). */
     callCode?: string;
@@ -48656,7 +48693,8 @@ export declare class BoxedFunction extends _BoxedExpression implements FunctionI
      *   deliberately NOT an application: it stays inert until rung 3, which is
      *   also what keeps `x |> f` ≡ `f(x)` for every callee.
      * - **Observers** (`inspectsErrors`): the handler runs — `Match` decides on
-     *   an error subject, `Type`/`IsError` report on it.
+     *   an error subject, `Type`/`IsError` report on it. The error of a
+     *   surplus operand, past the declared ones, bubbles.
      * - **Rung 3, every other operator**: bubble as well (`err + 1` → err,
      *   `Sin(err)` → err) — error is the absorbing element of strict evaluation,
      *   and the bubbled value carries a breadcrumb of the frames it passed
@@ -48789,8 +48827,9 @@ export declare class BoxedFunction extends _BoxedExpression implements FunctionI
      * `1 + If(True, 5, <error>)` would fail where the bare `If` answers `5`.
      */
     private _defersErrorAbsorption;
-    /** The error carried by the first operand that is — or embeds — one, with
-     * this node pushed onto its breadcrumb (§2a). */
+    /** The error carried by the first operand, from the 0-based position `from`,
+     * that is — or embeds — one, with this node pushed onto its breadcrumb
+     * (§2a). */
     private _firstOperandError;
     /**
      * The error this node's RESULT carries, or `undefined` when it carries
@@ -48914,6 +48953,9 @@ export declare class BoxedFunction extends _BoxedExpression implements FunctionI
      * error when the lengths of the operands do not agree.
      */
     private _broadcastsOperands;
+    /** An operand that first revealed its whole-list restriction when evaluated
+     * supplies one guard for the result. Its condition already has its value. */
+    private _liftEvaluatedRestrictions;
     /**
      * Step 2 of the evaluation, after the operands lifted into every cell are
      * evaluated: the answer of this node, or the rows of the cells to evaluate.
@@ -51255,6 +51297,12 @@ export declare function exceedsSurplusArity(def: {
     readonly broadcastExemptions: ReadonlyArray<string>;
 }, count: number): boolean;
 /**
+ * The largest number of operands that a call of an operator with the
+ * signature `type` admits: `Infinity` for a variadic signature, and for a
+ * type that is not one signature.
+ */
+export declare function maxOperandCount(type: Type): number;
+/**
  * True when a callback of type `opType` could be applied at SOME call arity
  * the slot arm supplies: the two arity ranges INTERSECT. Both are contiguous,
  * so this is the ordinary overlap test.
@@ -52080,7 +52128,7 @@ symbol?: string): boolean;
  *
  * Defer only when the value can change. For example, the coordinates of
  * `(-sqrt(1-a^2), a)` are real for `a = 0.5` but need not be for `a = 5`.
- * Overlap alone cannot excuse an absent value, a failed element check,
+ * Overlap alone cannot excuse an absent value, an incompatible successful element,
  * a held literal or an incompatible function signature.
  */
 export declare function storeAdmission(ce: ComputeEngine, value: Expression, declared: BoxedType, effectsDeclared: EffectsAxis, 
@@ -54428,6 +54476,15 @@ export declare function withNoParameterMarker(node: Expression, ops: ReadonlyArr
  */
 export declare function mapSlotOperands(e: Expression, f: (operand: Expression) => Expression): Expression[];
 /**
+ * The pattern `pattern` of a `MatchCase`, the operand of each `Pin` in it
+ * replaced by `f(operand)`. A `Pin` operand is a value that `Match` evaluates
+ * in the enclosing scope (`matchPatternReferences()`, `pattern-utils.ts`),
+ * so its slots are slots of the enclosing body. The rest of the pattern is
+ * kept as it is. A changed node is rebuilt raw; unchanged subtrees are
+ * shared.
+ */
+export declare function mapPinOperands(pattern: Expression, f: (operand: Expression) => Expression): Expression;
+/**
  * A captured symbol of a function literal: a name that the body reads from
  * the scope that the literal is defined in, with one occurrence of it in the
  * body. The type of the occurrence is the type that the body, and so the
@@ -56133,71 +56190,15 @@ export declare function unboundSignatureHint(value: {
     type: BoxedType;
     unknowns?: ReadonlyArray<string>;
 }, declaredType: BoxedType): string | undefined;
-/**
- * Run `fn` with the failed-element check of a declared type suspended.
- *
- * The check is a contract on a declared VARIABLE: `s := [1, Error(…)]` with
- * `s: list<number>` is refused. A call that binds a parameter declared
- * `list<number>` to the argument `[1, Error(…)]` is not refused: the call
- * runs, and the body reads the failed element as a value, as it did before
- * the type of such a list left the failed element out. The binding is made
- * with `ce.declare()`, which runs the same declared-type check
- * (`matchesDeclaredTypeAxes`), so the binding suspends the failed-element
- * part of it (`declareParameterActivation`, `function-utils.ts`). The
- * counter is module state, and `fn` runs synchronously, so the suspension
- * ends when `fn` returns or throws.
- */
-export declare function withoutFailedElementCheck<T>(fn: () => T): T;
-/**
- * The first failed element of the collection literal `value` that the
- * declared type `declared` does not admit, or `undefined` when there is none.
- *
- * A failed element is an element whose type is exactly `error` (an `Error`
- * expression, or an application that failed, such as `1/"a"`). The type of
- * a `List` or `Set` literal leaves such an element out
- * (`docs/ERROR-MODEL.md` §4: a type describes the successful values), so
- * `[1, Error(…)]` is typed `vector<integer^2>`, which a `list<number>`
- * admits. A declared type is a contract on every value the symbol holds, so
- * the declared-type check reads the elements themselves as well: the value
- * is refused when it holds a failed element at a position whose declared
- * element type is not a supertype of `error`. `list<number>` and
- * `list<expression>` refuse `[1, Error(…)]`, and `list<list<number>>`
- * refuses `[[1, Error(…)]]`. A declared element type `any` or `unknown`, or
- * one with an explicit `error` arm (`list<number | error>`), admits it, and
- * so does the bare `list`, whose element type is `any`.
- *
- * The walk reads the value, not its type: a `List` or `Set` literal and the
- * literals nested in it, the literal a restriction holds, and the
- * literal a symbol holds as its value (`s := fs`, with `fs` holding
- * `[1, Error(…)]`). It also reads the slots of a tuple literal and the
- * values of a dictionary literal, whose types are built from the types of
- * their parts, so a list with a failed element inside them is read too:
- * `tuple<list<number>, integer>` refuses `([1, Error(…)], 2)`, and
- * `dictionary<list<number>>` refuses `{"k" -> [1, Error(…)]}`; a tuple
- * declared as a collection (`collection<list<number>>`) has each slot read
- * against the element type. An element whose type is a union with an
- * `error` arm is not a failed element. A position whose declared type
- * cannot be read (a nominal type) is not checked.
- *
- * A declared union is read arm by arm: the value is refused unless one arm
- * that its type matches also admits its failed elements. So
- * `list<number> | set<any>` refuses `[1, Error(…)]`: the list matches the
- * arm `list<number>`, which refuses the failed element, and does not match
- * the arm `set<any>`. When the type of the value matches no arm on its own,
- * the arms are read together.
- *
- * Nothing is found while a parameter binding suspends the check
- * ({@link withoutFailedElementCheck}).
- */
-export declare function failedElementRefusedBy(value: Expression, declared: Readonly<Type>): Expression | undefined;
-/**
- * The declared-type mismatch, with the message every host route has always
- * thrown (`Symbol "x"\n|   The value …`) — plus an explanation as an
- * additional line: the {@link unboundSignatureHint} explanation for the
- * signature-vs-non-function near-miss, or, for a collection that holds a
- * failed element the declared type does not admit
- * ({@link failedElementRefusedBy}), the name of that element.
- */
+/** The check of the successful parts of a value, installed after the
+ * validator and function application have both been initialized. */
+type SuccessfulPartCheck = (value: Expression, type: Type) => boolean;
+type PartialValueCheck = (value: Expression, type: Type, settled?: boolean, checkSuccessful?: SuccessfulPartCheck) => boolean;
+export declare function _setPartialValueCheck(check: PartialValueCheck): void;
+/** The admission of an error or a container with failed parts. Other
+ * expressions take the ordinary check for the position where they are used. */
+export declare function partialValueFits(value: Expression, type: Type, settled?: boolean, checkSuccessful?: SuccessfulPartCheck): boolean | undefined;
+/** The error of a store whose successful value contradicts its declaration. */
 export declare function declaredTypeError(symbol: string, value: {
     toString(): string;
     type: BoxedType;
@@ -56285,6 +56286,7 @@ export declare function typeCompatibilityErrorValue(ce: ComputeEngine, e: TypeCo
  * error.
  */
 export declare function refusedValueError(ce: ComputeEngine, e: TypeCompatibilityError, value: Expression | undefined, declarationTarget?: Expression): Expression;
+export {};
 import type { Expression } from '../global-types.js';
 /**
  * The parts of a quotient `√P·m/(P·q)`: a square root factor of the
@@ -56533,6 +56535,12 @@ export declare function typedStatement(op: Expression): Expression;
  * the statement it holds (`typedStatement()`). Another statement, or another
  * target (a `Subscript` or a property store), declares no name. */
 export declare function statementDeclaredNames(op: Expression): string[];
+/**
+ * Visit the value and attribute expressions read by a declaration. A
+ * positional type and the type entry of its attributes dictionary are syntax.
+ * Paths count dictionary values in entry order.
+ */
+export declare function visitDeclarationValues(args: readonly Expression[], visit: (value: Expression, path: number[]) => void): void;
 /**
  * A declaration reads the outer binding of its own target in an eager
  * initializer. The body of a function initializer reads the new local.
@@ -57271,6 +57279,13 @@ export declare function fromCoefficients(coeffs: Expression[], variable: string)
  * - `polynomialDivide(x^3+2x+1, x+1, 'x')` → [x^2-x+3, -2]
  */
 export declare function polynomialDivide(dividend: Expression, divisor: Expression, variable: string, maxNodes?: number): [Expression, Expression] | null;
+/**
+ * The coefficient of `variable^d` in `expr`, where `d` is
+ * `polynomialDegree(expr, variable)`, which must not be negative. It is
+ * computed from the leading coefficients of the operands, with no expansion of
+ * `expr`, and can be 0.
+ */
+export declare function leadingCoefficient(expr: Expression, variable: string): Expression;
 /**
  * The coefficients of `expr` in `variable`, in ascending order of degree, with
  * no leading coefficient that is 0: the coefficients of `(x+1)^2 - x^2` are
@@ -58101,6 +58116,14 @@ export declare function canAddExponents(base: Expression, exponents: ReadonlyArr
  * `branchExponent()`.
  */
 export declare function canMultiplyExponents(base: Expression, inner: Rational | undefined, n: Expression): boolean;
+/**
+ * Can `e^(b·ln a)` be written `a^b`? For a base that is not positive, `a^b`
+ * is the principal value only when `b` is an integer or has an even
+ * denominator: `(-8)^(1/3)` is -2, and `e^(ln(-8)/3)` is `1 + 1.73i`. A base
+ * whose sign is not known keeps the rewrite. An exponent that is neither an
+ * integer nor a rational is declined for a base that is not positive.
+ */
+export declare function canWritePowerOfLog(a: Expression, b: Expression): boolean;
 /** What the proofs of one walk found, so that the walk reads a shared operand
  * once. It is valid only while the hidden values stay the same. */
 export type DomainFacts = {
@@ -58227,7 +58250,7 @@ import { type TypeInferenceResult } from '../../common/type/instantiate.js';
 import { type Threadable } from './generic-instantiation.js';
 import { Type } from '../../common/type/types.js';
 import { BoxedType } from '../../common/type/boxed-type.js';
-import type { DictionaryInterface, Expression, IComputeEngine as ComputeEngine, BoxedOperatorDefinition } from '../global-types.js';
+import type { Expression, IComputeEngine as ComputeEngine, BoxedOperatorDefinition } from '../global-types.js';
 /**
  * True when the NON-ABSENT cells of a collection type are provably
  * non-numeric: `list<string>` and `list<string | missing>` qualify,
@@ -58697,7 +58720,9 @@ isValueParameter?: (param: Type, op: Expression) => boolean): Expression[] | und
 export declare function checkNumericArgs(ce: ComputeEngine, operator: NumericOperator, ops: ReadonlyArray<Expression>): ReadonlyArray<Expression>;
 export declare function nonNumericOperandError(ce: ComputeEngine, ops: ReadonlyArray<Expression>, operator?: string): Expression | undefined;
 /**
- * The error for an arithmetic operand that is a `Tuple` with a LIST
+ * Arithmetic reads every coordinate of a tuple, so a failed part supplies its
+ * error. When the operation broadcasts, each element handles its own tuple.
+ * This function also reports an arithmetic operand that is a `Tuple` with a LIST
  * coordinate, such as `Tuple(A, B)` with `A = [1, 2, 3]` and
  * `B = [10, 20, 30]` (see `isTupleWithListCoordinate`). Returns `undefined`
  * when no operand is such a tuple.
@@ -58720,7 +58745,7 @@ export declare function nonNumericOperandError(ce: ComputeEngine, ops: ReadonlyA
  * `Power`) call this on their EVALUATED operands, so
  * the check happens at evaluation and the canonical form is unchanged.
  */
-export declare function listCoordinateTupleOperandError(ce: ComputeEngine, ops: ReadonlyArray<Expression>): Expression | undefined;
+export declare function arithmeticTupleOperandError(ce: ComputeEngine, operator: string, ops: ReadonlyArray<Expression>): Expression | undefined;
 /**
  * Whether the operands carry a SCALAR absence, the condition under which an
  * operator with `missingBehavior` `propagate` or `reject` answers instead of
@@ -58862,8 +58887,12 @@ export declare function settledAbsentableValue(value: Expression): Expression | 
  * `library/collections.ts` makes the same correction for a `Map` cell.
  */
 export declare function markAbsentPointCells(ce: ComputeEngine, expression: Expression | undefined, result: Expression, evaluatedOps?: ReadonlyArray<Expression>): Expression;
+/** Whether the field value `x` of a dictionary can be a value of the type
+ * `t`, read as an argument at a parameter of type `t` is
+ * (`dictionaryFieldsCouldFit()`). */
+declare function fieldCouldFit(x: Expression, t: Type): boolean;
 /**
- * Whether the dictionary `x`, which holds an error, can be an argument at a
+ * Whether the valid parts of a dictionary or tuple `x` can be an argument at a
  * parameter of type `param`. A valid entry is judged as the entry of a valid
  * dictionary is (`fieldCouldFit()`), so `Missing`, `NaN` and an entry with
  * no value are accepted there too. An entry that holds an error is accepted at
@@ -58871,7 +58900,7 @@ export declare function markAbsentPointCells(ce: ComputeEngine, expression: Expr
  * The caller has replaced each type variable of `param` by its bound
  * (`readTypeVariablesAsBounds()`).
  */
-export declare function failedDictionaryCouldFit(x: Expression & DictionaryInterface, param: Type): boolean;
+export declare function failedArgumentCouldFit(x: Expression, param: Type, settled?: boolean, checkSuccessful?: typeof fieldCouldFit): boolean;
 /**
  * True when the keys of the dictionary `value` are known only when the
  * program runs although no declaration gave it its type: a local with no
@@ -59320,6 +59349,7 @@ threadable?: Threadable,
  * missing arm is carried by the runtime gate, not the type. */
 stripMissing?: (index: number) => boolean, internals?: ValidateArgumentsInternals): ReadonlyArray<Expression> | null;
 export declare function spellCheckMessage(expr: Expression): string;
+export {};
 export {};
 import type { FunctionInterface, Expression, IComputeEngine as ComputeEngine } from '../global-types.js';
 /**
@@ -66987,6 +67017,8 @@ export declare function typeAcceptsValue(expr: Expression, type: Type | undefine
  * component by component.
  */
 export declare function valueHasType(v: Expression, t: Type): boolean;
+/** The refusal of a store into a typed slot that holds expressions. */
+export declare function slotStoreRefusal(v: Expression, t: Type): Expression | undefined;
 /**
  * Tri-state admission of one operand against one parameter type
  * (`docs/TYPE-SYSTEM.md`) — ONE
@@ -71229,6 +71261,8 @@ export declare function declaredBinders(expr: Expression, phase?: 'pre' | 'post'
  * gave `Hold(Match(3, MatchCase(_k, 5x)))`.
  */
 export declare function matchCaseCaptureNames(expr: Expression): readonly string[];
+/** Captures in a match case, including an empty list for a literal pattern. */
+export declare function matchCaseScope(expr: Expression): readonly string[] | undefined;
 /**
  * Is `name`, bound by `binders`, in scope in operand `operandIndex`? A name
  * `binders` does not list is not bound by this node at all (`false`); a
@@ -71484,17 +71518,17 @@ export type OutsideParts = {
 };
 /**
  * The parts of operand `i` of `expr` that read the scope around `expr`: the
- * bounds of a clause (`ownIndexClauseAt()`, with the clause ordering `binders`)
- * and the domains of a set-builder (`setBuilderVariables()`). `undefined` when
- * there is none.
+ * eager values of a first declaration, the bounds of a clause
+ * (`ownIndexClauseAt()`) and the domains of a set-builder
+ * (`setBuilderVariables()`).
  */
 export declare function outsidePartsAt(expr: Expression, i: number, binders: DeclaredBinders | undefined): OutsideParts | undefined;
 /** The names shadowed in an outside part, when `inner` is shadowed in the rest of
  * the operand and `outer` around the binder: `inner` without `names`, except a
  * name that an enclosing binder shadows. */
 export declare function outsideShadow(outer: ReadonlySet<string> | undefined, inner: ReadonlySet<string> | undefined, names: readonly string[]): ReadonlySet<string> | undefined;
-/** The parts of an operand below the operand `j` of a node on their paths. */
-export declare const partsBelow: (paths: OutsideParts['paths'], j: number) => number[][];
+/** The parts of an operand below its child `j`. */
+export declare function partsBelow(paths: OutsideParts['paths'], j: number): number[][];
 /**
  * `op`, an operand of a binder, with each part replaced by `f(part, shadowed)`,
  * where `shadowed` are the names shadowed in the part (`outsideShadow()`). `op`
@@ -72250,8 +72284,12 @@ export declare const RECURSION_FALLBACK_TYPES: Type[];
  * `boxed-function.ts` — that module imports `validate.ts` — so the scalar
  * parameter test lives here.
  */
-import type { Type } from '../../common/type/types.js';
+import type { FunctionSignature, Type } from '../../common/type/types.js';
 import type { Expression } from '../global-types.js';
+/** Compare the callback with what the operator supplies. A function literal
+ * admits an absent argument by the same rule as a direct call. A function
+ * with several clauses chooses its clause from the actual argument. */
+export declare function callbackAcceptsSupply(fn: Expression, type: Type, supply: FunctionSignature): boolean;
 /**
  * Whether the callback operand `fn` is applied to a collection argument by
  * the operator-wide map (`broadcastable`) of a library or host operator, so
@@ -72445,8 +72483,7 @@ export declare function isCollectionHead(expr: Expression): boolean;
  * The tree stays invalid (`isValid` is `false`, and `.errors` lists the
  * error), so this is a test of the HEAD only: the caller has already found
  * the tree invalid. A `Tuple` is not included: a tuple is one value (a
- * point), not a sequence of independent elements, so a failed coordinate
- * keeps the whole tuple frozen.
+ * point). Its coordinates can be read by position; the tuple is not iterable.
  */
 export declare function isIterableWithFailedCells(expr: Expression): boolean;
 /**
@@ -72468,8 +72505,8 @@ export declare function isInvalidNonCollection(expr: Expression): boolean;
  * `false` for a valid tree, for a collection value with a failed cell
  * (`isInvalidNonCollection()`), and for a `Dictionary` with a failed entry:
  * its entries are independent of each other, so `d ↦ d["b"]` gives the value
- * of `b` when another entry holds an error. A `Tuple` is one value (a point),
- * so a failed coordinate gives `true` (`docs/ERROR-MODEL.md` §3).
+ * of `b` when another entry holds an error. A tuple likewise lets the body
+ * read its successful coordinates (`docs/ERROR-MODEL.md` §3).
  */
 export declare function isFrozenArgument(arg: Expression): boolean;
 /**
@@ -72484,7 +72521,7 @@ export declare function isFrozenArgument(arg: Expression): boolean;
 export declare function isInvalidNonCanonical(expr: Expression): boolean;
 /**
  * True when every `Error` in the operands of `expr` sits in a cell of a
- * `List` or `Set` literal (`isIterableWithFailedCells()`), so that an
+ * list, set or tuple literal, so that an
  * operator can read such an operand as a collection value: `Length([1, err,
  * 3])` counts it, `Map(f, [1, err, 3])` applies `f` to each cell.
  *
@@ -72499,9 +72536,8 @@ export declare function isInvalidNonCanonical(expr: Expression): boolean;
  *
  * Read only when the error walks have found no error that bubbles: the
  * errors that remain are inside collection literals or under a selecting
- * operator. When one of them is inside a `Tuple`, a `Dictionary` or a
- * `KeyValuePair` literal instead, the answer is `false`, and the node keeps
- * the failed value frozen in place.
+ * operator. A tuple or dictionary is a value whose part can be read the
+ * same way. A malformed `KeyValuePair` keeps the failed value in place.
  *
  * The walk uses an explicit stack and visits a shared operand once: the
  * `canonical` getter calls it on any invalid tree, which can be as deep as the
@@ -72511,7 +72547,7 @@ export declare function failedCellsAreIterable(expr: Expression): boolean;
 /**
  * True when the `canonical` getter binds the invalid tree `expr`, as it binds
  * a valid one: `expr` is a `List` or `Set` literal that holds a failed cell,
- * a `Dictionary` literal with a failed entry (the operators that read an entry
+ * a `Tuple` or `Dictionary` with a failed part (the operators that read a part
  * need the bound form, also when the dictionary is an element of a list), or an
  * application whose only errors sit in the cells of such literals. The
  * getter returns any other invalid tree as it is, except a `Program`: it binds
@@ -72556,9 +72592,10 @@ export declare function answersWithoutFailedCells(expr: Expression): boolean;
  * cell `[1, <error>]` of the list of lists `[[1, <error>], 2]` gives
  * `<error>`. It never gives the cell itself, so `Mean([[1, <error>], 2])` is
  * the error, not the inner list. An error found by `errorValue()` keeps the
- * breadcrumb that `errorValue()` builds.
+ * breadcrumb that `errorValue()` builds. With `demandedOnly`, an error in
+ * a branch awaiting selection does not count as a failure of the cell.
  */
-export declare function failedCellError(cell: Expression): Expression | undefined;
+export declare function failedCellError(cell: Expression, demandedOnly?: boolean): Expression | undefined;
 /**
  * The error of the first failed element of the collection `xs` (an element
  * that is, or holds, an `Error`: `failedCellError()`), `undefined` when `xs`
@@ -73783,6 +73820,11 @@ export interface Capture {
  * skipped. An operator-position wildcard (`["_f", …]`) is captured too.
  */
 export declare function collectCaptures(pattern: Expression): Capture[];
+/**
+ * Rename the captures in the pattern of a match case. A pin reads the
+ * enclosing scope. A wildcard in operator position binds its head as well.
+ */
+export declare function renamePatternCaptures(pattern: Expression, fresh: ReadonlyMap<string, string>): Expression;
 /**
  * The pairs of keys of `pattern` that have the same bare name: `_r` and `___r`
  * in `[_r, ___r]`. The first key of each pair is the one that
@@ -80948,6 +80990,19 @@ export interface LaurentData {
  */
 export declare function laurentData(f: Expression, x: string, x0: Expression, ce: ComputeEngine, W?: number, below?: boolean): LaurentData | null;
 /**
+ * The leading term `c·(x − x0)^p` of `f` as `x → x0` from above, or
+ * `undefined`. `p` is a fraction for a Puiseux series (`1/2` for `√x + x`).
+ * The window is widened only when every complete coefficient is proved 0, not
+ * when there is no series.
+ *
+ * `undefined` for a step, `|·|` or a branch cut at `x0`: the series reads it at
+ * the point itself, which need not be its value beside the point.
+ */
+export declare function leadingTermAbove(f: Expression, x: string, x0: Expression, ce: ComputeEngine): {
+    p: number;
+    c: Expression;
+} | undefined;
+/**
  * `laurentData()` of `f` when it gives the values of `f` near `x0` on the
  * side `dir`: above the point (`1`), below it (`-1`) or on both sides (`0`).
  * `null` when `f` has a kink, a jump or a cut at the point, and when the
@@ -82131,13 +82186,19 @@ export declare class ExactNumericValue extends NumericValue {
      * - radical is an integer
      * - the value is in the representable set (one radical times a Gaussian
      *   rational — see the class comment)
+     *
+     * `reduced` states that `rational` is in lowest terms, with a positive
+     * denominator, and that `radical` is square-free. The GCD is then skipped:
+     * its time grows with the square of the number of digits, and it reads no
+     * deadline.
      */
-    constructor(value: number | bigint | ExactNumericValueData, factory: NumericValueFactory);
+    constructor(value: number | bigint | ExactNumericValueData, factory: NumericValueFactory, reduced?: boolean);
     get type(): NumericPrimitiveType;
     get isExact(): boolean;
     get asExact(): NumericValue | undefined;
     toJSON(): MathJsonExpression;
-    clone(value: number | ExactNumericValueData): ExactNumericValue;
+    /** For `reduced`, see the constructor. */
+    clone(value: number | ExactNumericValueData, reduced?: boolean): ExactNumericValue;
     /** Object.toString() */
     toString(): string;
     get sign(): -1 | 0 | 1;
@@ -85402,6 +85463,7 @@ export type CompileExpressionOptions<T extends string = string> = {
     cse?: boolean;
     constantFold?: boolean;
     frameInputs?: readonly string[];
+    sampled?: readonly MathJsonSymbol[];
     storage?: Readonly<Record<MathJsonSymbol, StorageHint>>;
     /** Accepted for the hosts that set it: every compilation uses the
      *  profile `ir`. */
@@ -85914,9 +85976,10 @@ export declare function encodeIntervalResult(r: unknown, out: Float64Array, o: n
  * on a vars object of `{ lo, hi }` enclosures (the raw call of the compiled
  * code, `interval-runtime.ts`); the loop reuses one enclosure object per
  * variable and copies each answer out before the next cell overwrites it.
- * `lists` gives the shared lists of the batch and their conversion.
+ * `lists` gives the shared lists of the batch and their conversion, and
+ * `prepare` a function to run in place of `call` for a batch, or `undefined`.
  */
-export declare function broadcastIntervals(call: (vars: Record<string, unknown>) => unknown, inputs: BroadcastInputs, options?: BroadcastOptions, booleans?: readonly string[], lists?: IntervalSharedLists): Float64Array;
+export declare function broadcastIntervals(call: (vars: Record<string, unknown>) => unknown, inputs: BroadcastInputs, options?: BroadcastOptions, booleans?: readonly string[], lists?: IntervalSharedLists, prepare?: BroadcastFrame['prepare']): Float64Array;
 /**
  * Call `visit` with the bounds `lo, hi` of every cell of every input of an
  * `interval-js` batch, before the batch runs: the cells of an input array
@@ -85934,7 +85997,7 @@ export declare function broadcastIntervals(call: (vars: Record<string, unknown>)
 export declare function visitIntervalInputCells(inputs: BroadcastInputs, options: BroadcastOptions | undefined, visit: (name: string, lo: number, hi: number) => void, booleans?: readonly string[], visitBoolean?: (name: string, value: boolean) => void, lists?: readonly string[]): ReadonlyArray<string>;
 /** The slice form of `broadcastIntervals`; see `broadcastNumbersSlice`. The
  * slice's cells are written at the start of `out`, three values each. */
-export declare function broadcastIntervalsSlice(call: (vars: Record<string, unknown>) => unknown, inputs: BroadcastInputs, options: BroadcastOptions | undefined, out: Float64Array, slice: BroadcastSlice, booleans?: readonly string[], lists?: IntervalSharedLists): number;
+export declare function broadcastIntervalsSlice(call: (vars: Record<string, unknown>) => unknown, inputs: BroadcastInputs, options: BroadcastOptions | undefined, out: Float64Array, slice: BroadcastSlice, booleans?: readonly string[], lists?: IntervalSharedLists, prepare?: BroadcastFrame['prepare']): number;
 import type { Expression, FunctionInterface, IComputeEngine as ComputeEngine } from '../global-types.js';
 /**
  * If `id` names a symbol whose engine definition is a user-defined function
@@ -86352,7 +86415,7 @@ export declare class ParallelDispatchHistory {
  * code names `_IA` helpers by name and a helper can change between releases.
  */
 import { type BroadcastSlice } from './broadcast.js';
-import type { BroadcastInputs, BroadcastOptions, IntervalValue } from './types.js';
+import type { BroadcastInputs, BroadcastOptions, IntervalValue, StoredSampled } from './types.js';
 /** The fields of an `interval-js` compilation result that the runtime reads. */
 export interface StoredIntervalJavaScript {
     runtimeVersion?: string;
@@ -86374,6 +86437,9 @@ export interface StoredIntervalJavaScript {
      * arguments (`CompilationResult.calling`). Absent or `'expression'`: the
      * code is called with a vars object. */
     calling?: 'expression' | 'lambda';
+    /** The `sampled` field of the compilation result, which `loadPrepared()`
+     * and the batch loaders read. */
+    sampled?: StoredSampled;
 }
 export interface IntervalRuntime {
     /** The version of the interval library this runtime binds as `_IA`. */
@@ -86391,6 +86457,12 @@ export interface IntervalRuntime {
      * instead, each converted as a variable of a vars object is.
      */
     load: (stored: StoredIntervalJavaScript) => (...args: unknown[]) => IntervalValue;
+    /**
+     * The `prepare()` of a result compiled with the option `sampled`: a
+     * function of the inputs that are not sampled, which gives the function of
+     * the sampled ones. Throws for another result.
+     */
+    loadPrepared: (stored: StoredIntervalJavaScript) => (inputs: Record<string, unknown>) => (sampled: Record<string, unknown>) => IntervalValue;
     /**
      * Rebuild the function of a stored result as a batch evaluator: the
      * `broadcast()` of the result (`compilation/broadcast.ts`), with the same
@@ -86672,6 +86744,7 @@ export declare const INTEGER_FUNCTIONS: {
     sigma1: (n: bigint) => bigint;
     nextprime: (n: bigint) => bigint;
     nextprimek: (n: bigint, k: bigint) => bigint;
+    ackermann: (m: bigint, n: bigint) => bigint;
     lucas: (n: bigint) => bigint;
     catalan: (n: bigint) => bigint;
     subfactorial: (n: bigint) => bigint;
@@ -86781,6 +86854,7 @@ export declare const BIGINT_HELPERS: {
         sigma1: (n: bigint) => bigint;
         nextprime: (n: bigint) => bigint;
         nextprimek: (n: bigint, k: bigint) => bigint;
+        ackermann: (m: bigint, n: bigint) => bigint;
         lucas: (n: bigint) => bigint;
         catalan: (n: bigint) => bigint;
         subfactorial: (n: bigint) => bigint;
@@ -87690,6 +87764,9 @@ export type Program = {
         readonly type: Type;
         readonly declared: boolean;
     }>;
+    /** The option `sampled` of `compile()`: the names of the inputs that
+     *  change at each call (`sampled.ts`). */
+    readonly sampled?: ReadonlySet<string>;
     /** The value kind types that the program reads or makes (the interval
      *  mode: `['enclosure']`, `lower-enclosure.ts`). */
     readonly valueKinds?: readonly string[];
@@ -88601,6 +88678,7 @@ export declare const IR_OPTIONS: {
     readonly cse: 'mapped';
     readonly constantFold: 'mapped';
     readonly frameInputs: 'mapped';
+    readonly sampled: 'mapped';
     readonly mode: 'mapped';
     readonly storage: 'no-op';
     readonly quadrature: 'mapped';
@@ -88619,6 +88697,7 @@ export type IrOptions = {
     readonly cse?: boolean;
     readonly constantFold?: boolean;
     readonly frameInputs?: readonly string[];
+    readonly sampled?: readonly string[];
     readonly entryChecks?: boolean;
     readonly iterationBudget?: number;
     readonly mode?: string;
@@ -88656,6 +88735,7 @@ export declare const sliceOptions: (options: IrOptions | undefined) => {
         fold: boolean;
     };
     constantFold: boolean;
+    sampled: readonly string[] | undefined;
     extend: Extension | undefined;
 };
 /** The decline of the first option of `options` that the profile does not
@@ -89890,10 +89970,10 @@ export type Lowering = {
     readonly knownElements: {
         get(v: V): readonly V[] | undefined;
     };
-    /** A positional record built by Tuple, or the integer positions of a
-     *  real point before widening. Unlike the components themselves, these
-     *  facts can cross a completed call. */
-    readonly tupleProofs: Map<V, 'record' | readonly boolean[]>;
+    /** A positional record built by Tuple, or the numeric lanes of the
+     *  coordinates that widened when the point was built. These facts can
+     *  cross a completed call. */
+    readonly tupleProofs: Map<V, 'record' | readonly ('integer' | 'real' | undefined)[]>;
 };
 /** The field names of the named tuple type `t` (a reference to a nominal
  *  type whose body is a tuple with a name for each element), or
@@ -90222,6 +90302,7 @@ export declare function listLowering(cx: Lowering, matrixProduct?: (e: Fn, a: V,
     stringSet: (v: V) => boolean;
     roundedConstants: Set<number>;
     checkMachineValues: (p: Program, exactSources: ReadonlySet<V>) => void;
+    finishPrefixes: (p: Program) => void;
     checkGuards: (p: Program, effectful: (i: Instr) => boolean) => void;
     assignedComprehension: (block: Fn, index: number, name: string, value: Expression) => V | undefined;
     snapshot: (e: Fn, table: V, read: (row: V) => V) => V;
@@ -90491,6 +90572,58 @@ export declare function colorToString(e: Fn, cx: {
     channels: (x: Expression) => [string, V[]] | undefined;
     apply: (op: string, args: V[]) => V;
 }): V;
+import { type Builder, type Instr, type Program, type V } from './ir.js';
+export type PrefixCandidate = {
+    column: V;
+    /** The values of the preceding clause indices, fixed until k resets. */
+    fixed?: ReadonlySet<V>;
+    zero: V;
+};
+export declare function carryPrefixSums(p: Program, b: Builder, candidates: ReadonlyMap<Instr, PrefixCandidate>, sumLoops: ReadonlyMap<V, V>): void;
+/**
+ * The option `sampled` of `compile()`: the host calls the code many times
+ * with new values of the sampled inputs only (`Program.sampled`), and a part
+ * that depends on none of them is computed once per set of values of the
+ * other inputs (README, "Sampled inputs").
+ *
+ * `fixedInstructions()` finds those parts, which the passes read so that
+ * they merge none of them into a loop that depends on a sampled input.
+ * `keptGroups()` chooses the ones that the printer keeps: each is computed
+ * at its place the first time that the program reaches it, so a part under
+ * a condition runs only where the condition needs it, and a failure stays
+ * where it was.
+ */
+import { type Instr, type Program } from './ir.js';
+import type { Effects } from './effects.js';
+/**
+ * The instructions of `p` whose value is the same at every call that
+ * changes only the sampled inputs: no effect (a draw, a call of the host),
+ * and no read of a sampled input, of a parameter of an enclosing loop or
+ * of a value that depends on one. A parameter of a function is such a value
+ * when every call gives it one same value; not in a recursive function.
+ */
+export declare function fixedInstructions(p: Program, fx: Effects): ReadonlySet<Instr>;
+/** Instructions that the printer computes together, once for each set of
+ *  values of the inputs that are not sampled. */
+export type KeptGroup = {
+    readonly id: number;
+    readonly body: readonly Instr[];
+};
+/**
+ * `p` with the groups of its fixed instructions that are worth keeping,
+ * each by its first instruction. In each region, the fixed instructions
+ * between two instructions with an effect go before the others, so that
+ * they are one group. A group that holds no instruction that `costly`
+ * accepts is not kept: to test that it is computed would cost as much as to
+ * compute it. `p` does not change.
+ *
+ * `ordered` (the bigint mode, where the first failure decides the value):
+ * no fixed instruction goes before another one that can fail.
+ */
+export declare function keptGroups(p: Program, fx: Effects, costly: (i: Instr) => boolean, ordered: boolean): {
+    program: Program;
+    groups: ReadonlyMap<Instr, KeptGroup>;
+};
 /**
  * The outliner of the parallel loops and comprehensions that `runAsync()`
  * can send to the worker pool (design:
@@ -90626,6 +90759,7 @@ export {};
  * part of one, or be a value of `once` that every call shares.
  */
 import type { TrigPlan } from '../../numerics/oscillatory-quadrature.js';
+import { type KeptGroup } from './sampled.js';
 import { type TraceEntry } from './effects.js';
 import { type OperatorRow } from './operators.js';
 import { type IRType, type Instr, type Literal, type Program, type V } from './ir.js';
@@ -90812,7 +90946,21 @@ export type Printed = {
     /** The name and the text of each value of `once`, in the order of the
      *  program (the entry first). */
     readonly once: Map<V, readonly [string, string]>;
+    /** The variables of the kept groups (`keptGroups()` of `sampled.ts`), to
+     *  declare around the entry and the functions. */
+    readonly kept: string[];
 };
+/**
+ * The code of the option `sampled` (`sampled.ts`): the text of a function of
+ * no argument that gives the function of the inputs object. Each function
+ * that it gives keeps the parts that depend on no sampled input from its
+ * first call that computes them, so it is made again for each set of values
+ * of the other inputs. The text reads the helpers and the values of `once`
+ * that the code of `p` defines; `entry` gives the statements of the
+ * function from those of the entry. `undefined` where there is nothing to
+ * keep, and for a program that reads or writes values of the engine.
+ */
+export declare function printSampled(p: Program, syntax: Syntax, rows: readonly OperatorRow[], once: ReadonlySet<V> | undefined, entry: (body: string[]) => string[], ordered?: boolean): string | undefined;
 export declare function spellingOf(syntax: Syntax, op: string): {
     text: string;
     helpers: readonly string[];
@@ -90860,7 +91008,7 @@ export type Wait = {
  *  asynchronous text instead, whose `functions` are the `async` copies
  *  `<name>$async` of the functions that wait (each restores the caller's
  *  state when it ends, `_run.d()`), and whose entry body awaits. */
-export declare function printProgram(p: Program, syntax: Syntax, rows: readonly OperatorRow[], once?: ReadonlySet<V>, wait?: Wait): Printed;
+export declare function printProgram(p: Program, syntax: Syntax, rows: readonly OperatorRow[], once?: ReadonlySet<V>, wait?: Wait, groups?: ReadonlyMap<Instr, KeptGroup>): Printed;
 /**
  * The interval mode of the JavaScript target (`mode: 'interval'`): each IR
  * operation is spelled as the `_IA` kernel of the interval library that
@@ -90880,7 +91028,11 @@ export declare const INTERVAL_ROWS: readonly OperatorRow[];
 /** The closed form of each `integrate` of `p` (its second region) that
  *  `admitted` refuses, removed: the enclosure stands alone. */
 export declare function dropClosedForms(p: Program, admitted: (closed: Region) => boolean): void;
-export type IntervalPrinted = StoredIntervalJavaScript & {
+export type IntervalPrinted = Omit<StoredIntervalJavaScript, 'sampled'> & {
+    /** The code of the option `sampled` (`printSampled()`). */
+    readonly sampled?: {
+        readonly code: string;
+    };
     readonly code: string;
     readonly preambleOnce: string;
     /** Present when a value computed once can throw or run a loop: its
@@ -91117,6 +91269,12 @@ export type JavaScriptResult = {
      *  `run-async.ts`) over `preambleOnce`, which gives the promise of the
      *  value. */
     readonly asyncCode?: string;
+    /** The code of the option `sampled` (`printSampled()`), over
+     *  `preambleOnce`, and the functions that it gives. */
+    readonly sampled?: {
+        readonly code: string;
+        readonly make: () => (vars: unknown) => unknown;
+    };
 };
 /** The runtime `_SYS` of the code: over the engine `ce` (its draws, its
  *  random frame and its deadline, read at each call), or with no engine,
@@ -91655,7 +91813,7 @@ export declare class CompiledRecord extends Map<object, unknown> {
  * effectful instructions must be the same, in the same regions and order,
  * on the same operands (renamed by the pass).
  */
-import { type Constant, type Program } from './ir.js';
+import { type Constant, type Instr, type Program, type Region, type V } from './ir.js';
 import { type OperatorRow } from './operators.js';
 export type PassOptions = {
     scalarize?: boolean;
@@ -91740,6 +91898,14 @@ export declare const INLINE_BUDGET: {
 export declare function runPasses(p: Program, options: PassOptions, rows: readonly OperatorRow[]): Program;
 /** The most elements of a list that `scalarize` writes one by one. */
 export declare const SCALARIZE_LIMIT = 64;
+/** The number of instructions of `r`, nested regions included. */
+export declare const regionSize: (r: Region) => number;
+/** Copy a region, with its loops and nested builds, retaining its renaming
+ *  so a later copy can use the same outer values. */
+export declare function copyFlat(p: Program, r: Region, m: Map<V, V>): {
+    body: Instr[];
+    y: number;
+};
 /**
  * The slice compiler: a table-driven compiler with an SSA representation
  * and thin printers (JavaScript, GLSL ES 3.00, interval JavaScript);
@@ -91847,6 +92013,9 @@ export type SliceOptions = {
      *  functions included, over it throw a `CancellationError` with the cause
      *  `iteration-limit-exceeded`. GLSL counts no `Loop` pass. */
     readonly iterationBudget?: number;
+    /** `compile()`'s option: the names of the inputs that change at each
+     *  call (`sampled.ts`). */
+    readonly sampled?: readonly string[];
     /** A name read as the host's text, in the scope of the entry, at each
      *  use (an effectful operation): `compile()`'s `vars`. The text has no
      *  `$` or `$#` followed by a digit (a placeholder of a spelling). */
@@ -92377,6 +92546,32 @@ export interface CompilationOptions {
      * or other targets.
      */
     frameInputs?: readonly string[];
+    /**
+     * JavaScript and interval-js. The names of the inputs whose value changes
+     * at each call, such as the coordinates of a plot. The other inputs keep
+     * their value for many calls, such as the value of a slider:
+     *
+     * ```typescript
+     * const f = compile(expr, { sampled: ['x'] });
+     * const at = f.prepare({ N: 200 }); // when `N` changes
+     * for (const x of xs) at({ x });
+     * ```
+     *
+     * The function that `prepare()` gives computes a part that depends on no
+     * sampled input once (`\sum_{k=1}^{N} k^{-2}` in `x + \sum_{k=1}^{N}
+     * k^{-2}`), at its first use: a part under a condition is computed only
+     * when the condition needs it. A part that draws a random number, or that
+     * calls a function of the host, is computed at each call. The values are
+     * those of `run()`, which this option does not change.
+     *
+     * A batch (`broadcast()`, `broadcastAsync()`, on a worker too) computes
+     * such a part once in each batch, or in each slice of it, when its columns
+     * and index axes are sampled inputs.
+     *
+     * No effect on the code of a function literal (`calling: 'lambda'`) and on
+     * a shader, whose host computes such a part and gives it as a uniform.
+     */
+    sampled?: readonly MathJsonSymbol[];
     /**
      * Where the values of a free symbol live on a SHADER target, per symbol
      * name. Today one kind exists, `'sampler2D'` (see {@link StorageKind}): the
@@ -93073,6 +93268,15 @@ export type StoredBatchBody = {
     preambleOnce?: string;
     preamblePerCall?: string;
 };
+/** The option `sampled` in a compilation result and in stored code. */
+export type StoredSampled = {
+    /** The names of the sampled inputs. */
+    names: string[];
+    /** The text of a function of no argument that gives the function of the
+     *  inputs object, over the definitions of `preambleOnce`. Absent when the
+     *  code has no part to keep: `code` is then the function. */
+    code?: string;
+};
 /**
  * Result of compiling an expression.
  *
@@ -93452,6 +93656,27 @@ export type CompilationResult<T extends string = string, R = DefaultRunnerResult
     calling?: 'expression' | 'lambda';
     /** Executable function (present for JS-executable targets only). */
     run?: CompiledRunner<R, V>;
+    /**
+     * With the option `sampled`, on a result called with a vars object (also
+     * after a decline). `prepare(inputs)` takes the inputs that are not
+     * sampled and gives the function of the sampled ones, with the value of
+     * `run({ ...inputs, ...sampled })`.
+     *
+     * It reads the values of `inputs` once: call it again for new values, and
+     * do not change a list of `inputs` in place while the function is in use.
+     * An input that is not sampled is read from `inputs` only. A list that a
+     * call returns can be the same array at each call: do not change it. Each
+     * function
+     * keeps its own values, so several can be in use.
+     */
+    prepare?: (inputs: Record<string, V>) => (sampled: Record<string, V>) => R;
+    /**
+     * With the option `sampled`, on a result called with a vars object: the
+     * form of `prepare()` in stored code, which `loadPrepared()` and the batch
+     * loaders of the runtimes read. `names` are the sampled inputs, and
+     * `code` is absent when no part is kept.
+     */
+    sampled?: StoredSampled;
     /**
      * JavaScript only, on a result called with a vars object. The count of
      * numbers `broadcast()` writes per cell by default: present when the
@@ -93908,7 +94133,7 @@ import { type RandomSeedFrame } from '../numerics/random.js';
 import { makeLoopPassCounter, type DeadlineFrame } from '../../common/interruptible.js';
 import { bbitLength, bbitCount, NonFiniteValue } from './bigint-runtime.js';
 import { type BroadcastFrame, type BroadcastSlice } from './broadcast.js';
-import type { BroadcastAsyncOptions, BroadcastAsyncResult, BroadcastInputs, BroadcastOptions, CompiledColor, CompiledColorSpace, ComplexResult, StoredBatchBody, StoredEntryPlan } from './types.js';
+import type { BroadcastAsyncOptions, BroadcastAsyncResult, BroadcastInputs, BroadcastOptions, CompiledColor, CompiledColorSpace, ComplexResult, StoredBatchBody, StoredEntryPlan, StoredSampled } from './types.js';
 import type { KernelPool } from '../kernel-pool-types.js';
 /**
  * Set the number of digits the exponent of a negative base is read to, and
@@ -94059,6 +94284,7 @@ export declare const SYS_HELPERS: {
         sigma1: (n: bigint) => bigint;
         nextprime: (n: bigint) => bigint;
         nextprimek: (n: bigint, k: bigint) => bigint;
+        ackermann: (m: bigint, n: bigint) => bigint;
         lucas: (n: bigint) => bigint;
         catalan: (n: bigint) => bigint;
         subfactorial: (n: bigint) => bigint;
@@ -94526,6 +94752,7 @@ export declare const REAL_FUNCTIONS: Readonly<{
     fratiodensity: typeof fRatioDensity;
     chisquarecdf: typeof chiSquareCumulative;
     gammacdf: typeof gammaCumulative;
+    studenttquantile: (degrees: number, p: number) => number;
     digamma: (x: number) => number;
     trigamma: (x: number) => number;
     polygamma: (n: number, x: number) => number;
@@ -94602,6 +94829,7 @@ export declare const REAL_FUNCTIONS: Readonly<{
     sigma1: (n: number) => number;
     nextprime: (n: number) => number;
     nextprimek: (n: number, k: number) => number;
+    ackermann: (m: number, n: number) => number;
     lucas: (n: number) => number;
     catalan: (n: number) => number;
     subfactorial: (n: number) => number;
@@ -94989,6 +95217,7 @@ export declare const IR_FUNCTIONS: Readonly<{
     fratiodensity: typeof fRatioDensity;
     chisquarecdf: typeof chiSquareCumulative;
     gammacdf: typeof gammaCumulative;
+    studenttquantile: (degrees: number, p: number) => number;
     digamma: (x: number) => number;
     trigamma: (x: number) => number;
     polygamma: (n: number, x: number) => number;
@@ -95065,6 +95294,7 @@ export declare const IR_FUNCTIONS: Readonly<{
     sigma1: (n: number) => number;
     nextprime: (n: number) => number;
     nextprimek: (n: number, k: number) => number;
+    ackermann: (m: number, n: number) => number;
     lucas: (n: number) => number;
     catalan: (n: number) => number;
     subfactorial: (n: number) => number;
@@ -95370,6 +95600,9 @@ export type StoredJavaScript = {
      * (`StoredBatchBody`). Read only by the runtime of the same version
      * (`runtimeVersion`). */
     batch?: StoredBatchBody;
+    /** The `sampled` field of the compilation result, which `loadPrepared()`
+     * and the batch loaders read. */
+    sampled?: StoredSampled;
     /** Required by `load()`. */
     runtimeVersion?: string;
     /** The `valueKinds` field of the compilation result: the value kind types
@@ -95413,6 +95646,11 @@ export interface JavaScriptRuntime {
      * per-call value are evaluated once, here, as `run()` does. The inputs are
      * checked and converted by `entryPlan`, as `run()` does. */
     load(stored: StoredJavaScript): (...args: unknown[]) => unknown;
+    /** The `prepare()` of the compilation result, for code compiled from an
+     * expression with the option `sampled`: a function of the inputs that are
+     * not sampled, which gives the function of the sampled ones. Throws for
+     * other code. */
+    loadPrepared(stored: StoredJavaScript): (inputs: Record<string, unknown>) => (sampled: Record<string, unknown>) => unknown;
     /** The stored code as a batch evaluator: the `broadcast()` of the
      * compilation result (`compilation/broadcast.ts`), with the same inputs,
      * layouts and output. The variables the stored entry plan reads as lists
@@ -95476,6 +95714,17 @@ export declare function bigintBroadcastError(): Error;
 export declare function stringBroadcastError(): Error;
 /** Numeric batches cannot hold recursive values or variable-length rows. */
 export declare function rowsBroadcastError(): Error;
+/** The maker of the functions of the sampled code `code`
+ *  (`StoredSampled.code`) over the definitions `once`, built at its first
+ *  call. */
+export declare function sampledMaker(sys: SysHelpers, once: string, code: string): () => (vars: unknown) => unknown;
+/**
+ * The `prepare()` of the compilation result of an expression: `make` gives
+ * a function of the inputs object made for one set of values of the inputs
+ * that are not in `names`. These are checked and converted once, and the
+ * sampled ones at each call.
+ */
+export declare function preparedRunner(plan: EntryPlan | undefined, names: readonly string[], make: () => (vars: unknown) => unknown, finish: (x: unknown) => unknown, digits: number): (inputs: Record<string, unknown>) => (sampled: Record<string, unknown>) => unknown;
 /**
  * The two-stage form of a compiled runner. `hoisted` is evaluated ONCE, when
  * the runner is built, in a scope that sees `_SYS` and nothing per call; the
@@ -95531,6 +95780,12 @@ export declare function withTypedInputs<T>(types: ReadonlyMap<string, Type>, fn:
  * an identifier of the host.
  */
 export declare function readsVarsObject(text: unknown): boolean;
+/**
+ * The names of the option `sampled` as keys of the inputs object: the names
+ * and the keys that the texts of `vars` read, whose value the code reads
+ * again at each call. `undefined` when a text is not a read of one key.
+ */
+export declare function sampledKeys(names: readonly string[], vars: Readonly<Record<string, unknown>>): string[] | undefined;
 /**
  * Run `fn` (one compilation) with the stored value of every DECLARED symbol
  * named in `vars` hidden, and restore the values when `fn` returns or throws.
@@ -95812,6 +96067,41 @@ export declare const MATRIX_HELPERS: {
     matrixIsSymmetric: typeof matrixIsSymmetric;
     matrixIsDiagonal: typeof matrixIsDiagonal;
 };
+export {};
+/**
+ * The calls of code compiled with the option `sampled`: a function that
+ * keeps the parts that depend on no sampled input is made once for each set
+ * of values of the other inputs. The emission is in `ir/sampled.ts`.
+ *
+ * The runtimes of stored code read this file: it imports types only.
+ */
+import type { BroadcastFrame } from './broadcast.js';
+type Vars = Record<string, unknown>;
+type Call = (vars: Vars) => unknown;
+/**
+ * The function of the sampled inputs, for the values `fixed` of the others.
+ * `call` is a function made for these values alone. `sampled` converts the
+ * inputs object of one call. One object holds the inputs of every call.
+ */
+export declare function callSampled(names: readonly string[], call: Call, fixed: Vars, sampled: (given: Vars) => Vars): Call;
+/**
+ * `prepare()` for code that keeps no part: each call is one call of `run`
+ * with the two inputs objects as one. A sampled input is read from the
+ * second one, and an input that both give and that is not sampled from the
+ * first one.
+ */
+export declare function mergedRunner(names: readonly string[], run: (vars: Vars) => unknown): (inputs: Vars) => Call;
+/** The keys of the inputs object `vars` that are in `names`, or with
+ *  `others`, those that are not. */
+export declare function pickInputs(vars: Vars, names: ReadonlySet<string>, others: boolean): Vars;
+/** The choice of the function of a batch: one made for the batch when its
+ *  columns and index axes are sampled inputs, so that the parts that depend
+ *  on none are computed once in it; else `undefined`. One function serves
+ *  every batch, since the cell loop of a batch is kept by its function. */
+export declare function sampledBatch(names: readonly string[], make: () => Call): BroadcastFrame['prepare'];
+/** The frame `frame` of a batch, and where it gives no function, the one of
+ *  `sampledBatch()`. */
+export declare function withSampledBatch(frame: BroadcastFrame | undefined, prepare: BroadcastFrame['prepare'] | undefined): BroadcastFrame | undefined;
 export {};
 /**
  * The interpreter fallback of the `interval-js` target: the `success: false`
@@ -102217,13 +102507,6 @@ export declare class EngineBoxingState<Scope extends object> {
      * treat that as "don't know" and record nothing.
      */
     isPersistentScope(scope: Scope): boolean | undefined;
-    /** Undo all the writes of the root construction in each journaled
-     * environment, and close the journals. The undo sends no engine-wide
-     * event: it moves the counter of the environment
-     * (`UnitEnvironment.undoJournal()`), and a type cached from an entry of
-     * the environment keeps that counter (rule 9 of
-     * `docs/plans/2026-11-09-binding-units-slice-1-spec.md`). */
-    private _discardUnitWrites;
 }
 import type { LatexToken } from './types.js';
 /** These delimiters can be used as 'shorthand' delimiters in
@@ -102455,17 +102738,22 @@ export declare class _Parser implements Parser {
     private formalApplication;
     resolveApplications(expr: MathJsonExpression): MathJsonExpression;
     _isApplicationCandidate(expr: MathJsonExpression): boolean;
-    /** @internal See {@link Parser._atInfixInReversedInterval}. */
-    _atInfixInReversedInterval(): boolean;
     /** See `ApplicationPolicy.copied()`. */
     _applicationCopied(before: object, after: MathJsonExpression): void;
     _index: number;
     symbolTable: SymbolTable;
+    /** For each table from the root to `symbolTable`, a number that stands for
+     * the declarations in it and in its parents. Two tables with the same
+     * declarations, made in the same order, have the same number, so a result
+     * kept for one parse of a scope is found again by the next parse of it. */
+    private _scopeStates;
+    private _scopeStateIds;
+    private get scopeState();
+    private nextScopeState;
     pushSymbolTable(): void;
     popSymbolTable(): void;
     addSymbol(id: string, type: BoxedType | TypeString): void;
-    private _reversedIntervalDepth;
-    private _reversedIntervalBodyLevel;
+    private _reversedIntervalEnds;
     private _splitLetterRun;
     /** The index after the last authored `\mathrm{Nothing}` that a primary
      * kept, or -1. A group that ends after this index and gives `Nothing`
@@ -102480,17 +102768,14 @@ export declare class _Parser implements Parser {
     /** For each `<{>` token, the index of the `<}>` token that closes it.
      * See `matchingCloseBrace()`. */
     private _closeBraceOf;
-    /** For each token index, the keys (`keywordCallKey()`) of the keyword
-     * handler calls made there, each with true when the call gave an
-     * expression and false when it declined. Cleared when the symbol table
-     * changes (`_keywordResultsGen` is not `_symbolTableGen`), because a
-     * declaration can change how the tokens parse, and when it holds more
-     * than `MAX_KEYWORD_RESULTS` results (`_keywordResultCount`). See
-     * `keywordResult()`. */
-    private _keywordResults;
-    private _keywordResultsGen;
-    private _keywordResultCount;
-    /** A number for each object in a key of `_keywordResults`. */
+    /** For each token index, the keys of the calls made there of a keyword
+     * handler (`keywordCallKey()`) or of `parseEnclosure()`, each with true
+     * when the call gave an expression and false when it declined. Cleared
+     * when it holds more than `MAX_KNOWN_RESULTS` results
+     * (`_knownResultCount`). See `knownResult()`. */
+    private _knownResults;
+    private _knownResultCount;
+    /** A number for each object in a key of `_knownResults`. */
     private _objectIds;
     private _nextObjectId;
     private _quantifierScopeDepth;
@@ -102535,9 +102820,8 @@ export declare class _Parser implements Parser {
     private readonly _tildes;
     private _sourceText;
     private _tokenStartOffsets;
-    private _symbolTableGen;
     private _symCandidateIndex;
-    private _symCandidateGen;
+    private _symCandidateScope;
     private _symCandidate;
     private _symCandidateCount;
     readonly diagnostics: CollectedDiagnostic[] | null;
@@ -103116,14 +103400,25 @@ export declare class _Parser implements Parser {
      * A key for a call of the keyword `build` at the index with the terminator
      * `until`. Whether the call declines depends on the tokens ahead and on the
      * parser state that the key holds: the terminator, the open boundaries and
-     * their barrier, the depth counters, the visual space stops, and the end of
-     * the last authored `Nothing`. It does not depend on the left operand: a
+     * the rest of `parseStateKey()`. It does not depend on the left operand: a
      * keyword handler that can decline (`for`, `where`) decides from its right
      * operand only.
      */
     private keywordCallKey;
     /**
-     * The recorded result of a call with this key (`keywordCallKey()`) at the
+     * A key for the parser state, other than the index, that can change how the
+     * tokens ahead parse.
+     *
+     * The open boundaries are a set in this key: a boundary stops the parse of
+     * the tokens ahead in the same way at any depth, and however many times it
+     * is open. A boundary that `atBoundary` hides is left out, and so is a
+     * `minIndex` that the index has reached. So the number of keys at one index
+     * depends on the kinds of delimiters that are open, not on the nesting
+     * depth.
+     */
+    private parseStateKey;
+    /**
+     * The recorded result of a call with this key (see `_knownResults`) at the
      * index `start`: true when it gave an expression, false when it declined,
      * undefined when it was not recorded.
      *
@@ -103134,12 +103429,12 @@ export declare class _Parser implements Parser {
      * \text{for} x_2 …`, each level repeated the work of the next one, in
      * exponential time.
      */
-    private keywordResult;
+    private knownResult;
     /** Record the result of a call with this key at the index `start`. A
      * handler that makes a new terminator at each call (the quantifiers) gives
      * keys that do not occur again, so the results are cleared when there are
      * too many of them, and the memory stays bounded. */
-    private recordKeywordResult;
+    private recordResult;
     /**
      * True when a prefix keyword entry of the core dictionary in `opDefs` that
      * is found by the symbol name ahead (`\operatorname{return}`, and also
@@ -103200,7 +103495,7 @@ export declare class _Parser implements Parser {
      *
      * The left operand and the terminator are the same at each call, so the
      * result depends on the index, on the handler and on the parser state that
-     * `keywordCallKey()` holds: it is kept with `recordKeywordResult()`. A
+     * `keywordCallKey()` holds: it is kept with `recordResult()`. A
      * keyword entry is keyed by the `build` function of its keyword, which
      * `\text{for}` and `\operatorname{for}` share. The `for` handler parses the
      * rest of the input, which can hold more `for` clauses, so without the
@@ -103232,11 +103527,38 @@ export declare class _Parser implements Parser {
      */
     parseBraceArguments(): ReadonlyArray<MathJsonExpression> | null;
     /**
-     * Parse the body of an enclosure. In the body of a reversed interval,
-     * record its depth and its level in `_boundaries`, which
-     * `_atInfixInReversedInterval()` reads.
+     * The token index where the closing delimiter of an interval with a reversed
+     * bracket (`[a, b[`, `]a, b]` or `]a, b[`) starts, `\right` included, or
+     * `-1` when the delimiter at token index `start` does not open one.
+     *
+     * The tokens decide, before the body is parsed: a `[` after a bound can also
+     * start an index or a list (`[a, b[1]]`), and a parse of the body would take
+     * it. The `[` closes the interval when no index can start after it (`[0,
+     * 1[\cup`), or when no `]` matches it (`[0, 1[`).
      */
-    private parseEnclosureBody;
+    private reversedIntervalEnd;
+    private scanReversedInterval;
+    /** The delimiter at token index `i`, without its prefix: `(` for `(`,
+     * `\left(` and `\mathopen{(}`. */
+    private delimiterAt;
+    /** The index of the token `close` that pairs with the token at index
+     * `start`, or `-1`. */
+    private pairedToken;
+    /** Can an index (`v[1]`) start at token index `i`? Not with a separator
+     * or a closing delimiter, nor with an operator that is only an infix one
+     * (`\cup`). A token that can also start an expression (`\ldots`, a prefix `-`, an
+     * opening `|`) can start an index. */
+    private canStartIndex;
+    /** Does an operand end just before token index `i`? Not after a separator,
+     * an opening delimiter or an operator (`x\in[`). */
+    private endsOperand;
+    /** Does the `]` at token index `i`, the current one, close a list or an
+     * index? In `v[1]x, y\in]0, 1]`, the first `]` does and the second one opens
+     * an interval. */
+    private closesBracket;
+    /** Parse an interval with a reversed bracket, or return `null` with the
+     * parser at the same position. See `reversedIntervalEnd()`. */
+    private parseReversedInterval;
     /** Does the default dictionary give the meaning of `-`, of `,` and of the
      * brackets that `defs`, the entries of an opening bracket, close with `]`? */
     private hasDefaultListSyntax;
@@ -103261,8 +103583,17 @@ export declare class _Parser implements Parser {
      * An enclosure is an opening matchfix operator, an optional expression,
      * optionally followed multiple times by a separator and another expression,
      * and finally a closing matching operator.
+     *
+     * An enclosure that does not close is read more than once: with and without
+     * its boundary, for each matchfix entry of the opening delimiter, and again
+     * by a caller that tries another reading (`parseArguments()`). A decline is
+     * kept, so that nested enclosures do not repeat the work of the inner ones,
+     * in exponential time.
      */
     parseEnclosure(): MathJsonExpression | null;
+    /** The matchfix entries that the opening delimiter ahead can start. */
+    private enclosureDefinitions;
+    private parseEnclosureWith;
     /**
      * Called when the body of the set braces `\{…\}` (the `Set` matchfix
      * `def`) stops before the closing brace, with `lhs` the part of the body
@@ -104907,11 +105238,6 @@ export interface Parser {
     readonly options: Readonly<ParseLatexOptions>;
     /** @internal A retained application-shaped juxtaposition, before policy resolution. */
     _isApplicationCandidate?(expr: MathJsonExpression): boolean;
-    /** @internal Whether the parser is in the body of a reversed interval
-     * (`\rbrack a, b\lbrack`) and the next token (after spaces) is an infix
-     * operator that is not also a prefix operator (`\cup`, `\land`), so that
-     * an expression cannot start with it. The index is not moved. */
-    _atInfixInReversedInterval?(): boolean;
     /** @internal In non-strict mode, read the signed exponent after `^-` or
      * `^+` (`e^-x` is `Power(e, Negate(x))`). Called by the postfix entries
      * triggered by these tokens, with the index after the sign. Returns `null`
@@ -105522,12 +105848,17 @@ export type AbsoluteValueStyle = 'left-right' | 'lvert' | 'bar';
  * @category Latex Parsing and Serialization
  */
 export type DifferentialSpaceStyle = 'thin-space' | 'none';
-/** The brackets of an open interval: parentheses, `(a, b)`, or reversed
- * brackets, `]a, b[`. A half-open interval keeps its parenthesis, `(a, b]`.
+/** The delimiter at an open end of an interval: a parenthesis, `(a, b)` and
+ * `[a, b)`, or a reversed bracket, `]a, b[` and `[a, b[`.
  *
  * @category Latex Parsing and Serialization
  */
 export type OpenIntervalStyle = 'parentheses' | 'reversed-brackets';
+/** The separator between the bounds of an interval: `[a, b]` or `[a; b]`.
+ *
+ * @category Latex Parsing and Serialization
+ */
+export type IntervalSeparatorStyle = 'comma' | 'semicolon';
 /** The command of `LessEqual` and `GreaterEqual`: `\le`/`\ge` or
  * `\leqslant`/`\geqslant`.
  *
@@ -105685,19 +106016,27 @@ export type SerializeLatexOptions = NumberSerializationFormat & {
      */
     differentialSpaceStyle: StyleOption<DifferentialSpaceStyle>;
     /**
-     * The brackets of an open interval.
+     * The delimiter at an open end of an interval.
      *
-     * - `'parentheses'` (default): `x\in\lparen a, b\rparen`. An open interval
-     *   in a position where nothing else marks it as a set is written
-     *   `\rbrack a, b\lbrack`, since `(a, b)` reads back as a pair.
-     * - `'reversed-brackets'`: `x\in\rbrack a, b\lbrack` (the ISO 80000-2
-     *   notation).
-     *
-     * Only a fully open interval gets reversed brackets. A half-open interval
-     * keeps its parenthesis with either value, `\lparen a, b\rbrack`:
-     * `\lbrack a, b\lbrack` would read as the start of a list.
+     * - `'parentheses'` (default): `x\in\lparen a, b\rparen`,
+     *   `x\in\lbrack a, b\rparen`. An open interval in a position where nothing
+     *   else marks it as a set is written `\rbrack a, b\lbrack`, since `(a, b)`
+     *   reads back as a pair.
+     * - `'reversed-brackets'`: `x\in\rbrack a, b\lbrack`,
+     *   `x\in\lbrack a, b\lbrack` (the ISO 80000-2 notation).
      */
     openIntervalStyle: StyleOption<OpenIntervalStyle>;
+    /**
+     * The separator between the bounds of an interval.
+     *
+     * - `'comma'` (default): `x\in\lbrack a, b\rbrack`
+     * - `'semicolon'`: `x\in\lbrack a; b\rbrack`, the usual notation where the
+     *   decimal separator is a comma.
+     *
+     * The function form `\mathrm{Interval}(a, b)`, used for a closed interval in
+     * a position where nothing else marks it as a set, keeps its comma.
+     */
+    intervalSeparatorStyle: StyleOption<IntervalSeparatorStyle>;
     /**
      * The command of `LessEqual` and `GreaterEqual`.
      *
@@ -105968,7 +106307,7 @@ export type SerializeLatexOptions = NumberSerializationFormat & {
  *
  * @category Latex Parsing and Serialization
  */
-export type ResolvedSerializeLatexOptions = Omit<SerializeLatexOptions, 'applyFunctionStyle' | 'groupStyle' | 'rootStyle' | 'fractionStyle' | 'logicStyle' | 'powerStyle' | 'numericSetStyle' | 'indexStyle' | 'absoluteValueStyle' | 'differentialSpaceStyle' | 'openIntervalStyle' | 'inequalityStyle' | 'emptySetStyle' | 'impliesStyle' | 'readsAsPointList' | 'readsBackAsPointList' | 'readsAsCardinality' | 'readsAsMatrixPowerBase' | 'readsAsMatrixProduct' | 'readsAsFunctionSymbol' | 'readsAsLibraryCall' | 'declarationOf'> & {
+export type ResolvedSerializeLatexOptions = Omit<SerializeLatexOptions, 'applyFunctionStyle' | 'groupStyle' | 'rootStyle' | 'fractionStyle' | 'logicStyle' | 'powerStyle' | 'numericSetStyle' | 'indexStyle' | 'absoluteValueStyle' | 'differentialSpaceStyle' | 'openIntervalStyle' | 'intervalSeparatorStyle' | 'inequalityStyle' | 'emptySetStyle' | 'impliesStyle' | 'readsAsPointList' | 'readsBackAsPointList' | 'readsAsCardinality' | 'readsAsMatrixPowerBase' | 'readsAsMatrixProduct' | 'readsAsFunctionSymbol' | 'readsAsLibraryCall' | 'declarationOf'> & {
     readsAsPointList: ((operands: ReadonlyArray<MathJsonExpression>) => boolean | undefined) | undefined;
     readsBackAsPointList: ((operands: ReadonlyArray<MathJsonExpression>) => boolean | undefined) | undefined;
     readsAsCardinality: ((operand: MathJsonExpression) => boolean | undefined) | undefined;
@@ -105988,6 +106327,7 @@ export type ResolvedSerializeLatexOptions = Omit<SerializeLatexOptions, 'applyFu
     absoluteValueStyle: (expr: MathJsonExpression, level: number) => AbsoluteValueStyle;
     differentialSpaceStyle: (expr: MathJsonExpression, level: number) => DifferentialSpaceStyle;
     openIntervalStyle: (expr: MathJsonExpression, level: number) => OpenIntervalStyle;
+    intervalSeparatorStyle: (expr: MathJsonExpression, level: number) => IntervalSeparatorStyle;
     inequalityStyle: (expr: MathJsonExpression, level: number) => InequalityStyle;
     emptySetStyle: (expr: MathJsonExpression, level: number) => EmptySetStyle;
     impliesStyle: (expr: MathJsonExpression, level: number) => ImpliesStyle;
@@ -106977,6 +107317,8 @@ export declare const BRACE_GROUP_CONNECTIVES: ReadonlySet<string>;
  * under one connective has no such reading, and it stays as it is.
  */
 export declare function colonOverConnectives(expr: MathJsonExpression): MathJsonExpression;
+/** The `;`-separated body that this `List` was read from, if any. */
+export declare function semicolonBody(expr: MathJsonExpression): MathJsonExpression | undefined;
 /**
  * Library constants that every engine declares with a numeric type. A
  * juxtaposition of one of these with a parenthesized group re-parses as a
@@ -108756,6 +109098,11 @@ export declare function prepareCoreCalls(facts: KernelFacts, engine: () => Compu
     calls: ((services: EquationServices, ...args: number[]) => Root[])[];
     required: Set<keyof EquationServices>;
 };
+export declare function closedIntegral(n: Node, facts: KernelFacts): {
+    value: number;
+    exact: Node;
+    locals: Set<Node>;
+} | undefined;
 export {};
 import type { HostEnvironment, HostOptions, HostOutcome, HostSite } from './machine-host.js';
 /** @experimental Settings for an isolated machine-precision script. */
@@ -109702,6 +110049,24 @@ export type IndexedRules = {
 };
 export declare function variableList(n: Node, facts: KernelFacts): readonly Node[] | undefined;
 export declare function indexedRules(replacement: Node, target: Node, rules: Node, facts: KernelFacts, records: ReturnType<typeof formulaRecords>): IndexedRules;
+/** The type a successful value has to fit at a write. A failed value can
+ * occupy a slot of any type. Use the checked program before erasure; when
+ * the successful parts of a container cannot be verified, decline. */
+import { type Expression } from '../compute-engine.js';
+import type { Type } from '../common/type/types.js';
+import type { MathJsonExpression as Node } from '../math-json/types.js';
+import { type verifyMachinePlan } from './machine-plan.js';
+export declare function machineStores(plan: ReturnType<typeof verifyMachinePlan>): {
+    admit: (source: Node, expected: Type | undefined, rhs: string, leave: string, actual?: Expression | undefined) => string;
+    slot: (target: Node) => Type | undefined;
+    declarationValue: (declaration: Expression | undefined) => Expression | undefined;
+    arrayAdmission: (value: Node, rhs: string, leave: string, cell: string) => string;
+    listCell: (target: Node, store: Node, many: boolean) => string | undefined;
+    fieldAdmission: (field: Node, value: Node, receiver: string, rhs: string, leave: string) => {
+        target: string;
+        admit: string;
+    };
+};
 import type { ListProviders } from '../compute-engine/compilation/javascript-list-providers.js';
 import type { KernelFacts } from './machine-kernels.js';
 import type { ScalarCatalog, ScalarSite } from './machine-catalog.js';
@@ -109952,7 +110317,7 @@ import { MachineColor, colorMatches } from './machine-colors.js';
 import { MachineDistribution } from './machine-distributions.js';
 import { errorCode, machineText } from './machine-text.js';
 import { type UnitExpression } from '../compute-engine/numerics/unit-data.js';
-import { isError, MachineCharacter, noError, list, tuple } from './machine-lists.js';
+import { cellPosition, replace, isError, MachineCharacter, noError, list, tuple } from './machine-lists.js';
 declare function kind(x: unknown): unknown;
 declare function equal(a: unknown, b: unknown): boolean;
 declare function condition(value: unknown): boolean;
@@ -109996,7 +110361,7 @@ export declare function machineRuntime(math?: Record<string, (...args: unknown[]
         end: number | undefined;
         step: number | undefined;
     };
-    ArrayFrom: (xs: string | unknown[], type?: string) => unknown[];
+    ArrayFrom: (xs: string | unknown[], type?: string, expressionCells?: boolean) => unknown[];
     Swap(a: unknown[], b: unknown[]): null;
     ListFrom: (xs: (string | unknown[]) | MachineCharacter) => unknown[];
     IsEmpty: (xs: string | unknown[]) => boolean;
@@ -110323,10 +110688,12 @@ export declare function machineRuntime(math?: Record<string, (...args: unknown[]
     named: typeof named;
     tag: typeof kind;
     store: (root: string | unknown[], ...args: unknown[]) => unknown[];
+    replace: typeof replace;
     /** The array and the index of the cell that an assignment changes, when
      * its target does not start with a variable (`b.xs[1] = 9`). */
     cell(base: unknown, ...positions: unknown[]): [unknown[], number];
     cellOf: (base: unknown, ...positions: unknown[]) => [unknown[], number] | undefined;
+    cellPosition: typeof cellPosition;
     addToCell: ([array, index]: [unknown[], number], rhs: () => unknown) => unknown;
     increment(xs: unknown[], indices: number[], rhs: () => unknown): unknown[];
     rangeOf: typeof rangeOf;
@@ -110345,6 +110712,8 @@ export declare function machineRuntime(math?: Record<string, (...args: unknown[]
     N: (x: unknown) => unknown;
     ND(f: (x: number) => unknown, x: number, shape?: 'scalar' | 'vector'): number | unknown[];
     property: (x: object, k: string, get: (x: object) => unknown) => any;
+    symbolicType: (x: unknown, type: string) => boolean | undefined;
+    isDataValue: (x: unknown) => boolean;
     isReal: (x: unknown) => x is number;
     isList: typeof list;
     isTuple: (x: unknown) => boolean;
@@ -110479,6 +110848,10 @@ import { type MachineFacts } from './machine-facts.js';
 export declare function integerLiteral(n: Node): boolean;
 export declare function finiteLiteral(n: Node): number | undefined;
 export declare function simpleInitializer(n: Node): Node | undefined;
+export type Point = {
+    args: Node[];
+    order: number[];
+};
 export type KernelShape = 'real' | 'list' | 'collection';
 export type KernelFacts = ReturnType<typeof kernelFacts>;
 export declare function kernelFacts(facts: MachineFacts, bindings: readonly (EpsilSiteBinding & {
@@ -110502,6 +110875,8 @@ export declare function kernelFacts(facts: MachineFacts, bindings: readonly (Eps
     op: (n: Node) => string | number;
     key: (n: Node, name: string) => number | string;
     immutable: (n: Node) => boolean;
+    explicit: (n: Node) => Node | undefined;
+    equationSides: (n: Node) => readonly Node[];
     scalarInput: (index: number) => boolean;
     parameterSources: (index: number) => {
         name: Node;
@@ -110520,21 +110895,36 @@ export declare function kernelFacts(facts: MachineFacts, bindings: readonly (Eps
 };
 import type { Expression } from '../compute-engine.js';
 import type { MathJsonExpression as Node } from '../math-json/types.js';
-import type { KernelFacts } from './machine-kernels.js';
-export declare function rewritePlan(sites: ReadonlyMap<Node, Node>, last: Node, facts: KernelFacts, scalar: ReadonlySet<Node>, engine: Expression['engine']): {
-    points: Map<Node, readonly Node[]>;
+import type { KernelFacts, Point } from './machine-kernels.js';
+export declare function rewritePlan(sites: ReadonlyMap<Node, Node>, statements: Node[], facts: KernelFacts, scalar: ReadonlySet<Node>, engine: Expression['engine']): {
+    points: Map<Node, Point>;
+    native: (x: Node) => boolean;
+    outputs: Set<Node>;
+    recurrences: {
+        kernels: Map<Node, string>;
+        projections: Map<Node, Node>;
+        points: Map<Node, Node[]>;
+    };
     rewrite?: undefined;
 } | {
-    points: Map<Node, readonly Node[]>;
+    points: Map<Node, Point>;
+    native: (x: Node) => boolean;
+    outputs: Set<Node>;
+    recurrences: {
+        kernels: Map<Node, string>;
+        projections: Map<Node, Node>;
+        points: Map<Node, Node[]>;
+    };
     rewrite: {
         held: Map<number, Node[]>;
         syntax: Set<number>;
         inert: Set<number>;
         scoped: Set<Node>;
         quoted: Set<string>;
-        native: (x: Node) => boolean;
         comparison: (x: Node) => boolean;
         math: Set<string>;
+        exact: Map<Node, Node>;
+        required: Node;
     };
 };
 export declare function rewriteEmitter(plan: NonNullable<ReturnType<typeof rewritePlan>['rewrite']>, facts: KernelFacts, relations: ReadonlyMap<string, string>): {
@@ -110544,7 +110934,7 @@ export declare function rewriteEmitter(plan: NonNullable<ReturnType<typeof rewri
 };
 import { type ComputeEngine, type Expression } from '../compute-engine.js';
 import type { MachineSymbolic } from './machine-symbolic.js';
-export declare function expressionService(ce: ComputeEngine, input: (x: unknown) => Expression, handle: (v: Expression) => MachineSymbolic, replacement: (v: Expression) => MachineSymbolic): {
+export declare function expressionService(engine: () => ComputeEngine, input: (x: unknown) => Expression, handle: (v: Expression) => MachineSymbolic, replacement: (v: Expression) => MachineSymbolic): {
     out: (v: Expression, wrap?: (v: Expression) => MachineSymbolic) => unknown;
     run: (h: string, ...args: unknown[]) => unknown;
     scope: <T>(f: () => T) => T;
@@ -110743,15 +111133,12 @@ import type { PointLayouts } from './machine-point.js';
 import type { Expression } from '../compute-engine.js';
 import { type SymbolicService } from '../compute-engine/library/machine-alternatives.js';
 import type { MathJsonExpression as Node } from '../math-json/types.js';
-import { type KernelFacts } from './machine-kernels.js';
+import type { KernelFacts, Point } from './machine-kernels.js';
 export declare function symbolicOperation(engine: Expression['engine'], head: string): SymbolicService | undefined;
-export declare function symbolicPlan(facts: KernelFacts, engine: Expression['engine'], prepared: ReadonlySet<Node>, replacements: ReadonlyMap<Node, Node[]>, signatures: ReadonlyMap<Node, number[]>, layouts: PointLayouts): {
+export declare function symbolicPlan(facts: KernelFacts, engine: Expression['engine'], prepared: ReadonlySet<Node>, replacements: ReadonlyMap<Node, Point>, layouts: PointLayouts): {
     coordinates: Map<number, string>;
     services: Map<string, SymbolicService>;
-    substitutions: Map<Node, {
-        args: Node[];
-        order: number[];
-    }>;
+    substitutions: Map<Node, Point>;
     patterns: Set<Node>;
     equations: Set<Node>;
     firstInput: Node;
@@ -110915,18 +111302,20 @@ import { type IndexedRules } from './machine-rule-lists.js';
 export type Slice = number | {
     kernel: number;
 } | Slice[];
-export declare function planFormulas(statements: Node[], facts: KernelFacts, layouts: PointLayouts, engine: Expression['engine'], { points: candidates, rewrite }: ReturnType<typeof rewritePlan>): {
+export declare function planFormulas(statements: Node[], facts: KernelFacts, layouts: PointLayouts, engine: Expression['engine'], { points: replacements, rewrite, native, outputs, recurrences, }: ReturnType<typeof rewritePlan>): {
     outputs: Set<Node>;
+    native: (x: Node) => boolean;
     rewrite: {
         held: Map<number, Node[]>;
         syntax: Set<number>;
         inert: Set<number>;
         scoped: Set<Node>;
         quoted: Set<string>;
-        native: (x: Node) => boolean;
         comparison: (x: Node) => boolean;
         math: Set<string>;
-        points: Map<Node, readonly Node[]>;
+        exact: Map<Node, Node>;
+        required: Node;
+        points: Map<Node, import("./machine-kernels.js").Point>;
     } | undefined;
     materialized: ReturnType<typeof symbolicPlan>;
     recurrences: {
@@ -110935,7 +111324,7 @@ export declare function planFormulas(statements: Node[], facts: KernelFacts, lay
         points: Map<Node, Node[]>;
     };
     slices: Map<Node, Slice>;
-    replacements: Map<Node, Node[]>;
+    replacements: Map<Node, import("./machine-kernels.js").Point> | undefined;
     kernels: string[];
     specialized: Set<Node>;
     integrals: {
@@ -110957,6 +111346,10 @@ import type { ScalarCatalog } from './machine-catalog.js';
 import type { Expression } from '../compute-engine.js';
 import type { MathJsonExpression as Node } from '../math-json/types.js';
 import type { ProgramTreeSites } from './program-sites.js';
+export declare function machinePredicate(type: string, site: Node): {
+    name: string;
+    negate: boolean;
+};
 export declare const relations: Map<string, string>;
 type Sites = {
     stableReads: Set<Node>;
@@ -110980,6 +111373,8 @@ type Sites = {
     origins: Map<readonly number[], Node>;
 };
 export declare function verifyMachinePlan(resolution: ProgramTreeSites, tree: Node, program: Expression, order: readonly number[], reportDirectErrors?: boolean, scalar?: ReturnType<ScalarCatalog['planner']>, listProviders?: import("../compute-engine/compilation/javascript-list-providers.js").ListProviders): {
+    variants: Map<string, string[]>;
+    writtenType: (text: string) => Type | undefined;
     arrayType: (n: Node) => Type | undefined;
     listProviders: import("../compute-engine/compilation/javascript-list-providers.js").ListProviders;
     fanout: Map<Node, [Node, Node][]>;
@@ -111013,6 +111408,8 @@ export declare function verifyMachinePlan(resolution: ProgramTreeSites, tree: No
         op: (n: Node) => string | number;
         key: (n: Node, name: string) => number | string;
         immutable: (n: Node) => boolean;
+        explicit: (n: Node) => Node | undefined;
+        equationSides: (n: Node) => readonly Node[];
         scalarInput: (index: number) => boolean;
         parameterSources: (index: number) => {
             name: Node;
@@ -111043,16 +111440,18 @@ export declare function verifyMachinePlan(resolution: ProgramTreeSites, tree: No
     };
     formulas: {
         outputs: Set<Node>;
+        native: (x: Node) => boolean;
         rewrite: {
             held: Map<number, Node[]>;
             syntax: Set<number>;
             inert: Set<number>;
             scoped: Set<Node>;
             quoted: Set<string>;
-            native: (x: Node) => boolean;
             comparison: (x: Node) => boolean;
             math: Set<string>;
-            points: Map<Node, readonly Node[]>;
+            exact: Map<Node, Node>;
+            required: Node;
+            points: Map<Node, import("./machine-kernels.js").Point>;
         } | undefined;
         materialized: ReturnType<typeof import("./machine-symbolic-plan.js").symbolicPlan>;
         recurrences: {
@@ -111061,7 +111460,7 @@ export declare function verifyMachinePlan(resolution: ProgramTreeSites, tree: No
             points: Map<Node, Node[]>;
         };
         slices: Map<Node, import("./machine-formulas.js").Slice>;
-        replacements: Map<Node, Node[]>;
+        replacements: Map<Node, import("./machine-kernels.js").Point> | undefined;
         kernels: string[];
         specialized: Set<Node>;
         integrals: {
@@ -111080,6 +111479,7 @@ export declare function verifyMachinePlan(resolution: ProgramTreeSites, tree: No
     layouts: Map<string, {
         fields: string[];
         kind: string;
+        storage?: Record<string, Type>;
     }>;
     erased: Map<Node, Node>;
     predicates: Map<Node, {
@@ -111926,7 +112326,7 @@ export declare function lowerMachineProgram(names: string[], plan: ReturnType<ty
             end: number | undefined;
             step: number | undefined;
         };
-        ArrayFrom: (xs: string | unknown[], type?: string) => unknown[];
+        ArrayFrom: (xs: string | unknown[], type?: string, expressionCells?: boolean) => unknown[];
         Swap(a: unknown[], b: unknown[]): null;
         ListFrom: (xs: (string | unknown[]) | import("./machine-lists.js").MachineCharacter) => unknown[];
         IsEmpty: (xs: string | unknown[]) => boolean;
@@ -112319,8 +112719,10 @@ export declare function lowerMachineProgram(names: string[], plan: ReturnType<ty
         named: (fn: (...args: unknown[]) => unknown, indices: number[], values: unknown[]) => unknown;
         tag: (x: unknown) => unknown;
         store: (root: string | unknown[], ...args: unknown[]) => unknown[];
+        replace: typeof import("./machine-lists.js").replace;
         cell(base: unknown, ...positions: unknown[]): [unknown[], number];
         cellOf: (base: unknown, ...positions: unknown[]) => [unknown[], number] | undefined;
+        cellPosition: typeof import("./machine-lists.js").cellPosition;
         addToCell: ([array, index]: [unknown[], number], rhs: () => unknown) => unknown;
         increment(xs: unknown[], indices: number[], rhs: () => unknown): unknown[];
         rangeOf: (...args: number[]) => unknown[];
@@ -112339,6 +112741,8 @@ export declare function lowerMachineProgram(names: string[], plan: ReturnType<ty
         N: (x: unknown) => unknown;
         ND(f: (x: number) => unknown, x: number, shape?: 'scalar' | 'vector'): number | unknown[];
         property: (x: object, k: string, get: (x: object) => unknown) => any;
+        symbolicType: (x: unknown, type: string) => boolean | undefined;
+        isDataValue: (x: unknown) => boolean;
         isReal: (x: unknown) => x is number;
         isList: typeof import("./machine-lists.js").list;
         isTuple: (x: unknown) => boolean;
@@ -112387,6 +112791,7 @@ export declare function lowerMachineProgram(names: string[], plan: ReturnType<ty
             raw: (h: string, ...xs: unknown[]) => import("./machine-symbolic.js").MachineSymbolic;
             compare: (h: string, x: unknown, y: unknown) => boolean | import("./machine-symbolic.js").MachineSymbolic;
             type: (x: unknown, t: string) => boolean;
+            constant: (x: import("../compute-engine.js").Expression['json']) => unknown;
             exit: (x: unknown) => unknown;
             variables: Record<number, import("./machine-symbolic.js").MachineSymbolic>;
             solve: (input: unknown, variable: number, rhs: number) => (number | import("complex.js").Complex)[];
@@ -112566,10 +112971,14 @@ declare function range(start: number, end?: number, step?: number): number[];
 /** The code of the error for an assignment to an element of a value that no
  * variable holds: a list in a field of an object or in a cell of an array. */
 export declare const IMMUTABLE_VALUE = "immutable-value-assignment";
+export declare function replace(root: unknown[], args: unknown[], accepts?: (v: unknown) => boolean): unknown[];
 /** The array and the index of the cell at `positions`, when the last collection
  * on the path is an array. Throws when an array on the path holds another
  * collection there, because nothing can store an element of that value. */
 export declare function arrayCell(root: unknown, positions: readonly unknown[]): [unknown[], number] | undefined;
+/** The zero-based offset of a physical cell. A bad destination is diagnosed
+ * before an assignment checks the successful type of its replacement. */
+export declare function cellPosition([array, i]: [unknown[], number]): number;
 /** The value that a variable has after the assignment of an element of the
  * collection `root` that it holds. A cell of an array changes in place.
  * Otherwise the result is a changed copy, and no array can be on the path. */
@@ -112614,7 +113023,7 @@ export declare const ordinaryCollections: {
         };
         At: (value: Sequence, ...selectors: Selector[]) => unknown;
         ReplaceAt: (xs: unknown[], ...args: unknown[]) => unknown[];
-        ArrayFrom: (xs: Sequence, type?: string) => unknown[];
+        ArrayFrom: (xs: Sequence, type?: string, expressionCells?: boolean) => unknown[];
         Swap(a: unknown[], b: unknown[]): null;
         ListFrom: (xs: Sequence | MachineCharacter) => unknown[];
         IsEmpty: (xs: Sequence) => boolean;
@@ -112690,7 +113099,7 @@ export declare const characterCollections: {
         };
         At: (value: Sequence, ...selectors: Selector[]) => unknown;
         ReplaceAt: (xs: unknown[], ...args: unknown[]) => unknown[];
-        ArrayFrom: (xs: Sequence, type?: string) => unknown[];
+        ArrayFrom: (xs: Sequence, type?: string, expressionCells?: boolean) => unknown[];
         Swap(a: unknown[], b: unknown[]): null;
         ListFrom: (xs: Sequence | MachineCharacter) => unknown[];
         IsEmpty: (xs: Sequence) => boolean;
@@ -112766,7 +113175,7 @@ export declare const { machineLists, machineGrouping }: {
         };
         At: (value: Sequence, ...selectors: Selector[]) => unknown;
         ReplaceAt: (xs: unknown[], ...args: unknown[]) => unknown[];
-        ArrayFrom: (xs: Sequence, type?: string) => unknown[];
+        ArrayFrom: (xs: Sequence, type?: string, expressionCells?: boolean) => unknown[];
         Swap(a: unknown[], b: unknown[]): null;
         ListFrom: (xs: Sequence | MachineCharacter) => unknown[];
         IsEmpty: (xs: Sequence) => boolean;
@@ -113471,8 +113880,9 @@ type Operation = (...args: unknown[]) => unknown;
 export declare class MachineSymbolic {
     readonly bound: number;
     readonly same: (other: unknown) => boolean;
+    readonly matchesType: (type: string) => boolean;
     readonly toString: () => string;
-    constructor(bound: number, same: (other: unknown) => boolean, toString: () => string);
+    constructor(bound: number, same: (other: unknown) => boolean, matchesType: (type: string) => boolean, toString: () => string);
 }
 export declare function symbolicProvider(coordinates?: ReadonlyMap<number, string>, services?: ReadonlyMap<string, SymbolicService>, syntax?: boolean): {
     out: (v: Expression, wrap?: (v: Expression) => MachineSymbolic) => unknown;
@@ -113483,6 +113893,7 @@ export declare function symbolicProvider(coordinates?: ReadonlyMap<number, strin
     raw: (h: string, ...xs: unknown[]) => MachineSymbolic;
     compare: (h: string, x: unknown, y: unknown) => boolean | MachineSymbolic;
     type: (x: unknown, t: string) => boolean;
+    constant: (x: Expression['json']) => unknown;
     exit: (x: unknown) => unknown;
     variables: Record<number, MachineSymbolic>;
     solve: (input: unknown, variable: number, rhs: number) => (number | Complex)[];
@@ -114729,6 +115140,10 @@ export type MachineErrors = {
     /** The operands of the call `n` to test: when one is an error, the first is
      * the value of the call, which does not run. */
     tested: (n: Node) => readonly Node[];
+    /** The program can retain an error in a slot, container or callback. */
+    storesErrors: boolean;
+    /** The expression can give a whole error or a value with a failed part. */
+    canHoldError: (n: Node) => boolean;
     /** Whether a function of the runtime can call the function literal, or the
      * name of a library function, `n` with an argument that is an error. */
     receivesError: (n: Node) => boolean;
@@ -118533,8 +118948,8 @@ export declare const machineRendering: {
 };
 export {};
 import type { MathJsonExpression as Node } from '../math-json/types.js';
-import { type KernelFacts } from './machine-kernels.js';
-export declare function recurrencePlans(statements: Node[], facts: KernelFacts): {
+import { type KernelFacts, type Point } from './machine-kernels.js';
+export declare function recurrencePlans(statements: Node[], facts: KernelFacts, replacements: ReadonlyMap<Node, Point>, outputs: ReadonlySet<Node>): {
     kernels: Map<Node, string>;
     projections: Map<Node, Node>;
     points: Map<Node, Node[]>;
@@ -119265,7 +119680,7 @@ export declare function isLiteralParamName(s: string): boolean;
  *
  * Check for symbols matching a profile of [Unicode UAX31](https://unicode.org/reports/tr31/)
  *
- * See https://cortexjs.io/math-json/#symbols for a full definition of the
+ * See https://epsil.dev/math-json/#symbols for a full definition of the
  * profile.
  */
 export declare function isValidSymbol(s: string): boolean;
